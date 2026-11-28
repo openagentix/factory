@@ -42,7 +42,7 @@ func (s *Store) countRuns(ctx context.Context, what, scopeCol string, scope int,
 		if err != nil {
 			return 0, nil, fmt.Errorf("store: %s: %w", what, err)
 		}
-		if _, err := c.decode(); err != nil {
+		if _, err := c.decode(); err != nil && c.live() {
 			damaged = append(damaged, c.id)
 		}
 	}

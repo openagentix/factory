@@ -50,7 +50,9 @@ func (s *Store) ListRuns(ctx context.Context, f store.RunFilter) ([]*api.Run, []
 		}
 		r, err := c.decode()
 		if err != nil {
-			damaged = append(damaged, c.id)
+			if c.live() {
+				damaged = append(damaged, c.id)
+			}
 			continue
 		}
 		runs = append(runs, r)

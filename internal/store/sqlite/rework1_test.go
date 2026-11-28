@@ -264,15 +264,12 @@ func TestWorkedColumnMustShowAStart(t *testing.T) {
 	if n, d, _ := s.CountAttempts(ctx, 3); len(d) != 1 || d[0] != "w" {
 		t.Errorf("CountAttempts = %d, %v; want the id reported", n, d)
 	}
-	// A start time on a run still queued proves a start too.
+	// A start time on the host cannot be carried by a run still queued.
 	r2 := newRun("q", 4)
 	h := t0.Add(time.Second)
 	r2.StartedOnHost = &h
-	if err := s.CreateRun(ctx, r2); err != nil {
-		t.Fatal(err)
-	}
-	if n, d, _ := s.CountAttempts(ctx, 4); n != 1 || len(d) != 0 {
-		t.Errorf("a run with a start on the host: %d, %v; want it counted and healthy", n, d)
+	if err := s.CreateRun(ctx, r2); err == nil {
+		t.Error("a queued run with startedOnHost was stored")
 	}
 }
 
@@ -346,12 +343,13 @@ func TestEndDamagedFreesTheKeyAndKeepsTheAttempt(t *testing.T) {
 	if err := s.CreateRun(ctx, next); err != nil {
 		t.Fatalf("the key is not free: %v", err)
 	}
+	// The attempt still counts, and the row is no longer live damage.
 	n, d, _ := s.CountAttempts(ctx, 3)
-	if n != 1 || len(d) != 1 || d[0] != "bad" {
-		t.Errorf("CountAttempts = %d, %v; want 1 and [bad]", n, d)
+	if n != 1 || len(d) != 0 {
+		t.Errorf("CountAttempts = %d, %v; want 1 and no damage", n, d)
 	}
-	if _, damaged, _ := s.ListRuns(ctx, store.RunFilter{Ticket: 3}); len(damaged) != 1 || damaged[0] != "bad" {
-		t.Errorf("damaged = %v", damaged)
+	if runs, damaged, _ := s.ListRuns(ctx, store.RunFilter{Ticket: 3}); len(damaged) != 0 || len(runs) != 1 || runs[0].ID != "next" {
+		t.Errorf("ListRuns = %v, %v", ids(runs), damaged)
 	}
 	if got, _ := s.FailInterrupted(ctx); len(got.Damaged) != 0 {
 		t.Errorf("an ended row is not listed again: %+v", got)
@@ -423,9 +421,134 @@ func TestEndedDamagedRowStaysDamaged(t *testing.T) {
 	if _, err := s.GetRun(ctx, "x"); !errors.Is(err, store.ErrDamaged) {
 		t.Errorf("GetRun: %v, want ErrDamaged", err)
 	}
-	if n, d, _ := s.CountAttempts(ctx, 1); n != 1 || len(d) != 1 {
-		t.Errorf("CountAttempts = %d, %v", n, d)
+	if n, d, _ := s.CountAttempts(ctx, 1); n != 1 || len(d) != 0 {
+		t.Errorf("CountAttempts = %d, %v; want 1 and no live damage", n, d)
 	}
 }
 
 var _ = strings.Repeat
+
+// --- Round 2 ----------------------------------------------------------------
+
+// A row ended by EndDamaged is counted by its columns, but it is not live
+// damage: no list of damaged ids names it.
+func TestEndedDamagedRowIsReportedApart(t *testing.T) {
+	ctx := context.Background()
+	s := openTemp(t)
+	r := newRun("bad", 3)
+	r.Goal = 40
+	r.Phase = api.PhaseWorking
+	r.Claim = &api.RunClaim{Comment: 55}
+	st := t0.Add(time.Minute)
+	r.StartedAt = &st
+	if err := s.CreateRun(ctx, r); err != nil {
+		t.Fatal(err)
+	}
+	endRun(t, s, "cut", 3, api.TaskImplement, api.EndCutOff)
+	endRun(t, s, "lost", 3, api.TaskImplement, api.EndClaimLost)
+	corrupt(t, s, "bad")
+	if _, d, _ := s.CountAttempts(ctx, 3); len(d) != 1 {
+		t.Fatalf("live damage must be listed before the repair: %v", d)
+	}
+	if err := s.EndDamaged(ctx, "bad"); err != nil {
+		t.Fatal(err)
+	}
+	for name, f := range map[string]func(context.Context, int) (int, []string, error){
+		"CountAttempts": s.CountAttempts, "CountCutOffs": s.CountCutOffs, "CountClaimLost": s.CountClaimLost,
+	} {
+		if n, d, err := f(ctx, 3); err != nil || len(d) != 0 {
+			t.Errorf("%s = %d, %v, %v: an ended row is not live damage", name, n, d, err)
+		}
+	}
+	if n, _, _ := s.CountAttempts(ctx, 3); n != 1 {
+		t.Errorf("attempts = %d, want 1 (the ended row, by its columns)", n)
+	}
+	if n, d, err := s.CountGoalAttempts(ctx, 40, api.TaskImplement); err != nil || n != 1 || len(d) != 0 {
+		t.Errorf("CountGoalAttempts = %d, %v, %v", n, d, err)
+	}
+	if runs, damaged, _ := s.ListRuns(ctx, store.RunFilter{}); len(damaged) != 0 || len(runs) != 2 {
+		t.Errorf("ListRuns = %v, %v", ids(runs), damaged)
+	}
+	if runs, damaged, _ := s.ListUnreleasedClaims(ctx); len(damaged) != 0 || len(runs) != 0 {
+		t.Errorf("ListUnreleasedClaims = %v, %v; the ended row belongs in ListEndedDamaged", ids(runs), damaged)
+	}
+	if got, _ := s.FailInterrupted(ctx); len(got.Damaged) != 0 || len(got.Resume) != 0 {
+		t.Errorf("FailInterrupted = %+v", got)
+	}
+	// GetRun may still say damaged.
+	if _, err := s.GetRun(ctx, "bad"); !errors.Is(err, store.ErrDamaged) {
+		t.Errorf("GetRun: %v", err)
+	}
+	list, err := s.ListEndedDamaged(ctx)
+	if err != nil || len(list) != 1 {
+		t.Fatalf("ListEndedDamaged = %+v, %v", list, err)
+	}
+	e := list[0]
+	if e.Run != "bad" || e.Ticket != 3 || e.Goal != 40 || e.Task != api.TaskImplement || e.WasPhase != "working" ||
+		e.Problem == "" || e.At.IsZero() || e.ClaimComment != 55 || !e.ClaimOpen {
+		t.Errorf("entry = %+v", e)
+	}
+	// The release is owed, and can be recorded from the columns.
+	if err := s.MarkClaimReleased(ctx, "bad"); err != nil {
+		t.Fatalf("MarkClaimReleased on an ended damaged row: %v", err)
+	}
+	if err := s.MarkClaimReleased(ctx, "bad"); err != nil {
+		t.Errorf("repeat: %v", err)
+	}
+	if list, _ := s.ListEndedDamaged(ctx); len(list) != 1 || list[0].ClaimOpen || list[0].ClaimComment != 55 {
+		t.Errorf("after the release: %+v", list)
+	}
+}
+
+func TestMarkClaimReleasedOnAnEndedDamagedRowWithNoClaim(t *testing.T) {
+	ctx := context.Background()
+	s := openTemp(t)
+	r := newRun("bad", 3)
+	r.Phase = api.PhaseWorking
+	st := t0.Add(time.Minute)
+	r.StartedAt = &st
+	if err := s.CreateRun(ctx, r); err != nil {
+		t.Fatal(err)
+	}
+	corrupt(t, s, "bad")
+	if err := s.EndDamaged(ctx, "bad"); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.MarkClaimReleased(ctx, "bad"); !errors.Is(err, store.ErrNoClaim) {
+		t.Errorf("no claim: %v", err)
+	}
+}
+
+func TestEndDamagedSetsWorkedFromThePhase(t *testing.T) {
+	ctx := context.Background()
+	for _, tc := range []struct {
+		phase    api.Phase
+		attempts int
+	}{{api.PhaseWorking, 1}, {api.PhaseVerifying, 1}, {api.PhasePublishing, 1}, {api.PhaseQueued, 0}, {api.PhaseHeld, 0}} {
+		t.Run(string(tc.phase), func(t *testing.T) {
+			s := openTemp(t)
+			r := newRun("bad", 3)
+			r.Phase = tc.phase
+			settle(r)
+			if tc.attempts == 1 {
+				st := t0.Add(time.Minute)
+				r.StartedAt = &st
+			}
+			if err := s.CreateRun(ctx, r); err != nil {
+				t.Fatal(err)
+			}
+			corrupt(t, s, "bad")
+			// The column of a row that read wrong is not to be trusted: set
+			// it low by hand, as damage would.
+			if _, err := s.db.Exec("UPDATE runs SET worked = 0 WHERE id = 'bad'"); err != nil {
+				t.Fatal(err)
+			}
+			if err := s.EndDamaged(ctx, "bad"); err != nil {
+				t.Fatal(err)
+			}
+			if n, d, _ := s.CountAttempts(ctx, 3); n != tc.attempts || len(d) != 0 {
+				t.Errorf("attempts = %d, %v; want %d", n, d, tc.attempts)
+			}
+		})
+	}
+}

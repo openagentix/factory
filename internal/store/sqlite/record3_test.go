@@ -165,6 +165,7 @@ func TestNewFieldsRoundTripAndAreKept(t *testing.T) {
 	r.ConcurrencyKey = "ticket:1"
 	r.Claim = &api.RunClaim{Comment: 55}
 	r.Input.Base = cA
+	r.Phase = api.PhaseWorking
 	r.StartedOnHost = &host
 	if err := s.CreateRun(ctx, r); err != nil {
 		t.Fatal(err)
@@ -210,6 +211,7 @@ func TestOnceSetFieldsCannotChange(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			s := openTemp(t)
 			r := newRun("r1", 1)
+			r.Phase = api.PhaseWorking
 			r.ConcurrencyKey, r.Input.Base, r.StartedOnHost = "k", cA, &host
 			r.Claim = &api.RunClaim{Comment: 55}
 			if err := s.CreateRun(ctx, r); err != nil {

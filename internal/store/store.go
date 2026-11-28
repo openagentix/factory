@@ -122,6 +122,11 @@ type Store interface {
 	// keep returning its id. It refuses a row that reads fine (ErrNotDamaged)
 	// and a row that has ended (ErrBadTransition).
 	EndDamaged(ctx context.Context, id string) error
+	// ListEndedDamaged returns the runs that EndDamaged ended, oldest first,
+	// with what the columns say of them. They are not in any damaged list.
+	// A caller shows them, and releases the claim of each one whose ClaimOpen
+	// is true, then calls MarkClaimReleased.
+	ListEndedDamaged(ctx context.Context) ([]EndedDamaged, error)
 	// ListUnreleasedClaims returns the runs that ended with a claim whose
 	// release was not recorded, oldest first. Damaged runs are returned by id
 	// in the second value.
@@ -198,6 +203,22 @@ type Store interface {
 
 	// Close releases the database.
 	Close() error
+}
+
+// EndedDamaged is a run that EndDamaged ended. Every field comes from the
+// columns and the log, never from the body, which cannot be trusted.
+type EndedDamaged struct {
+	Run      string
+	Task     string
+	Ticket   int
+	Goal     int
+	WasPhase string
+	At       time.Time
+	Problem  string
+	// ClaimComment is the claim comment id the run held, or 0 for no claim.
+	ClaimComment int64
+	// ClaimOpen is true while the release of that claim is owed.
+	ClaimOpen bool
 }
 
 // Interrupted is what FailInterrupted found.

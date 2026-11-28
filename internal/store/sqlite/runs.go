@@ -74,11 +74,11 @@ func (s *Store) CreateRun(ctx context.Context, r *api.Run) error {
 	}
 	_, err = s.db.ExecContext(ctx,
 		`INSERT INTO runs (id, task, ticket, goal, phase, created_at, started_at, finished_at, worked, cut_off,
-		                   held_reason, end_reason, conc_lock, claim_open, body)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		                   held_reason, end_reason, conc_lock, claim_open, claim_comment, body)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		p.ID, p.Task, p.Ticket, p.Goal, string(p.Phase), formatTime(p.CreatedAt),
 		formatTimePtr(p.StartedAt), formatTimePtr(p.FinishedAt), provesStart(p), p.EndReason == api.EndCutOff,
-		p.HeldReason, p.EndReason, p.ConcurrencyKey, claimOpen(p), string(body))
+		p.HeldReason, p.EndReason, p.ConcurrencyKey, claimOpen(p), claimComment(p), string(body))
 	if err != nil {
 		switch constraintOf(err) {
 		case sqlite3.CONSTRAINT_PRIMARYKEY:
@@ -187,10 +187,10 @@ func (s *Store) UpdateRun(ctx context.Context, r *api.Run) error {
 	worked := c.worked
 	_, err = tx.ExecContext(ctx,
 		`UPDATE runs SET phase = ?, started_at = ?, finished_at = ?, worked = ?, cut_off = ?,
-		                 held_reason = ?, end_reason = ?, conc_lock = ?, claim_open = ?, body = ? WHERE id = ?`,
+		                 held_reason = ?, end_reason = ?, conc_lock = ?, claim_open = ?, claim_comment = ?, body = ? WHERE id = ?`,
 		string(p.Phase), formatTimePtr(p.StartedAt), formatTimePtr(p.FinishedAt),
 		worked || provesStart(p), p.EndReason == api.EndCutOff, p.HeldReason, p.EndReason,
-		p.ConcurrencyKey, claimOpen(p), string(body), p.ID)
+		p.ConcurrencyKey, claimOpen(p), claimComment(p), string(body), p.ID)
 	if err != nil {
 		if constraintOf(err) == sqlite3.CONSTRAINT_UNIQUE {
 			return fmt.Errorf("%w: key %q", store.ErrKeyBusy, p.ConcurrencyKey)

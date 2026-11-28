@@ -34,6 +34,7 @@ func (s *Store) FailInterrupted(ctx context.Context) (store.Interrupted, error) 
 		}
 		r, err := c.decode()
 		switch {
+		case err != nil && !c.live():
 		case err != nil:
 			out.Damaged = append(out.Damaged, c.id)
 		case r.Phase == api.PhaseWorking:
@@ -84,6 +85,9 @@ func (s *Store) MarkClaimReleased(ctx context.Context, id string) error {
 	if err != nil {
 		return fmt.Errorf("store: release claim of %q: %w", id, err)
 	}
+	if c.endedDamaged {
+		return releaseEndedDamaged(ctx, tx, c)
+	}
 	r, err := c.decode()
 	if err != nil {
 		return err
@@ -122,6 +126,9 @@ func (s *Store) ListUnreleasedClaims(ctx context.Context) ([]*api.Run, []string,
 			return nil, nil, fmt.Errorf("store: list unreleased claims: %w", err)
 		}
 		r, err := c.decode()
+		if err != nil && !c.live() {
+			continue
+		}
 		if err != nil {
 			damaged = append(damaged, c.id)
 			continue
@@ -132,4 +139,19 @@ func (s *Store) ListUnreleasedClaims(ctx context.Context) ([]*api.Run, []string,
 		return nil, nil, fmt.Errorf("store: list unreleased claims: %w", err)
 	}
 	return runs, damaged, nil
+}
+
+// releaseEndedDamaged records a release for a run that EndDamaged ended. Its
+// body cannot be trusted, so only the columns change.
+func releaseEndedDamaged(ctx context.Context, tx *sql.Tx, c rowCols) error {
+	if c.claimComment == 0 {
+		return fmt.Errorf("%w: run %q", store.ErrNoClaim, c.id)
+	}
+	if !c.claimOpen {
+		return nil
+	}
+	if _, err := tx.ExecContext(ctx, "UPDATE runs SET claim_open = 0 WHERE id = ?", c.id); err != nil {
+		return fmt.Errorf("store: release claim of %q: %w", c.id, err)
+	}
+	return tx.Commit()
 }

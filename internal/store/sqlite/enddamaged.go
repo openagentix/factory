@@ -40,10 +40,12 @@ func (s *Store) EndDamaged(ctx context.Context, id string) error {
 		problem = string([]rune(problem)[:maxProblem])
 	}
 	now := formatTime(s.now())
-	// worked stays as it was, so the attempt still counts. The failed phase
+	// A run that was working, verifying or publishing did start, so worked
+	// becomes 1 and the attempt counts. Another phase leaves it as it was. The failed phase
 	// frees the key. no_process is the end reason that uses an attempt.
 	if _, err := tx.ExecContext(ctx,
-		`UPDATE runs SET phase = 'failed', end_reason = ?, cut_off = 0, finished_at = COALESCE(finished_at, ?) WHERE id = ?`,
+		`UPDATE runs SET phase = 'failed', end_reason = ?, cut_off = 0, finished_at = COALESCE(finished_at, ?),
+		 worked = CASE WHEN phase IN ('working', 'verifying', 'publishing') THEN 1 ELSE worked END WHERE id = ?`,
 		api.EndNoProcess, now, id); err != nil {
 		return fmt.Errorf("store: end damaged run %q: %w", id, err)
 	}

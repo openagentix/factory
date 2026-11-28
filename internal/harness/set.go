@@ -2,6 +2,7 @@ package harness
 
 import (
 	"errors"
+	"path/filepath"
 	"sort"
 
 	"github.com/openagentix/factory/internal/api"
@@ -23,22 +24,52 @@ type Set struct {
 	byName map[string]Adapter
 }
 
+// ErrProgramPath is returned for a program path that is empty, relative or
+// not clean. A program is always started by the absolute path in the machine
+// settings, never by a name looked up on PATH.
+var ErrProgramPath = errors.New("harness: a program path must be absolute and clean")
+
+func checkProgram(p string) error {
+	if p == "" || !filepath.IsAbs(p) || p == "/" || filepath.Clean(p) != p || hasControl(p) {
+		return ErrProgramPath
+	}
+	return nil
+}
+
 // Adapters returns the adapters for the harnesses installed on the machine.
-// The stub is in the set only when demo is true, and then stubProgram, the
-// program that runs the stub, must be set. The stub is never taken from the
-// installed list: the machine settings refuse it, and so does this function.
-// Outside demo mode an empty installed list is an error.
+// Each adapter starts the program at the path in the settings.
+//
+// In demo mode the set is the stub alone. The installed list is ignored, so
+// no real harness can start in a demo, and stubProgram, the program that
+// runs the stub, must be an absolute path. Outside demo mode the stub is
+// never in the set, and an empty installed list is an error. The stub is not
+// accepted in the installed list either: the machine settings refuse it, and
+// so does this function.
 func Adapters(installed []settings.Harness, demo bool, stubProgram string) (*Set, error) {
+	if demo {
+		if err := checkProgram(stubProgram); err != nil {
+			return nil, err
+		}
+		return &Set{byName: map[string]Adapter{api.HarnessStub: NewStub(stubProgram)}}, nil
+	}
 	s := &Set{byName: map[string]Adapter{}}
 	for _, h := range installed {
+		if h.Name == api.HarnessStub {
+			return nil, ErrStubOutsideDemo
+		}
+		if err := checkProgram(h.Path); err != nil {
+			return nil, err
+		}
 		var a Adapter
 		switch h.Name {
 		case api.HarnessClaudeCode:
-			a = NewClaude()
+			c := NewClaude()
+			c.Program = h.Path
+			a = c
 		case api.HarnessCodex:
-			a = NewCodex()
-		case api.HarnessStub:
-			return nil, ErrStubOutsideDemo
+			c := NewCodex()
+			c.Program = h.Path
+			a = c
 		default:
 			return nil, errors.New("harness: an installed harness is not one this build knows")
 		}
@@ -46,12 +77,6 @@ func Adapters(installed []settings.Harness, demo bool, stubProgram string) (*Set
 			return nil, errors.New("harness: a harness is listed twice")
 		}
 		s.byName[h.Name] = a
-	}
-	if demo {
-		if stubProgram == "" {
-			return nil, errors.New("harness: demo mode needs the program that runs the stub")
-		}
-		s.byName[api.HarnessStub] = NewStub(stubProgram)
 	}
 	if len(s.byName) == 0 {
 		return nil, errors.New("harness: no harness is installed")

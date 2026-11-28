@@ -77,7 +77,7 @@ func (s *Store) CreateRun(ctx context.Context, r *api.Run) error {
 		                   held_reason, end_reason, conc_lock, claim_open, body)
 		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		p.ID, p.Task, p.Ticket, p.Goal, string(p.Phase), formatTime(p.CreatedAt),
-		formatTimePtr(p.StartedAt), formatTimePtr(p.FinishedAt), reachedWork(p), p.EndReason == api.EndCutOff,
+		formatTimePtr(p.StartedAt), formatTimePtr(p.FinishedAt), provesStart(p), p.EndReason == api.EndCutOff,
 		p.HeldReason, p.EndReason, p.ConcurrencyKey, claimOpen(p), string(body))
 	if err != nil {
 		switch constraintOf(err) {
@@ -108,13 +108,19 @@ func constraintOf(err error) sqlite3.ExtendedErrorCode {
 // claimOpen is true while a run has a claim whose release was not recorded.
 func claimOpen(r *api.Run) bool { return r.Claim != nil && !r.Claim.Released }
 
-// checkSame refuses a change to a field that may be set once. The key, the
-// base, the start time on the host and the claim comment never change. A
+// checkSame refuses a change to a field that may be set once. The key (from
+// empty to a value, once), the prompt hash, the subject, the base, the start time on the host and the claim comment never change. A
 // release, once recorded, is never taken back.
 func checkSame(old, now *api.Run) error {
 	switch {
-	case old.ConcurrencyKey != now.ConcurrencyKey:
-		return errors.New("concurrencyKey cannot change")
+	case old.ConcurrencyKey != "" && old.ConcurrencyKey != now.ConcurrencyKey:
+		return errors.New("concurrencyKey cannot change or be cleared once set")
+	case old.ConcurrencyKey == "" && now.ConcurrencyKey != "" && now.Phase.IsTerminal():
+		return errors.New("a run that ends cannot take a concurrencyKey")
+	case old.Input.PromptHash != "" && old.Input.PromptHash != now.Input.PromptHash:
+		return errors.New("input.promptHash cannot change once set")
+	case old.Input.Subject != nil && (now.Input.Subject == nil || *old.Input.Subject != *now.Input.Subject):
+		return errors.New("input.subject cannot change once set")
 	case old.Input.Base != "" && old.Input.Base != now.Input.Base:
 		return errors.New("input.base cannot change once set")
 	case old.StartedOnHost != nil && (now.StartedOnHost == nil || !old.StartedOnHost.Equal(*now.StartedOnHost)):
@@ -131,24 +137,14 @@ func checkSame(old, now *api.Run) error {
 
 // GetRun returns one run.
 func (s *Store) GetRun(ctx context.Context, id string) (*api.Run, error) {
-	var body string
-	err := s.db.QueryRowContext(ctx, "SELECT body FROM runs WHERE id = ?", id).Scan(&body)
+	c, err := scanCols(s.db.QueryRowContext(ctx, "SELECT "+runCols+" FROM runs WHERE id = ?", id))
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, fmt.Errorf("%w: run %q", store.ErrNotFound, id)
 	}
 	if err != nil {
 		return nil, fmt.Errorf("store: get run %q: %w", id, err)
 	}
-	return decodeRun(id, body)
-}
-
-// decodeRun reads a stored body. A body that fails is a *store.DamagedError.
-func decodeRun(id, body string) (*api.Run, error) {
-	r, err := api.ParseRun([]byte(body))
-	if err != nil {
-		return nil, &store.DamagedError{ID: id, Err: err}
-	}
-	return r, nil
+	return c.decode()
 }
 
 // UpdateRun replaces a stored run. The phase may stay or follow an allowed
@@ -166,41 +162,39 @@ func (s *Store) UpdateRun(ctx context.Context, r *api.Run) error {
 		return fmt.Errorf("store: update run %q: %w", p.ID, err)
 	}
 	defer tx.Rollback()
-	var (
-		phase, task, created, oldBody string
-		ticket, goal                  int
-		worked                        bool
-	)
-	err = tx.QueryRowContext(ctx, "SELECT phase, task, ticket, goal, created_at, worked, body FROM runs WHERE id = ?", p.ID).
-		Scan(&phase, &task, &ticket, &goal, &created, &worked, &oldBody)
+	c, err := scanCols(tx.QueryRowContext(ctx, "SELECT "+runCols+" FROM runs WHERE id = ?", p.ID))
 	if errors.Is(err, sql.ErrNoRows) {
 		return fmt.Errorf("%w: run %q", store.ErrNotFound, p.ID)
 	}
 	if err != nil {
 		return fmt.Errorf("store: update run %q: %w", p.ID, err)
 	}
-	if task != p.Task || ticket != p.Ticket || goal != p.Goal || created != formatTime(p.CreatedAt) {
+	old, err := c.decode()
+	if err != nil {
+		return err
+	}
+	if c.task != p.Task || c.ticket != p.Ticket || c.goal != p.Goal || c.created != formatTime(p.CreatedAt) {
 		return fmt.Errorf("store: run %q: task, goal, ticket and createdAt cannot change", p.ID)
 	}
-	if from := api.Phase(phase); from.IsTerminal() {
+	if from := old.Phase; from.IsTerminal() {
 		return fmt.Errorf("%w: run %q has ended (%s) and never changes", store.ErrBadTransition, p.ID, from)
 	} else if from != p.Phase && !api.CanTransition(from, p.Phase) {
 		return fmt.Errorf("%w: run %q from %s to %s", store.ErrBadTransition, p.ID, from, p.Phase)
 	}
-	old, err := decodeRun(p.ID, oldBody)
-	if err != nil {
-		return err
-	}
 	if err := checkSame(old, p); err != nil {
 		return fmt.Errorf("store: run %q: %w", p.ID, err)
 	}
+	worked := c.worked
 	_, err = tx.ExecContext(ctx,
 		`UPDATE runs SET phase = ?, started_at = ?, finished_at = ?, worked = ?, cut_off = ?,
-		                 held_reason = ?, end_reason = ?, claim_open = ?, body = ? WHERE id = ?`,
+		                 held_reason = ?, end_reason = ?, conc_lock = ?, claim_open = ?, body = ? WHERE id = ?`,
 		string(p.Phase), formatTimePtr(p.StartedAt), formatTimePtr(p.FinishedAt),
-		worked || reachedWork(p), p.EndReason == api.EndCutOff, p.HeldReason, p.EndReason,
-		claimOpen(p), string(body), p.ID)
+		worked || provesStart(p), p.EndReason == api.EndCutOff, p.HeldReason, p.EndReason,
+		p.ConcurrencyKey, claimOpen(p), string(body), p.ID)
 	if err != nil {
+		if constraintOf(err) == sqlite3.CONSTRAINT_UNIQUE {
+			return fmt.Errorf("%w: key %q", store.ErrKeyBusy, p.ConcurrencyKey)
+		}
 		return fmt.Errorf("store: update run %q: %w", p.ID, err)
 	}
 	return tx.Commit()

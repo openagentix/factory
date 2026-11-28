@@ -28,6 +28,8 @@ var (
 	ErrKeyBusy = errors.New("store: concurrency key is held by an unfinished run")
 	// ErrDamagedLevel means a stored dial level is not a level.
 	ErrDamagedLevel = errors.New("store: stored dial level is damaged")
+	// ErrNotDamaged means EndDamaged was called for a run that reads fine.
+	ErrNotDamaged = errors.New("store: run is not damaged")
 	// ErrNoClaim means the run has no claim.
 	ErrNoClaim = errors.New("store: run has no claim")
 	// ErrBadStep means a publish step call was not valid: a bad slot, kind or
@@ -112,6 +114,14 @@ type Store interface {
 	// fails with ErrNoClaim when the run has no claim, and does nothing when
 	// the release was already recorded.
 	MarkClaimReleased(ctx context.Context, id string) error
+	// EndDamaged ends a damaged run that is not finished. See its use in
+	// record 0003: a damaged row would hold its concurrency key for ever.
+	// It works on the columns only. The run is failed, worked stays as it
+	// was, so the attempt still counts, and the key is free. A log line says
+	// what was wrong and when. The row stays damaged for ever, so counts
+	// keep returning its id. It refuses a row that reads fine (ErrNotDamaged)
+	// and a row that has ended (ErrBadTransition).
+	EndDamaged(ctx context.Context, id string) error
 	// ListUnreleasedClaims returns the runs that ended with a claim whose
 	// release was not recorded, oldest first. Damaged runs are returned by id
 	// in the second value.

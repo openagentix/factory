@@ -772,9 +772,13 @@ func oldDB(t *testing.T) string {
 		if err != nil {
 			t.Fatal(err)
 		}
+		var started any
+		if r.StartedAt != nil {
+			started = formatTime(*r.StartedAt)
+		}
 		if _, err := db.Exec(`INSERT INTO runs (id, task, ticket, goal, phase, created_at, started_at, finished_at, worked, cut_off, body)
-			VALUES (?, ?, ?, 40, ?, '2026-11-26T10:00:00.000000000Z', NULL, NULL, ?, ?, ?)`,
-			id, r.Task, ticket, string(phase), worked, cutOff, string(body)); err != nil {
+			VALUES (?, ?, ?, 40, ?, '2026-11-26T10:00:00.000000000Z', ?, NULL, ?, ?, ?)`,
+			id, r.Task, ticket, string(phase), started, worked, cutOff, string(body)); err != nil {
 			t.Fatal(err)
 		}
 	}

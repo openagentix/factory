@@ -20,26 +20,26 @@ func (s *Store) FailInterrupted(ctx context.Context) (store.Interrupted, error) 
 	}
 	defer tx.Rollback()
 	rows, err := tx.QueryContext(ctx,
-		`SELECT id, body FROM runs WHERE phase IN (?, ?, ?) ORDER BY created_at, id`,
+		`SELECT `+runCols+` FROM runs WHERE phase IN (?, ?, ?) ORDER BY created_at, id`,
 		string(api.PhaseWorking), string(api.PhaseVerifying), string(api.PhasePublishing))
 	if err != nil {
 		return out, fmt.Errorf("store: fail interrupted runs: %w", err)
 	}
 	var working []*api.Run
 	for rows.Next() {
-		var id, body string
-		if err := rows.Scan(&id, &body); err != nil {
+		c, err := scanCols(rows)
+		if err != nil {
 			rows.Close()
 			return out, fmt.Errorf("store: fail interrupted runs: %w", err)
 		}
-		r, err := decodeRun(id, body)
+		r, err := c.decode()
 		switch {
 		case err != nil:
-			out.Damaged = append(out.Damaged, id)
+			out.Damaged = append(out.Damaged, c.id)
 		case r.Phase == api.PhaseWorking:
 			working = append(working, r)
 		default:
-			out.Resume = append(out.Resume, id)
+			out.Resume = append(out.Resume, c.id)
 		}
 	}
 	if err := rows.Close(); err != nil {
@@ -77,15 +77,14 @@ func (s *Store) MarkClaimReleased(ctx context.Context, id string) error {
 		return fmt.Errorf("store: release claim of %q: %w", id, err)
 	}
 	defer tx.Rollback()
-	var body string
-	err = tx.QueryRowContext(ctx, "SELECT body FROM runs WHERE id = ?", id).Scan(&body)
+	c, err := scanCols(tx.QueryRowContext(ctx, "SELECT "+runCols+" FROM runs WHERE id = ?", id))
 	if errors.Is(err, sql.ErrNoRows) {
 		return fmt.Errorf("%w: run %q", store.ErrNotFound, id)
 	}
 	if err != nil {
 		return fmt.Errorf("store: release claim of %q: %w", id, err)
 	}
-	r, err := decodeRun(id, body)
+	r, err := c.decode()
 	if err != nil {
 		return err
 	}
@@ -109,7 +108,7 @@ func (s *Store) MarkClaimReleased(ctx context.Context, id string) error {
 // ListUnreleasedClaims returns ended runs whose claim release was not recorded.
 func (s *Store) ListUnreleasedClaims(ctx context.Context) ([]*api.Run, []string, error) {
 	rows, err := s.db.QueryContext(ctx,
-		`SELECT id, body FROM runs WHERE claim_open = 1 AND phase IN (?, ?, ?, ?) ORDER BY created_at, id`,
+		`SELECT `+runCols+` FROM runs WHERE claim_open = 1 AND phase IN (?, ?, ?, ?) ORDER BY created_at, id`,
 		string(api.PhaseSucceeded), string(api.PhaseFailed), string(api.PhaseNeedsHuman), string(api.PhaseCancelled))
 	if err != nil {
 		return nil, nil, fmt.Errorf("store: list unreleased claims: %w", err)
@@ -118,13 +117,13 @@ func (s *Store) ListUnreleasedClaims(ctx context.Context) ([]*api.Run, []string,
 	runs := []*api.Run{}
 	var damaged []string
 	for rows.Next() {
-		var id, body string
-		if err := rows.Scan(&id, &body); err != nil {
+		c, err := scanCols(rows)
+		if err != nil {
 			return nil, nil, fmt.Errorf("store: list unreleased claims: %w", err)
 		}
-		r, err := decodeRun(id, body)
+		r, err := c.decode()
 		if err != nil {
-			damaged = append(damaged, id)
+			damaged = append(damaged, c.id)
 			continue
 		}
 		runs = append(runs, r)

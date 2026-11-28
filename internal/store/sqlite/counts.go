@@ -12,12 +12,6 @@ import (
 // The values are fixed constants, never input.
 var noAttempt = fmt.Sprintf("('%s', '%s', '%s')", api.EndCutOff, api.EndClaimLost, api.EndGoalNotApproved)
 
-// countRow is what a count reads of a run: its columns and its body.
-type countRow struct {
-	id, task, phase, held, end, key, body string
-	ticket, goal                          int
-}
-
 // countRuns runs the count query and, in the same transaction, reads the
 // rows it looked at, so that a damaged row is reported with the number. A
 // damaged row is counted by its columns. The ids come back oldest first.
@@ -36,7 +30,7 @@ func (s *Store) countRuns(ctx context.Context, what, scopeCol string, scope int,
 	// The runs that could change the number are every run of the ticket or
 	// goal that the where clause names, so look at the whole set.
 	rows, err := tx.QueryContext(ctx,
-		"SELECT id, task, phase, held_reason, end_reason, conc_lock, ticket, goal, body FROM runs WHERE "+scopeCol+" = ? ORDER BY created_at, id",
+		"SELECT "+runCols+" FROM runs WHERE "+scopeCol+" = ? ORDER BY created_at, id",
 		scope)
 	if err != nil {
 		return 0, nil, fmt.Errorf("store: %s: %w", what, err)
@@ -44,11 +38,11 @@ func (s *Store) countRuns(ctx context.Context, what, scopeCol string, scope int,
 	defer rows.Close()
 	var damaged []string
 	for rows.Next() {
-		var c countRow
-		if err := rows.Scan(&c.id, &c.task, &c.phase, &c.held, &c.end, &c.key, &c.ticket, &c.goal, &c.body); err != nil {
+		c, err := scanCols(rows)
+		if err != nil {
 			return 0, nil, fmt.Errorf("store: %s: %w", what, err)
 		}
-		if !c.agrees() {
+		if _, err := c.decode(); err != nil {
 			damaged = append(damaged, c.id)
 		}
 	}
@@ -56,16 +50,6 @@ func (s *Store) countRuns(ctx context.Context, what, scopeCol string, scope int,
 		return 0, nil, fmt.Errorf("store: %s: %w", what, err)
 	}
 	return n, damaged, nil
-}
-
-// agrees reports whether the body decodes and matches the columns.
-func (c countRow) agrees() bool {
-	r, err := api.ParseRun([]byte(c.body))
-	if err != nil {
-		return false
-	}
-	return r.ID == c.id && r.Task == c.task && string(r.Phase) == c.phase && r.HeldReason == c.held &&
-		r.EndReason == c.end && r.ConcurrencyKey == c.key && r.Ticket == c.ticket && r.Goal == c.goal
 }
 
 func checkTicket(ticket int) error {
@@ -109,7 +93,7 @@ func (s *Store) countEnded(ctx context.Context, ticket int, reason string) (int,
 		return 0, nil, err
 	}
 	return s.countRuns(ctx, fmt.Sprintf("count %s for ticket %d", reason, ticket), "ticket", ticket,
-		"end_reason = ? AND count_reset = 0", reason)
+		"end_reason = ? AND (count_reset = 0 OR NOT EXISTS (SELECT 1 FROM count_resets c WHERE c.ticket = runs.ticket))", reason)
 }
 
 // ResetCounts sets the cut-off and claim-lost counts of a ticket to zero.

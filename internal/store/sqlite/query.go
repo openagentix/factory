@@ -31,7 +31,7 @@ func (s *Store) ListRuns(ctx context.Context, f store.RunFilter) ([]*api.Run, []
 	if f.Task != "" {
 		where, args = append(where, "task = ?"), append(args, f.Task)
 	}
-	q := "SELECT id, body FROM runs"
+	q := "SELECT " + runCols + " FROM runs"
 	if len(where) > 0 {
 		q += " WHERE " + strings.Join(where, " AND ")
 	}
@@ -44,13 +44,13 @@ func (s *Store) ListRuns(ctx context.Context, f store.RunFilter) ([]*api.Run, []
 	runs := []*api.Run{}
 	var damaged []string
 	for rows.Next() {
-		var id, body string
-		if err := rows.Scan(&id, &body); err != nil {
+		c, err := scanCols(rows)
+		if err != nil {
 			return nil, nil, fmt.Errorf("store: list runs: %w", err)
 		}
-		r, err := decodeRun(id, body)
+		r, err := c.decode()
 		if err != nil {
-			damaged = append(damaged, id)
+			damaged = append(damaged, c.id)
 			continue
 		}
 		runs = append(runs, r)

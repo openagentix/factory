@@ -24,7 +24,8 @@ type FetchLimits struct {
 	// MaxBytes is the most the temporary repository may grow to.
 	MaxBytes int64
 	// MaxDuration is how long git may run. On expiry git and the programs it
-	// started are killed.
+	// started are killed: they run in one process group, and the group gets
+	// the kill.
 	MaxDuration time.Duration
 }
 

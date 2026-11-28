@@ -11,7 +11,6 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
-	"time"
 )
 
 // tokenEnv is the name of the environment variable that carries the token to
@@ -138,9 +137,9 @@ func (p *pusher) git(ctx context.Context, tmpHome string, c gitCall) (string, er
 	}
 	args = append(args, c.args...)
 	cmd := exec.CommandContext(ctx, p.gitPath, args...)
-	// Programs that git started may keep the output pipe open after git was
-	// killed. Do not wait for them for ever.
-	cmd.WaitDelay = 5 * time.Second
+	// Own process group: on cancel or timeout the whole group is killed, so
+	// the helper programs of git do not outlive it.
+	ownProcessGroup(cmd)
 	cmd.Env = []string{
 		"PATH=" + os.Getenv("PATH"),
 		"LC_ALL=C",

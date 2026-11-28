@@ -114,6 +114,12 @@ func (w *world) run(ticket int, phase api.Phase) string {
 	run := &api.Run{ID: id, Task: api.TaskImplement, Attempt: 1, Goal: 1, Ticket: ticket, Mode: api.ModeUnattended,
 		Method: api.MethodBuiltin, MethodUsed: api.MethodBuiltin, Trigger: api.TriggerRef{Kind: api.TriggerFactory, Ref: "#2"},
 		Limits: api.RunLimits{Deadline: "5m"}, Phase: phase, CreatedAt: w.clk.Now()}
+	switch phase {
+	case api.PhaseFailed:
+		run.EndReason = "check_failed"
+	case api.PhaseHeld:
+		run.HeldReason = api.HeldCap
+	}
 	if err := w.st.CreateRun(context.Background(), run); err != nil {
 		w.t.Fatal(err)
 	}

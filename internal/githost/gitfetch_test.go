@@ -426,4 +426,33 @@ func TestFetchedRepositoryIsAdoptedIntoTheFactoryRepository(t *testing.T) {
 	if got, _ := r.MirrorHead(ctx); got != fx.c1 {
 		t.Fatalf("mirror = %q", got)
 	}
+	f.Close()
+
+	// A history whose pack is far larger than a pipe buffer: 300 random files
+	// of 4 KB in three commits. The copy must work every time.
+	var last string
+	for c := 0; c < 3; c++ {
+		for i := 0; i < 100; i++ {
+			b := make([]byte, 4096)
+			_, _ = rand.Read(b)
+			must(t, os.WriteFile(filepath.Join(fx.work, "f"+sprintf("%d-%d", c, i)+".bin"), b, 0o644))
+		}
+		runGit(t, fx.work, "add", "-A")
+		runGit(t, fx.work, "commit", "-m", sprintf("big %d", c))
+		last = runGit(t, fx.work, "rev-parse", "HEAD")
+	}
+	runGit(t, fx.work, "push", "--force", fx.bare, last+":refs/heads/main")
+	for i := 0; i < 3; i++ {
+		f, err := p.fetchBranch(ctx, DefaultBranchInfo{Name: "main", Commit: last}, FetchLimits{})
+		must(t, err)
+		fresh := filepath.Join(t.TempDir(), "f.git")
+		must(t, repo.Init(fresh))
+		r2, err := repo.Open(fresh)
+		must(t, err)
+		must(t, r2.AdoptMirror(ctx, f.GitDir(), f.Commit, repo.ZeroID, repo.Limits{}))
+		if got, _ := r2.MirrorHead(ctx); got != last {
+			t.Fatalf("round %d: mirror = %q", i, got)
+		}
+		f.Close()
+	}
 }

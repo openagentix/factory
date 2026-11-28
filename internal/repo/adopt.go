@@ -5,11 +5,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 )
 
@@ -125,28 +126,13 @@ func checkAdoptSource(ctx context.Context, dstDir, srcGitDir string) (string, er
 	return abs, nil
 }
 
-// limitReader fails after more than max bytes.
-type limitReader struct {
-	r      io.Reader
-	left   int64
-	max    int64
-	hit    *atomic.Bool
-	cancel context.CancelFunc
-}
-
-func (l *limitReader) Read(p []byte) (int, error) {
-	n, err := l.r.Read(p)
-	l.left -= int64(n)
-	if l.left < 0 {
-		l.hit.Store(true)
-		l.cancel()
-		return 0, &TooBigError{Limit: l.max}
-	}
-	return n, err
-}
-
-// copyObjects runs `git pack-objects` in src and pipes the pack into
-// `git unpack-objects --strict` in dst.
+// copyObjects runs `git pack-objects` in src and `git unpack-objects --strict`
+// in dst, joined by one operating system pipe. This process never reads the
+// pipe: git writes into one end and git reads the other, so there is no copy
+// loop here that could be cut short, and no Wait that could close the pipe
+// while data is still in it. When one side ends, the other sees it at once:
+// the reader gets end of file, and the writer gets a broken pipe. When ctx
+// ends, both process groups are killed. Both exit codes are checked.
 func copyObjects(ctx context.Context, cancel context.CancelFunc, src, dst, commit string, max int64) error {
 	pack, c1, err := buildGit(ctx, src, nil, []string{"pack-objects", "--revs", "--stdout", "--quiet"})
 	if err != nil {
@@ -158,15 +144,17 @@ func copyObjects(ctx context.Context, cancel context.CancelFunc, src, dst, commi
 		return err
 	}
 	defer c2()
-	var packErr, unpackErr bytes.Buffer
-	pack.Stdin = strings.NewReader(commit + "\n")
-	pack.Stderr = &packErr
-	out, err := pack.StdoutPipe()
+	pr, pw, err := os.Pipe()
 	if err != nil {
 		return err
 	}
-	var hit atomic.Bool
-	unpack.Stdin = &limitReader{r: out, left: max, max: max, hit: &hit, cancel: cancel}
+	defer pr.Close()
+	defer pw.Close()
+	var packErr, unpackErr bytes.Buffer
+	pack.Stdin = strings.NewReader(commit + "\n")
+	pack.Stdout = pw
+	pack.Stderr = &packErr
+	unpack.Stdin = pr
 	unpack.Stderr = &unpackErr
 	if err := unpack.Start(); err != nil {
 		return gitError([]string{"unpack-objects"}, err, "")
@@ -176,17 +164,52 @@ func copyObjects(ctx context.Context, cancel context.CancelFunc, src, dst, commi
 		_ = unpack.Wait()
 		return gitError([]string{"pack-objects"}, err, "")
 	}
-	waitPack := pack.Wait()
-	waitUnpack := unpack.Wait()
+	// The children hold their own ends now.
+	_ = pw.Close()
+	_ = pr.Close()
+	// Wait for both at once. When one fails, stop the other: a sender that is
+	// stuck would not notice a receiver that has gone.
+	var waitPack, waitUnpack error
+	var failed atomic.Bool // a process failed on its own, before ctx ended
+	stop := func() {
+		if ctx.Err() == nil {
+			failed.Store(true)
+		}
+		cancel()
+	}
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		if waitPack = pack.Wait(); waitPack != nil && !signaled(waitPack) {
+			stop()
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		if waitUnpack = unpack.Wait(); waitUnpack != nil {
+			stop()
+		}
+	}()
+	wg.Wait()
 	switch {
-	case hit.Load():
+	case strings.Contains(unpackErr.String(), "exceeds maximum allowed size"):
 		return &TooBigError{Limit: max}
-	case ctx.Err() != nil:
+	case ctx.Err() != nil && !failed.Load():
 		return ctx.Err()
+	case waitUnpack != nil && (waitPack == nil || signaled(waitPack)):
+		return gitError([]string{"unpack-objects"}, waitUnpack, unpackErr.String())
 	case waitPack != nil:
 		return gitError([]string{"pack-objects"}, waitPack, packErr.String())
 	case waitUnpack != nil:
 		return gitError([]string{"unpack-objects"}, waitUnpack, unpackErr.String())
 	}
 	return nil
+}
+
+// signaled says whether a process was ended by a signal, such as the broken
+// pipe that follows when the reader of its output has gone.
+func signaled(err error) bool {
+	var ee *exec.ExitError
+	return errors.As(err, &ee) && ee.ExitCode() < 0
 }

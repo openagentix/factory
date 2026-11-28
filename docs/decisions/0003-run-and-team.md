@@ -108,6 +108,17 @@ At start, before the first cycle:
 - A finished run whose claim was not released is released now.
 - A `working` run with no live process while `oxf` kept running ends `failed` with `no_process` and uses an attempt.
 
+How the store keeps these (`internal/store`, built, not yet used):
+
+- `heldReason` and `endReason` are empty outside `held` and `failed`. An unknown code is invalid.
+- A run id is 1 to 31 characters with no dot, so `<run id>.<slot>` always fits a marker.
+- `concurrencyKey`, `input.base`, `input.subject`, `input.promptHash`, `startedOnHost` and the claim comment are set once. One change is allowed for the key: from empty to a value, for a run that was held with `key_busy`. A queued or held run with a key holds that key. A run held with `key_busy` is stored with no key.
+- `startedOnHost` is refused before the `working` phase.
+- An ended run cannot change. The one exception is recording that its claim was released.
+- Publish step kinds are `push`, `open_pr`, `comment` and `label`. The plan of a run is stored once; a different plan for the same run is refused.
+- Every read compares the stored body with the stored columns. A row that does not agree is damaged. A damaged row is named in every list and count, and a ticket with one is held. A damaged unfinished row can be ended by a logged repair call. It then counts as an attempt if it had started, frees its key, and is listed apart.
+- Counts of cut-offs and lost claims are reset by a logged call. The reset never changes attempts.
+
 ### Cut-off runs
 
 A cut-off run still uses no attempt, as 0001 says. A separate limit is added: **three cut-offs per ticket, then `factory:needs-human`.** **(call)** Why: the agent runs as the same user as `oxf` and can stop it, so without a limit each stop is a free try.
@@ -303,6 +314,7 @@ A commit a teammate's machine makes is signed off in that teammate's own name, f
 - **A repository that was renamed or moved** is noticed from the names in the host's answers and stops these reads. One case is not noticed: between the two requests that read the default branch, the repository is renamed and a new one is made at the old name.
 - None of these reads has run against a real host. What the host sends for a label put on when an issue is made, for a forked repository and for a bot's permission is not confirmed.
 - **Fetching the default branch (`internal/githost`, `internal/repo`), built and not yet used.** Memory is not bounded by the size limit: git inflates each object to check it, and a small pack can hold a very large object. Only the time limit stops that. If `oxf` itself is killed outright, git's helper programs can live for about two more minutes with the token in their environment. Each fetch that moves the mirror adds one pack, and nothing repacks them yet. A push that runs longer than one hour can have its work directory removed by another `oxf` that starts; it then fails. A crash can leave one unfinished copy, at most the size limit, until the next clean-up. A mirror ref that an agent running as the same user turned into a symbolic ref is followed (record 0002). A default branch that was force-pushed is taken as it is. Only one `oxf` process per factory repository is covered.
+- **The store additions (`internal/store`), built and not yet used.** A row that ended and was damaged later cannot be repaired: its ticket stays held and the Floor screen cannot read the store until a person edits the database. A later version that makes a stored rule stricter would cause this for old rows, so such a change needs a migration. The repair call trusts the phase column: a row whose phase and `worked` columns were both changed by hand loses its attempt. A damaged row from before the claim comment had its own column cannot have its release recorded. The store does not enforce the order of publish steps. Keys that differ only in letter case are different keys. Commit ids are 40 characters only. Cut-offs from before the upgrade count toward the limit. Old review runs have no subject and read as damaged; only the demo wrote them.
 
 ## Not settled
 
@@ -320,3 +332,5 @@ On 2026-11-27 record 0004 changed these rules: an `oxf:answer` comment from a tr
 On 2026-11-28 the Limits gained the git host reads built for the orchestrator: label actor, the factory's own pull requests, the default branch.
 
 On 2026-11-28 the Limits gained the fetch of the default branch.
+
+On 2026-11-29 the run record rules of the store were written down, and the Limits gained the store additions.

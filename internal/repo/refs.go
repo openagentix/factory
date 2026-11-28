@@ -26,6 +26,9 @@ const (
 // commit must exist and must be a commit. old is the commit the ref must have
 // now, as a full id, or ZeroID if the ref must not exist. If the ref has
 // another value, SetRef changes nothing and returns a *RefConflictError.
+// One exception: if the ref already names commit, SetRef returns nil whatever
+// old was. If the ref cannot be read again after a failed update, it returns
+// a *RefStateUnknownError: the caller must not assume that nothing changed.
 func (r *Repo) SetRef(ctx context.Context, ref, commit, old string) error {
 	if err := r.check(ctx); err != nil {
 		return err

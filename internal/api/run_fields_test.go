@@ -70,6 +70,10 @@ func TestRunValidateNewFields(t *testing.T) {
 		{"started on host is zero", func(r *Run) { r.StartedOnHost = &time.Time{} }, "startedOnHost: "},
 		{"bad id", func(r *Run) { r.ID = "r 1" }, "id: "},
 		{"id with a marker break", func(r *Run) { r.ID = "r-->1" }, "id: "},
+		{"id of 31 characters", func(r *Run) { r.ID = strings.Repeat("a", 31) }, ""},
+		{"id of 32 characters", func(r *Run) { r.ID = strings.Repeat("a", 32) }, "id: "},
+		{"id with a dot", func(r *Run) { r.ID = "r.1" }, "id: "},
+		{"subject run with a dot", func(r *Run) { review(r); r.Input.Subject.Run = "r.1" }, "input.subject.run: "},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

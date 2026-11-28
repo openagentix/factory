@@ -91,7 +91,7 @@ type RunClaim struct {
 }
 
 var (
-	runIDRE    = regexp.MustCompile(`^[A-Za-z0-9._-]{1,64}$`)
+	runIDRE    = regexp.MustCompile(`^[A-Za-z0-9_-]{1,31}$`)
 	fullCommit = regexp.MustCompile(`^[0-9a-f]{40}$`)
 	keyRE      = regexp.MustCompile(`^[\x21-\x7e]{1,200}$`)
 )

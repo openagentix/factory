@@ -252,13 +252,19 @@ func TestBuildEvidence_SameBundleWhateverTheWorkerClaims(t *testing.T) {
 
 func TestBuildEvidence_MissingWorkerFactsAreAnError(t *testing.T) {
 	cases := map[string]func(*EvidenceInput){
-		"no name":          func(in *EvidenceInput) { in.Worker.Name = "" },
-		"no version":       func(in *EvidenceInput) { in.Worker.Version = "" },
-		"blank version":    func(in *EvidenceInput) { in.Worker.Version = "  " },
-		"name not task's":  func(in *EvidenceInput) { in.Worker.Name = "codex" },
-		"no usage":         func(in *EvidenceInput) { in.Usage = api.Usage{} },
-		"no billing":       func(in *EvidenceInput) { in.Usage.Billing = "" },
-		"task has no work": func(in *EvidenceInput) { in.Task.Spec.Worker = api.Worker{} },
+		"no name":                      func(in *EvidenceInput) { in.Worker.Name = "" },
+		"no version":                   func(in *EvidenceInput) { in.Worker.Version = "" },
+		"blank version":                func(in *EvidenceInput) { in.Worker.Version = "  " },
+		"name not task's":              func(in *EvidenceInput) { in.Worker.Name = "codex" },
+		"usage all zero":               func(in *EvidenceInput) { in.Usage = api.Usage{} },
+		"billing empty but counts set": func(in *EvidenceInput) { in.Usage.Billing = "" },
+		"billing not known":            func(in *EvidenceInput) { in.Usage.Billing = "free" },
+		"version has newline":          func(in *EvidenceInput) { in.Worker.Version = "2.1\nforged" },
+		"version has control":          func(in *EvidenceInput) { in.Worker.Version = "2.1\x00" },
+		"version not ascii":            func(in *EvidenceInput) { in.Worker.Version = "2.1.\u00e9" },
+		"version too long":             func(in *EvidenceInput) { in.Worker.Version = strings.Repeat("1", 65) },
+		"name has newline":             func(in *EvidenceInput) { in.Worker.Name = "claude-code\n" },
+		"task has no work":             func(in *EvidenceInput) { in.Task.Spec.Worker = api.Worker{} },
 	}
 	for name, mod := range cases {
 		in := baseInput(modified("a.go"))
@@ -282,5 +288,15 @@ func TestBuildEvidence_EmptyModelStaysEmpty(t *testing.T) {
 	}
 	if b.Evidence.Worker.Model != "" {
 		t.Errorf("model = %q: the worker's own claim must not fill it", b.Evidence.Worker.Model)
+	}
+}
+
+func TestBuildEvidence_WorkerVersionLimits(t *testing.T) {
+	for _, v := range []string{"2.1.326", "2.1.326 (Claude Code)", strings.Repeat("1", 64), "0.170.0"} {
+		in := baseInput(modified("a.go"))
+		in.Worker.Version = v
+		if _, err := BuildEvidence(in); err != nil {
+			t.Errorf("version %q: %v", v, err)
+		}
 	}
 }

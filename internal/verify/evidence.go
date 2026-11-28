@@ -50,6 +50,9 @@ type WorkerFacts struct {
 	Version string
 }
 
+// MaxWorkerFactBytes is the longest worker name or version.
+const MaxWorkerFactBytes = 64
+
 // UsageSourceHarness is the source of usage counted from the event stream.
 const UsageSourceHarness = "harness"
 
@@ -161,6 +164,8 @@ func checkWorkerFacts(in EvidenceInput) error {
 		return fmt.Errorf("evidence: the worker name is required from the caller")
 	case strings.TrimSpace(in.Worker.Version) == "":
 		return fmt.Errorf("evidence: the worker version is required from the caller")
+	case !plainFact(in.Worker.Name) || !plainFact(in.Worker.Version):
+		return fmt.Errorf("evidence: the worker name and version must be %d printable ASCII characters or fewer", MaxWorkerFactBytes)
 	case in.Worker.Name != in.Task.Spec.Worker.Harness:
 		return fmt.Errorf("evidence: the harness that ran is not the harness the task names")
 	case in.Usage.Billing == "":
@@ -174,4 +179,19 @@ func nonNil(s []string) []string {
 		return []string{}
 	}
 	return s
+}
+
+// plainFact reports whether s is printable ASCII (space to ~), no longer than
+// MaxWorkerFactBytes. A program prints its own version, so the text is not
+// trusted: no newline, no control character, no other script.
+func plainFact(s string) bool {
+	if len(s) > MaxWorkerFactBytes {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < 0x20 || s[i] > 0x7e {
+			return false
+		}
+	}
+	return true
 }

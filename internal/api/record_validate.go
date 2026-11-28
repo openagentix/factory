@@ -222,5 +222,6 @@ func (r *Run) Validate() error {
 	if r.Provenance != nil {
 		p.addNested("provenance", r.Provenance.Validate())
 	}
+	r.checkRunFields(&p)
 	return p.err()
 }

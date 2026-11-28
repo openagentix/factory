@@ -8,6 +8,9 @@ There is no release yet. While the version is 0.x, minor releases can change int
 
 ### Changed
 
+- A task with no stored level now reads as off and not set. Before, it read as level 2.
+- At start, only a run that was working is cut off. A run that was verifying or publishing is left to be continued.
+- An old database is upgraded when it is opened. An old failed run becomes `bad_result`, or `cut_off` if a restart cut it off. An old held run becomes `read_failed`.
 - Decision record 0004 now fixes the replies, the refusal codes and sentences, the idempotency key, the undo preview and the answer text rules for the actions. Design only: the actions are not built.
 - The audience is now small engineering teams first, then larger organisations. Solo founders who are not engineers are not the audience.
 - Team work is part of the core design, and the v0.1 build order has a team basics step.
@@ -24,6 +27,7 @@ There is no release yet. While the version is 0.x, minor releases can change int
 
 ### Added
 
+- The store now holds what the run engine needs, and nothing uses it yet. A run record has a held reason, an end reason, a concurrency key, the commit it was built on, the subject of a review, its claim and the host's start time. At most one unfinished run can hold a key. Publish steps are stored as planned, then done with the host's id. Cut-offs, lost claims, attempts per ticket and per goal are counted, and a damaged row is named, never left out of a count. A goal's acceptance source is stored. Run ids are now time-ordered random ids.
 - The factory can fetch a project's default branch. It fetches that one branch with the propose token into a new temporary repository, with no hooks, no redirects and no submodules, and within a time and a size limit. The head must equal the head the host reports. The history is then checked strictly, kept as one pack inside the size limit, and the factory's mirror moves only if it still has the value the caller read. Git's helper programs are stopped with git at a time limit. Work directories that a crash left are removed by a sweep. Tested with local repositories and a local test server only. Nothing calls it yet.
 - The git host layer can now read the default branch name and head, tell who last put a label on an issue, and list the pull requests the factory opened. A list that is cut short, an answer from a repository that seems to have moved, a look-alike label name, and an actor that is `ghost` or a bot all give "unknown" or an error, never an answer. The fake git host now refuses a pull request whose head or base branch is missing. Built and tested on the fake and on a local test server. Not run against a real host, and nothing uses it yet.
 - Accept, Cancel and Undo work in the demo. Accept asks once more before it acts. Undo is in a piece's detail panel: it first shows which changes would leave the holding area, then asks. Cancel is offered only when a merge started and did not finish. Each press is tied to the state the screen showed and is refused with a plain sentence when that changed. When the git host fails half way, the factory finishes or repairs the step by itself on its next round. Undo after Accept is not built.

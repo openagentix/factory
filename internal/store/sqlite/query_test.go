@@ -26,6 +26,7 @@ func TestListRuns(t *testing.T) {
 	mk := func(id string, ticket, goal int, task string, phase api.Phase, age int) {
 		r := newRun(id, ticket)
 		r.Goal, r.Task, r.Phase = goal, task, phase
+		settle(r)
 		r.CreatedAt = t0.Add(time.Duration(age) * time.Minute)
 		if phase.IsTerminal() || phase == api.PhaseWorking {
 			start := r.CreatedAt
@@ -78,6 +79,7 @@ func TestCountAttempts(t *testing.T) {
 	add := func(id string, ticket int, task string, phase api.Phase, started bool) {
 		r := newRun(id, ticket)
 		r.Task = task
+		settle(r)
 		if err := s.CreateRun(ctx, r); err != nil {
 			t.Fatal(err)
 		}
@@ -91,6 +93,7 @@ func TestCountAttempts(t *testing.T) {
 		}[phase]
 		for _, p := range path {
 			r.Phase = p
+			settle(r)
 			if started && (p == api.PhaseFailed || p == api.PhaseCancelled) {
 				now := t0.Add(time.Minute)
 				r.StartedAt = &now
@@ -107,10 +110,10 @@ func TestCountAttempts(t *testing.T) {
 	add("f1", 1, api.TaskImplement, api.PhaseFailed, true)   // failed after work: yes
 	add("r", 1, api.TaskReview, api.PhaseSucceeded, true)    // review has no attempts: no
 	add("o", 2, api.TaskImplement, api.PhaseSucceeded, true) // other ticket: no
-	if got, err := s.CountAttempts(ctx, 1); err != nil || got != 3 {
+	if got, dmg, err := s.CountAttempts(ctx, 1); err != nil || len(dmg) != 0 || got != 3 {
 		t.Errorf("CountAttempts(1) = %d, %v; want 3", got, err)
 	}
-	if got, _ := s.CountAttempts(ctx, 77); got != 0 {
+	if got, _, _ := s.CountAttempts(ctx, 77); got != 0 {
 		t.Errorf("CountAttempts(77) = %d, want 0", got)
 	}
 }
@@ -128,6 +131,7 @@ func TestFailInterrupted(t *testing.T) {
 	} {
 		r := newRun(c.id, 5)
 		r.Phase = c.phase
+		settle(r)
 		if c.phase != api.PhaseQueued && c.phase != api.PhaseHeld {
 			start := t0.Add(time.Minute)
 			r.StartedAt = &start
@@ -140,36 +144,40 @@ func TestFailInterrupted(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if before, _ := s.CountAttempts(ctx, 5); before != 5 { // working, verifying, publishing, done, human
+	if before, _, _ := s.CountAttempts(ctx, 5); before != 5 { // working, verifying, publishing, done, human
 		t.Fatalf("attempts before = %d, want 5", before)
 	}
-	marked, damaged, err := s.FailInterrupted(ctx)
-	if err != nil || len(damaged) != 0 {
-		t.Fatalf("FailInterrupted = %v, %v, %v", marked, damaged, err)
+	got, err := s.FailInterrupted(ctx)
+	if err != nil || len(got.Damaged) != 0 {
+		t.Fatalf("FailInterrupted = %+v, %v", got, err)
 	}
-	sort.Strings(marked)
-	if want := []string{"publishing", "verifying", "working"}; !reflect.DeepEqual(marked, want) {
-		t.Fatalf("marked %v, want %v", marked, want)
+	if want := []string{"working"}; !reflect.DeepEqual(got.CutOff, want) {
+		t.Fatalf("cut off %v, want %v", got.CutOff, want)
 	}
-	for _, id := range marked {
-		r, _ := s.GetRun(ctx, id)
-		if r.Phase != api.PhaseFailed || r.FinishedAt == nil || r.FinishedAt.Location() != time.UTC {
-			t.Errorf("%s: phase %s finished %v", id, r.Phase, r.FinishedAt)
-		}
+	sort.Strings(got.Resume)
+	if want := []string{"publishing", "verifying"}; !reflect.DeepEqual(got.Resume, want) {
+		t.Fatalf("resume %v, want %v", got.Resume, want)
 	}
-	// No work was lost for queued and held runs. They stay as they were.
+	r, _ := s.GetRun(ctx, "working")
+	if r.Phase != api.PhaseFailed || r.EndReason != api.EndCutOff || r.FinishedAt == nil || r.FinishedAt.Location() != time.UTC {
+		t.Errorf("working: phase %s reason %q finished %v", r.Phase, r.EndReason, r.FinishedAt)
+	}
+	// Verifying and publishing runs are not changed. Queued and held runs
+	// lost no work. They stay as they were.
 	for id, want := range map[string]api.Phase{"queued": api.PhaseQueued, "held": api.PhaseHeld,
+		"verifying": api.PhaseVerifying, "publishing": api.PhasePublishing,
 		"done": api.PhaseSucceeded, "human": api.PhaseNeedsHuman} {
 		if r, _ := s.GetRun(ctx, id); r.Phase != want || r.FinishedAt != nil && !want.IsTerminal() {
 			t.Errorf("%s changed to %s", id, r.Phase)
 		}
 	}
-	// Cut off runs use no attempt: only the two finished ones count.
-	if after, _ := s.CountAttempts(ctx, 5); after != 2 {
-		t.Errorf("attempts after = %d, want 2", after)
+	// The cut-off run uses no attempt.
+	if after, _, _ := s.CountAttempts(ctx, 5); after != 4 {
+		t.Errorf("attempts after = %d, want 4", after)
 	}
-	if again, _, _ := s.FailInterrupted(ctx); len(again) != 0 {
-		t.Errorf("second call marked %v", again)
+	again, _ := s.FailInterrupted(ctx)
+	if len(again.CutOff) != 0 || len(again.Resume) != 2 {
+		t.Errorf("second call: %+v", again)
 	}
 }
 
@@ -213,11 +221,11 @@ func TestDamagedRowsDoNotBreakOthers(t *testing.T) {
 	if !reflect.DeepEqual(ids(runs), []string{"good", "goodwork"}) || !reflect.DeepEqual(damaged, []string{"bad", "badwork"}) {
 		t.Errorf("runs %v, damaged %v", ids(runs), damaged)
 	}
-	marked, damaged, err := s.FailInterrupted(ctx)
+	got, err := s.FailInterrupted(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !reflect.DeepEqual(marked, []string{"goodwork"}) || !reflect.DeepEqual(damaged, []string{"badwork"}) {
-		t.Errorf("marked %v, damaged %v", marked, damaged)
+	if !reflect.DeepEqual(got.CutOff, []string{"goodwork"}) || !reflect.DeepEqual(got.Damaged, []string{"badwork"}) {
+		t.Errorf("cut off %v, damaged %v", got.CutOff, got.Damaged)
 	}
 }

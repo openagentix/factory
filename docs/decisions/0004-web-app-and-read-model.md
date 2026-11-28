@@ -370,8 +370,7 @@ Checked against `internal/` on 2026-11-27:
 - Markers count only from the factory's own user, not from trusted people. `oxf:answer` is recognised only for the factory's own login.
 - The earliest claim is picked by creation time, not by lowest comment id. There is no parser for claim releases.
 - Edit detection uses an update time that record 0003 lists as unproven.
-- `GetLevel` returns autopilot when no level is set.
-- Runs have no phase-change time, held reason or end reason.
+- Runs have no phase-change time. They have a held reason and an end reason since 2026-11-29, and a missing level reads as off; the read model does not use the reasons yet.
 - Risk reasons are free text with paths, not codes, so a phrase cannot be chosen from them yet.
 - Not stored anywhere: the sealed gate decision, the accept time, the pause flag, a goal's approval time, and the lane (quick until the standard lane exists). A goal's course needs trajectory rules, added to the backend order; until then the chip reads "Course: not built yet".
 

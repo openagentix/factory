@@ -193,6 +193,10 @@ func (p Phase) IsTerminal() bool {
 type RunInput struct {
 	Task       *Task  `json:"task,omitempty"`
 	PromptHash string `json:"promptHash,omitempty"`
+	// Base is the full commit id the work was built on.
+	Base string `json:"base,omitempty"`
+	// Subject is the change a review run looks at. Only a review run has one.
+	Subject *RunSubject `json:"subject,omitempty"`
 }
 
 // RunOutputs records what a run produced on the git host.
@@ -223,6 +227,18 @@ type Run struct {
 	CreatedAt  time.Time  `json:"createdAt"`
 	StartedAt  *time.Time `json:"startedAt,omitempty"`
 	FinishedAt *time.Time `json:"finishedAt,omitempty"`
+
+	// HeldReason is required in the held phase and empty otherwise.
+	HeldReason string `json:"heldReason,omitempty"`
+	// EndReason is required in the failed phase and empty otherwise.
+	EndReason string `json:"endReason,omitempty"`
+	// ConcurrencyKey is the resolved key. At most one unfinished run holds
+	// a key. Empty means the run holds none.
+	ConcurrencyKey string `json:"concurrencyKey,omitempty"`
+	// Claim is the claim comment of the run and whether its release was posted.
+	Claim *RunClaim `json:"claim,omitempty"`
+	// StartedOnHost is the host's time when the run started.
+	StartedOnHost *time.Time `json:"startedOnHost,omitempty"`
 }
 
 // Event kinds in events.jsonl.

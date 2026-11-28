@@ -2,6 +2,7 @@ package collect
 
 import (
 	"context"
+	"database/sql"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -67,14 +68,15 @@ func (h hidingHost) ListIssues(ctx context.Context, label string) ([]githost.Iss
 }
 
 type world struct {
-	t     *testing.T
-	clk   *fakeClock
-	host  *githost.Fake
-	st    *sqlite.Store
-	stg   *staging.MemStore
-	led   *memLedger
-	repo  *repo.Repo
-	nextN int
+	t      *testing.T
+	clk    *fakeClock
+	host   *githost.Fake
+	st     *sqlite.Store
+	stg    *staging.MemStore
+	led    *memLedger
+	repo   *repo.Repo
+	nextN  int
+	dbPath string
 }
 
 // newWorld has goal 1 and tickets 2 and 3 on the host, all ready.
@@ -90,7 +92,8 @@ func newWorld(t *testing.T) *world {
 			{Title: "Two", Body: "t", Labels: []string{githost.LabelReady}, Author: "factory-bot", Association: "NONE"},
 		}}
 	h := githost.NewFake(fx, clk.Now)
-	st, err := sqlite.Open(ctx, filepath.Join(t.TempDir(), "oxf.db"))
+	dbPath := filepath.Join(t.TempDir(), "oxf.db")
+	st, err := sqlite.Open(ctx, dbPath)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -103,7 +106,7 @@ func newWorld(t *testing.T) *world {
 	if err != nil {
 		t.Fatal(err)
 	}
-	return &world{t: t, clk: clk, host: h, st: st, stg: staging.NewMemStore(), repo: r,
+	return &world{dbPath: dbPath, t: t, clk: clk, host: h, st: st, stg: staging.NewMemStore(), repo: r,
 		led: &memLedger{f: LedgerFacts{Runs: map[string]RunFacts{}, Applied: map[string]time.Time{}, MaxAttempts: 3}}}
 }
 
@@ -114,6 +117,12 @@ func (w *world) run(ticket int, phase api.Phase) string {
 	run := &api.Run{ID: id, Task: api.TaskImplement, Attempt: 1, Goal: 1, Ticket: ticket, Mode: api.ModeUnattended,
 		Method: api.MethodBuiltin, MethodUsed: api.MethodBuiltin, Trigger: api.TriggerRef{Kind: api.TriggerFactory, Ref: "#2"},
 		Limits: api.RunLimits{Deadline: "5m"}, Phase: phase, CreatedAt: w.clk.Now()}
+	switch phase {
+	case api.PhaseFailed:
+		run.EndReason = "check_failed"
+	case api.PhaseHeld:
+		run.HeldReason = api.HeldCap
+	}
 	if err := w.st.CreateRun(context.Background(), run); err != nil {
 		w.t.Fatal(err)
 	}
@@ -254,5 +263,32 @@ func TestAcceptedThenNewerRunWithTicketMissingIsNotRead(t *testing.T) {
 	f := floor.Project(Collect(context.Background(), w.sources(hidingHost{w.host, 3})))
 	if f.Sources[floor.SourceHost] != floor.SourceReadFailed {
 		t.Fatalf("host is %s", f.Sources[floor.SourceHost])
+	}
+}
+
+// A damaged run that is not ended blanks the store source, as it must. A run
+// that EndDamaged ended does not: the screen is read again.
+func TestEndedDamagedRunDoesNotBlankTheStore(t *testing.T) {
+	ctx := context.Background()
+	w := newWorld(t)
+	id := w.run(2, api.PhaseWorking)
+	db, err := sql.Open("sqlite3", "file:"+w.dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if _, err := db.Exec("UPDATE runs SET body = '{\"id\":\"x\",\"mystery\":1}' WHERE id = ?", id); err != nil {
+		t.Fatal(err)
+	}
+	f := floor.Project(Collect(ctx, w.sources(w.host)))
+	if f.Sources[floor.SourceStore] != floor.SourceReadFailed {
+		t.Fatalf("a live damaged run: store is %s, want read_failed", f.Sources[floor.SourceStore])
+	}
+	if err := w.st.EndDamaged(ctx, id); err != nil {
+		t.Fatal(err)
+	}
+	f = floor.Project(Collect(ctx, w.sources(w.host)))
+	if f.Sources[floor.SourceStore] != floor.SourceOK {
+		t.Fatalf("an ended damaged run: store is %s, want ok", f.Sources[floor.SourceStore])
 	}
 }

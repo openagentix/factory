@@ -107,11 +107,13 @@ func TestUpdateRunPhase(t *testing.T) {
 			s := openTemp(t)
 			r := newRun("r1", 1)
 			r.Phase = tc.from
+			settle(r)
 			if err := s.CreateRun(ctx, r); err != nil {
 				t.Fatal(err)
 			}
 			next := *r
 			next.Phase = tc.to
+			settle(&next)
 			err := s.UpdateRun(ctx, &next)
 			if !errors.Is(err, tc.wantErr) || (tc.wantErr == nil && err != nil) {
 				t.Fatalf("UpdateRun error = %v, want %v", err, tc.wantErr)
@@ -187,10 +189,11 @@ func TestTerminalRunsNeverChange(t *testing.T) {
 			s := openTemp(t)
 			r := newRun("r1", 1)
 			r.Phase = phase
+			settle(r)
 			if err := s.CreateRun(ctx, r); err != nil {
 				t.Fatal(err)
 			}
-			before, _ := s.CountAttempts(ctx, 1)
+			before, _, _ := s.CountAttempts(ctx, 1)
 			edit := *r
 			start, end := t0.Add(time.Minute), t0.Add(2*time.Minute)
 			edit.StartedAt, edit.FinishedAt = &start, &end
@@ -202,7 +205,7 @@ func TestTerminalRunsNeverChange(t *testing.T) {
 			if !reflect.DeepEqual(got, r) {
 				t.Errorf("a terminal run was rewritten: %+v", got)
 			}
-			if n, _ := s.CountAttempts(ctx, 1); n != before {
+			if n, _, _ := s.CountAttempts(ctx, 1); n != before {
 				t.Errorf("attempts changed from %d to %d", before, n)
 			}
 		})

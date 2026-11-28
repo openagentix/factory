@@ -16,6 +16,8 @@ spec:
   repository: acme/widgets
   defaultWorker:
     harness: claude-code
+  trustedLogins:
+    - { login: alice, id: 1001 }
   maxOpenAgentPullRequests: 3
   pollInterval: 2m
   acceptancePath: acceptance
@@ -182,6 +184,7 @@ metadata: { name: main }
 spec:
   repository: acme/widgets
   defaultWorker: { harness: claude-code }
+  trustedLogins: [{ login: alice, id: 1001 }]
 `
 	f, err := ParseFactory([]byte(min))
 	if err != nil {
@@ -292,6 +295,7 @@ metadata: { name: main }
 spec:
   repository: acme/widgets
   defaultWorker: { harness: claude-code }
+  trustedLogins: [{ login: alice, id: 1001 }]
 `
 
 func TestFactoryRoundTripKeepsEmptyProtectedPaths(t *testing.T) {

@@ -179,7 +179,9 @@ func acceptanceScriptFor(goal int) harness.StubScript {
 func factoryFile() *api.Factory {
 	f := &api.Factory{Spec: api.FactorySpec{
 		Repository: repoName,
-		RiskPaths:  api.RiskPaths{Security: []string{"auth/**"}},
+		// A made-up login for the made-up project.
+		TrustedLogins: []api.TrustedLogin{{Login: "demo-owner", ID: 1}},
+		RiskPaths:     api.RiskPaths{Security: []string{"auth/**"}},
 	}}
 	f.ApplyDefaults()
 	return f

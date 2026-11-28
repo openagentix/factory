@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"regexp"
 	"strings"
+	"time"
 )
 
 // Defaults for optional factory fields.
@@ -14,6 +15,13 @@ const (
 	DefaultPollInterval             = "1m"
 	// DefaultAcceptancePath is the root of the acceptance checks.
 	DefaultAcceptancePath = "acceptance"
+	// DefaultClaimExpiry is how long a ticket claim lives (record 0003).
+	DefaultClaimExpiry = "2h"
+	// MinClaimMargin is added to the longest task deadline. The claim expiry
+	// must be more than the sum, so verify and publish fit inside a claim.
+	MinClaimMargin = 30 * time.Minute
+	// MaxTrustedLogins is the most logins the list may hold.
+	MaxTrustedLogins = 20
 	// FactoryDir is the directory in the repository that holds the factory's
 	// own files. It is always protected.
 	FactoryDir = ".factory"
@@ -44,10 +52,26 @@ type FactorySpec struct {
 	AcceptancePath string `json:"acceptancePath,omitempty" yaml:"acceptancePath,omitempty"`
 	// Start is the optional command that lets Try it start the application.
 	Start string `json:"start,omitempty" yaml:"start,omitempty"`
+	// TrustedLogins lists the people whose words count (record 0003). It is
+	// required: a missing or empty list stops the load.
+	TrustedLogins []TrustedLogin `json:"trustedLogins" yaml:"trustedLogins"`
+	// ClaimExpiry is a duration string. It defaults to 2h.
+	ClaimExpiry string `json:"claimExpiry,omitempty" yaml:"claimExpiry,omitempty"`
+	// LockTickets is nil only before defaults are applied. An absent field
+	// reads as true. An explicit false is kept.
+	LockTickets *bool `json:"lockTickets,omitempty" yaml:"lockTickets,omitempty"`
 	// ProtectedPaths adds to the fixed protected paths. Nil means the
 	// default. An empty list removes the default.
 	ProtectedPaths []string  `json:"protectedPaths,omitempty" yaml:"protectedPaths,omitempty"`
 	RiskPaths      RiskPaths `json:"riskPaths,omitempty" yaml:"riskPaths,omitempty"`
+}
+
+// TrustedLogin is one account on the trusted list. The id is the account's
+// numeric id on the git host. A login alone is never trusted, because a
+// login can be renamed and reused.
+type TrustedLogin struct {
+	Login string `json:"login" yaml:"login"`
+	ID    int64  `json:"id" yaml:"id"`
 }
 
 // RiskPaths lists the path patterns that raise the risk of a change, by kind.
@@ -98,6 +122,56 @@ func (f *Factory) ApplyDefaults() {
 	if f.Spec.ProtectedPaths == nil {
 		f.Spec.ProtectedPaths = DefaultProtectedPaths()
 	}
+	if f.Spec.ClaimExpiry == "" {
+		f.Spec.ClaimExpiry = DefaultClaimExpiry
+	}
+	if f.Spec.LockTickets == nil {
+		t := true
+		f.Spec.LockTickets = &t
+	}
+}
+
+// loginPattern is 1 to 39 ASCII letters, digits and "-". The two rules on
+// dashes are checked apart.
+var loginPattern = regexp.MustCompile(`\A[A-Za-z0-9-]{1,39}\z`)
+
+// asciiLower lowers only A to Z, never with Unicode case folding.
+func asciiLower(s string) string {
+	b := []byte(s)
+	for i, c := range b {
+		if c >= 'A' && c <= 'Z' {
+			b[i] = c + 'a' - 'A'
+		}
+	}
+	return string(b)
+}
+
+func (f *Factory) checkTrusted(p *problems) {
+	list := f.Spec.TrustedLogins
+	if len(list) < 1 || len(list) > MaxTrustedLogins {
+		p.add("spec.trustedLogins", "must hold 1 to %d logins", MaxTrustedLogins)
+	}
+	logins, ids := map[string]bool{}, map[int64]bool{}
+	for i, l := range list {
+		field := fmt.Sprintf("spec.trustedLogins[%d]", i)
+		low := asciiLower(l.Login)
+		switch {
+		case !loginPattern.MatchString(l.Login) || strings.HasPrefix(l.Login, "-") || strings.HasSuffix(l.Login, "-") || strings.Contains(l.Login, "--"):
+			p.add(field+".login", "must be 1 to 39 ASCII letters, digits and -, with no - at either end and no --")
+		case low == "ghost":
+			p.add(field+".login", "must not be a placeholder account")
+		case logins[low]:
+			p.add(field+".login", "duplicate login (logins are compared in ASCII lower case)")
+		}
+		logins[low] = true
+		switch {
+		case l.ID <= 0:
+			p.add(field+".id", "must be above 0")
+		case ids[l.ID]:
+			p.add(field+".id", "duplicate id")
+		}
+		ids[l.ID] = true
+	}
 }
 
 var repoName = regexp.MustCompile(`^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$`)
@@ -119,6 +193,13 @@ func (f *Factory) Validate() error {
 	ap := f.Spec.AcceptancePath
 	if !cleanRelativePath(ap) || strings.ContainsAny(ap, "*?[{ ") {
 		p.add("spec.acceptancePath", "must be a plain relative directory below the repository root: no leading /, no trailing /, no empty, . or .. part, no glob character (* ? [ {) and no space")
+	}
+	f.checkTrusted(&p)
+	if d, err := time.ParseDuration(f.Spec.ClaimExpiry); err != nil || d <= 0 {
+		p.add("spec.claimExpiry", "must be a positive duration such as 2h")
+	}
+	if f.Spec.LockTickets == nil {
+		p.add("spec.lockTickets", "must be set (call ApplyDefaults first)")
 	}
 	f.checkPaths(&p)
 	return p.err()
@@ -222,14 +303,17 @@ func patternsOverlap(a, b string) bool {
 // this, omitempty would drop an empty list and a re-parse would bring back the
 // default.
 type factorySpecWire struct {
-	Repository               string    `json:"repository" yaml:"repository"`
-	DefaultWorker            Worker    `json:"defaultWorker" yaml:"defaultWorker"`
-	MaxOpenAgentPullRequests int       `json:"maxOpenAgentPullRequests,omitempty" yaml:"maxOpenAgentPullRequests,omitempty"`
-	PollInterval             string    `json:"pollInterval,omitempty" yaml:"pollInterval,omitempty"`
-	AcceptancePath           string    `json:"acceptancePath,omitempty" yaml:"acceptancePath,omitempty"`
-	Start                    string    `json:"start,omitempty" yaml:"start,omitempty"`
-	ProtectedPaths           *[]string `json:"protectedPaths,omitempty" yaml:"protectedPaths,omitempty"`
-	RiskPaths                RiskPaths `json:"riskPaths,omitempty" yaml:"riskPaths,omitempty"`
+	Repository               string         `json:"repository" yaml:"repository"`
+	DefaultWorker            Worker         `json:"defaultWorker" yaml:"defaultWorker"`
+	MaxOpenAgentPullRequests int            `json:"maxOpenAgentPullRequests,omitempty" yaml:"maxOpenAgentPullRequests,omitempty"`
+	PollInterval             string         `json:"pollInterval,omitempty" yaml:"pollInterval,omitempty"`
+	AcceptancePath           string         `json:"acceptancePath,omitempty" yaml:"acceptancePath,omitempty"`
+	TrustedLogins            []TrustedLogin `json:"trustedLogins" yaml:"trustedLogins"`
+	ClaimExpiry              string         `json:"claimExpiry,omitempty" yaml:"claimExpiry,omitempty"`
+	LockTickets              *bool          `json:"lockTickets,omitempty" yaml:"lockTickets,omitempty"`
+	Start                    string         `json:"start,omitempty" yaml:"start,omitempty"`
+	ProtectedPaths           *[]string      `json:"protectedPaths,omitempty" yaml:"protectedPaths,omitempty"`
+	RiskPaths                RiskPaths      `json:"riskPaths,omitempty" yaml:"riskPaths,omitempty"`
 }
 
 func (s FactorySpec) wire() factorySpecWire {
@@ -237,6 +321,7 @@ func (s FactorySpec) wire() factorySpecWire {
 		Repository: s.Repository, DefaultWorker: s.DefaultWorker,
 		MaxOpenAgentPullRequests: s.MaxOpenAgentPullRequests, PollInterval: s.PollInterval,
 		AcceptancePath: s.AcceptancePath, Start: s.Start, RiskPaths: s.RiskPaths,
+		TrustedLogins: s.TrustedLogins, ClaimExpiry: s.ClaimExpiry, LockTickets: s.LockTickets,
 	}
 	if s.ProtectedPaths != nil {
 		w.ProtectedPaths = &s.ProtectedPaths
@@ -263,6 +348,7 @@ func ValidateFactoryAndTasks(f *Factory, tasks []*Task) error {
 	if errors.As(f.Validate(), &fve) {
 		p.list = append(p.list, fve...)
 	}
+	longest := time.Duration(0)
 	seen := map[string]bool{}
 	for i, t := range tasks {
 		if t == nil {
@@ -276,6 +362,12 @@ func ValidateFactoryAndTasks(f *Factory, tasks []*Task) error {
 		seen[t.Metadata.Name] = true
 		p.addNested(prefix, t.Validate())
 		p.addNested(prefix, CheckTaskProtectedPaths(t, f))
+		if d, err := time.ParseDuration(t.Spec.Limits.Deadline); err == nil && d > longest {
+			longest = d
+		}
+	}
+	if exp, err := time.ParseDuration(f.Spec.ClaimExpiry); err == nil && exp > 0 && exp <= longest+MinClaimMargin {
+		p.add("spec.claimExpiry", "must be more than the longest task deadline (%s) plus %s", longest, MinClaimMargin)
 	}
 	return p.err()
 }

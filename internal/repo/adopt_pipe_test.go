@@ -52,7 +52,7 @@ func gitWrapper(t *testing.T, body string) {
 		t.Skip("no git")
 	}
 	bin := t.TempDir()
-	script := "#!/bin/sh\nREAL='" + real + "'\nSUB=\nfor a in \"$@\"; do case \"$a\" in pack-objects|index-pack|unpack-objects|rev-list) SUB=$a; break;; esac; done\n" + body + "\nexec \"$REAL\" \"$@\"\n"
+	script := "#!/bin/sh\nREAL='" + real + "'\nSUB=\nfor a in \"$@\"; do case \"$a\" in pack-objects|index-pack|unpack-objects|rev-list|update-ref|rev-parse) SUB=$a; break;; esac; done\n" + body + "\nexec \"$REAL\" \"$@\"\n"
 	if err := os.WriteFile(filepath.Join(bin, "git"), []byte(script), 0o755); err != nil {
 		t.Fatal(err)
 	}

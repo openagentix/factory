@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"strings"
+	"time"
 )
 
 // Ref names the factory may write.
@@ -59,6 +60,21 @@ func (e *RefConflictError) Error() string {
 	return fmt.Sprintf("ref %s is %s, expected %s", Visible(e.Ref, 100), e.Actual, e.Expected)
 }
 
+// RefStateUnknownError says that a ref update failed and that the ref could
+// not be read again, so nobody knows whether it was written. The caller must
+// treat the ref as possibly changed, and must not remove anything that the new
+// value would need.
+type RefStateUnknownError struct {
+	Ref   string
+	Cause error // why the update failed
+}
+
+func (e *RefStateUnknownError) Error() string {
+	return fmt.Sprintf("the update of %s failed and the ref could not be read again: its state is unknown: %v", Visible(e.Ref, 100), e.Cause)
+}
+
+func (e *RefStateUnknownError) Unwrap() error { return e.Cause }
+
 func isFullID(s string) bool {
 	if len(s) != 40 {
 		return false
@@ -91,17 +107,55 @@ func (r *Repo) updateRefLocked(ctx context.Context, ref, commit, old string) err
 	if err != nil {
 		return err
 	}
-	if _, err = runGit(ctx, r.dir, "update-ref", "--no-deref", ref, sha, old); err != nil {
-		actual := ZeroID
-		if out, e := runGit(ctx, r.dir, "rev-parse", "--verify", "--quiet", "--end-of-options", ref); e == nil {
-			actual = strings.TrimSpace(string(out))
-		}
-		if actual != old {
-			return &RefConflictError{Ref: ref, Expected: old, Actual: actual}
-		}
-		return err
+	if _, err = runGit(ctx, r.dir, "update-ref", "--no-deref", ref, sha, old); err == nil {
+		return nil
 	}
-	return nil
+	// The update failed, but git may have written the ref before it failed:
+	// the time limit or a cancel can land between the write and the exit. The
+	// ref is the truth, so read it again, with a fresh context that the
+	// failed one cannot have ended.
+	fctx, fcancel := freshContext()
+	defer fcancel()
+	actual, rerr := readRef(fctx, r.dir, ref)
+	switch {
+	case rerr != nil:
+		return &RefStateUnknownError{Ref: ref, Cause: err}
+	case actual == sha:
+		// The ref names the commit that was asked for. The update is done,
+		// whichever process wrote it.
+		return nil
+	case actual != old:
+		return &RefConflictError{Ref: ref, Expected: old, Actual: actual}
+	}
+	return err
+}
+
+// freshContext is a context for a read that decides the truth after another
+// context ended. It cannot be cancelled by that one, and it stops after a few
+// seconds.
+func freshContext() (context.Context, context.CancelFunc) {
+	return context.WithTimeout(context.WithoutCancel(context.Background()), 5*time.Second)
+}
+
+// readRef returns the id a ref holds, or ZeroID if there is no such ref. It
+// does not load the object, so a ref whose commit is missing still shows. Any
+// failure other than "no such ref" is an error and never reads as ZeroID.
+func readRef(ctx context.Context, dir, ref string) (string, error) {
+	out, code, err := runGitCode(ctx, dir, nil, nil, "rev-parse", "--verify", "--quiet", "--end-of-options", ref)
+	if err != nil {
+		return "", err
+	}
+	switch code {
+	case 0:
+		sha := strings.TrimSpace(string(out))
+		if !isFullID(sha) {
+			return "", fmt.Errorf("the ref %s holds %q, which is not an id", Visible(ref, 100), Visible(sha, 50))
+		}
+		return sha, nil
+	case 1:
+		return ZeroID, nil
+	}
+	return "", fmt.Errorf("git rev-parse stopped with code %d", code)
 }
 
 // checkRefName allows the two name forms and only plain components: letters,

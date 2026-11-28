@@ -32,21 +32,17 @@ func (r *Repo) MirrorHead(ctx context.Context) (string, error) {
 	if err := r.check(ctx); err != nil {
 		return "", err
 	}
-	out, code, err := runGitCode(ctx, r.dir, nil, nil, "rev-parse", "--verify", "--quiet", "--end-of-options", MirrorRef+"^{commit}")
-	if err != nil {
-		return "", err
+	id, err := readRef(ctx, r.dir, MirrorRef)
+	if err != nil || id == ZeroID {
+		return id, err
 	}
-	switch code {
-	case 0:
-		sha := strings.TrimSpace(string(out))
-		if !isFullID(sha) {
-			return "", errors.New("the mirror is not a commit id")
-		}
-		return sha, nil
-	case 1:
-		return ZeroID, nil
+	// The ref exists. Its commit must exist too: a ref without its objects is
+	// damage, and must not read as "not set".
+	sha, err := resolveCommit(ctx, r.dir, id)
+	if err != nil || sha != id {
+		return "", fmt.Errorf("the mirror names %s, which is not a commit in this repository", id)
 	}
-	return "", fmt.Errorf("git rev-parse stopped with code %d", code)
+	return id, nil
 }
 
 // AdoptMirror copies a commit and everything it reaches from another bare
@@ -74,10 +70,25 @@ func (r *Repo) MirrorHead(ctx context.Context) (string, error) {
 // as it was. Only a crash can leave a quarantine directory, of at most the
 // limit in size, and Prune removes the old ones.
 //
+// If the time limit or a cancel ends git after it wrote the mirror ref, the
+// ref is read again with a fresh context. When it names the commit, the call
+// succeeds and the packs stay: the mirror is where the caller asked, and an
+// error would say that nothing changed. When it does not, the packs are
+// removed. When it cannot be read, the error is a *RefStateUnknownError and
+// the packs stay.
+//
 // This package never sees a token: the fetch from the network is made in
 // githost, and this is a copy between two directories on this machine.
 // Limits.MaxTotalBytes bounds the bytes on disk, and Limits.MaxDuration the
 // time. On expiry git is killed.
+//
+// Limits that this call does not have:
+//   - Memory. index-pack --strict inflates objects to check them, and a small
+//     pack can hold one object that inflates to a huge size. The byte limit
+//     counts the pack, not that. Only the time limit stops it.
+//   - Each adopt adds one pack to objects/pack, and nothing repacks them
+//     (gc.auto is 0). Many adopts make many packs. A repack job is a separate
+//     piece of work.
 func (r *Repo) AdoptMirror(ctx context.Context, srcGitDir, commit, old string, lim Limits) (err error) {
 	if err := r.check(ctx); err != nil {
 		return err
@@ -95,7 +106,15 @@ func (r *Repo) AdoptMirror(ctx context.Context, srcGitDir, commit, old string, l
 	lim = lim.WithDefaults()
 	tctx, cancel := context.WithTimeout(ctx, lim.MaxDuration)
 	defer cancel()
-	defer func() { err = timeoutOr(ctx, tctx, "adopt", lim.MaxDuration, err) }()
+	defer func() {
+		// An answer about the ref is the truth and is kept as it is. A time
+		// limit must not hide that the state of the mirror is unknown.
+		var unknown *RefStateUnknownError
+		var conflict *RefConflictError
+		if !errors.As(err, &unknown) && !errors.As(err, &conflict) {
+			err = timeoutOr(ctx, tctx, "adopt", lim.MaxDuration, err)
+		}
+	}()
 
 	got, err := runGit(tctx, src, "rev-parse", "--verify", "--quiet", "--end-of-options", commit+"^{commit}")
 	if err != nil || strings.TrimSpace(string(got)) != commit {
@@ -144,9 +163,21 @@ func (r *Repo) AdoptMirror(ctx context.Context, srcGitDir, commit, old string, l
 		return err
 	}
 	if err := r.updateRefLocked(tctx, MirrorRef, commit, old); err != nil {
-		removeFiles(root, installed)
+		// A pack with no ref is harmless. A ref with no pack is damage. So
+		// the packs go only when the ref is known not to name the commit.
+		// updateRefLocked has read the ref again: a nil return means that it
+		// names the commit, a conflict or the plain error that it does not,
+		// and an unknown state that nobody knows.
+		var unknown *RefStateUnknownError
+		if !errors.As(err, &unknown) {
+			removeFiles(root, installed)
+		}
 		return err
 	}
+	// Success also when the time limit ended git after it wrote the ref: the
+	// mirror is at the commit and its objects are in place. An error would
+	// tell the caller that nothing changed, and its next call with the old
+	// value would conflict.
 	return nil
 }
 

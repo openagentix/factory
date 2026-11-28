@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"time"
 )
 
 // tokenEnv is the name of the environment variable that carries the token to
@@ -115,6 +116,9 @@ type gitCall struct {
 	args  []string
 	stdin string
 	token bool // pass the token in the environment of this child only
+	// quiet leaves the output of git out of an error. Use it where the other
+	// side of the connection can write text into that output.
+	quiet bool
 }
 
 // git is the one place that starts the git program. It uses an argument list,
@@ -134,6 +138,9 @@ func (p *pusher) git(ctx context.Context, tmpHome string, c gitCall) (string, er
 	}
 	args = append(args, c.args...)
 	cmd := exec.CommandContext(ctx, p.gitPath, args...)
+	// Programs that git started may keep the output pipe open after git was
+	// killed. Do not wait for them for ever.
+	cmd.WaitDelay = 5 * time.Second
 	cmd.Env = []string{
 		"PATH=" + os.Getenv("PATH"),
 		"LC_ALL=C",
@@ -153,6 +160,9 @@ func (p *pusher) git(ctx context.Context, tmpHome string, c gitCall) (string, er
 	cmd.Stdout, cmd.Stderr = &out, &out
 	if err := cmd.Run(); err != nil {
 		text := redact(strings.TrimSpace(out.String()), p.token)
+		if c.quiet {
+			text = "(output left out)"
+		}
 		if len(text) > 2000 {
 			text = text[:2000]
 		}

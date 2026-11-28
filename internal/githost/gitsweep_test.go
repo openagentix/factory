@@ -88,3 +88,34 @@ func TestSweepTempDirsDefaultsToTheTemporaryDirectoryOfTheFetch(t *testing.T) {
 		t.Fatalf("removed %d, stale still there: %v", n, exists(stale))
 	}
 }
+
+// A link inside a directory that is swept points at a directory outside it.
+// The sweep removes the link, and never changes or removes what it points at.
+func TestSweepTempDirsNeverFollowsALinkInsideTheDirectory(t *testing.T) {
+	root := t.TempDir()
+	outside := filepath.Join(t.TempDir(), "outside")
+	must(t, os.MkdirAll(filepath.Join(outside, "sub"), 0o755))
+	must(t, os.WriteFile(filepath.Join(outside, "sub", "keep.txt"), []byte("keep"), 0o644))
+	must(t, os.Chmod(filepath.Join(outside, "sub"), 0o500))
+	t.Cleanup(func() { _ = os.Chmod(filepath.Join(outside, "sub"), 0o700) })
+	stale := mkTemp(t, root, "oxf-fetch-42", 0o700, 3*time.Hour)
+	must(t, os.Symlink(outside, filepath.Join(stale, "repo", "link-to-outside")))
+	must(t, os.Symlink(filepath.Join(outside, "sub"), filepath.Join(stale, "link-to-sub")))
+	// A read-only folder inside is made writable and removed.
+	must(t, os.Chmod(filepath.Join(stale, "repo", "objects"), 0o500))
+	old := time.Now().Add(-3 * time.Hour)
+	must(t, os.Chtimes(stale, old, old)) // the links changed its time
+	n, err := SweepTempDirs(root, time.Hour)
+	must(t, err)
+	if n != 1 || exists(stale) {
+		t.Fatalf("removed %d, stale there: %v", n, exists(stale))
+	}
+	fi, err := os.Stat(filepath.Join(outside, "sub"))
+	must(t, err)
+	if fi.Mode().Perm() != 0o500 {
+		t.Fatalf("the mode of the target changed to %v", fi.Mode().Perm())
+	}
+	if !exists(filepath.Join(outside, "sub", "keep.txt")) {
+		t.Fatal("the target lost a file")
+	}
+}

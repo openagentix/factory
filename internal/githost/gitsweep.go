@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"io/fs"
 	"os"
-	"path/filepath"
 	"regexp"
 	"time"
 )
@@ -29,8 +28,14 @@ var tempDirName = regexp.MustCompile(`^oxf-(fetch|push)-[0-9]+$`)
 //
 // Only an entry that Lstat says is a real directory (never a link), owned by
 // this user, with mode 0700 exactly, with a name this package makes, and older
-// than olderThan is removed. Removing never follows a link. It returns how many
+// than olderThan is removed. Looking, changing modes and removing all go
+// through an os.Root on root and on each directory, so nothing follows a link. It returns how many
 // directories it removed.
+//
+// A limit: a push has no time limit of its own, only the context of its
+// caller. A push that runs longer than the age can have its directory swept by
+// another oxf that starts meanwhile. That push then fails cleanly, because git
+// cannot read its source, and the caller may try again.
 func SweepTempDirs(root string, olderThan time.Duration) (int, error) {
 	if olderThan < MinTempSweepAge {
 		return 0, fmt.Errorf("githost: the age %v is shorter than %v", olderThan, MinTempSweepAge)
@@ -42,13 +47,17 @@ func SweepTempDirs(root string, olderThan time.Duration) (int, error) {
 	if err != nil {
 		return 0, fmt.Errorf("githost: cannot read the temporary directory: %w", err)
 	}
+	parent, err := os.OpenRoot(root)
+	if err != nil {
+		return 0, fmt.Errorf("githost: cannot open the temporary directory: %w", err)
+	}
+	defer parent.Close()
 	n := 0
 	for _, e := range ents {
 		if !tempDirName.MatchString(e.Name()) {
 			continue
 		}
-		full := filepath.Join(root, e.Name())
-		fi, err := os.Lstat(full)
+		fi, err := parent.Lstat(e.Name())
 		if err != nil || fi.Mode()&os.ModeSymlink != 0 || !fi.IsDir() {
 			continue
 		}
@@ -58,21 +67,51 @@ func SweepTempDirs(root string, olderThan time.Duration) (int, error) {
 		if time.Since(fi.ModTime()) < olderThan {
 			continue
 		}
-		removeTree(full)
-		if _, err := os.Lstat(full); errors.Is(err, fs.ErrNotExist) {
+		removeTree(parent, e.Name(), fi)
+		if _, err := parent.Lstat(e.Name()); errors.Is(err, fs.ErrNotExist) {
 			n++
 		}
 	}
 	return n, nil
 }
 
-// removeTree removes a directory tree, also when a folder was made read-only.
-func removeTree(dir string) {
-	_ = filepath.WalkDir(dir, func(p string, d fs.DirEntry, err error) error {
-		if err == nil && d.IsDir() && d.Type()&fs.ModeSymlink == 0 {
-			_ = os.Chmod(p, 0o700)
+// removeTree removes the directory name below parent, also when a folder was
+// made read-only. Every step goes through an os.Root, which refuses a path
+// that leaves it, so a link that is put in place while the removal runs
+// cannot send a chmod or a remove outside the directory. The directory that is
+// opened must be the one that was checked.
+func removeTree(parent *os.Root, name string, checked os.FileInfo) {
+	sub, err := parent.OpenRoot(name)
+	if err != nil {
+		return
+	}
+	if fi, err := sub.Stat("."); err != nil || !os.SameFile(fi, checked) {
+		sub.Close()
+		return
+	}
+	makeWritable(sub)
+	sub.Close()
+	_ = parent.RemoveAll(name)
+}
+
+// makeWritable sets mode 0700 on every real directory below r.
+func makeWritable(r *os.Root) {
+	d, err := r.Open(".")
+	if err != nil {
+		return
+	}
+	ents, _ := d.ReadDir(-1)
+	d.Close()
+	for _, e := range ents {
+		if fi, err := r.Lstat(e.Name()); err != nil || !fi.IsDir() || fi.Mode()&fs.ModeSymlink != 0 {
+			continue
 		}
-		return nil
-	})
-	_ = os.RemoveAll(dir)
+		_ = r.Chmod(e.Name(), 0o700)
+		child, err := r.OpenRoot(e.Name())
+		if err != nil {
+			continue
+		}
+		makeWritable(child)
+		child.Close()
+	}
 }

@@ -29,6 +29,8 @@ func allMethods(t *testing.T, tr *trapRepo) map[string]error {
 	_, _, out["Import"] = r.Import(ctx, t.TempDir(), tr.head, "m", testAuthor, ImportOptions{})
 	out["SetRef"] = r.SetRef(ctx, "refs/heads/factory/run1", tr.head, ZeroID)
 	out["SetDefaultMirror"] = r.SetDefaultMirror(ctx, tr.head, ZeroID)
+	out["AdoptMirror"] = r.AdoptMirror(ctx, t.TempDir(), tr.head, ZeroID, Limits{})
+	_, out["MirrorHead"] = r.MirrorHead(ctx)
 	srcRoot, rerr := os.OpenRoot(t.TempDir())
 	if rerr != nil {
 		t.Fatal(rerr)

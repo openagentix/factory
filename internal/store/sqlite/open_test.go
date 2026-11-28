@@ -123,7 +123,7 @@ func TestUpgradeFromVersion1KeepsRunsAndChecksPhase(t *testing.T) {
 		t.Error("the database accepted a phase that is not a run phase")
 	}
 	var idx int
-	s.db.QueryRow("SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name LIKE 'runs_%'").Scan(&idx)
+	s.db.QueryRow("SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name IN ('runs_ticket', 'runs_goal', 'runs_phase')").Scan(&idx)
 	if idx != 3 {
 		t.Errorf("indexes after upgrade = %d, want 3", idx)
 	}

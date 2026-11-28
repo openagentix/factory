@@ -13,7 +13,8 @@ import (
 
 var errEmptyTask = errors.New("store: task name must not be empty")
 
-// GetLevel returns the dial level of a task, or the default when none is set.
+// GetLevel returns the dial level of a task. A task with no level gets
+// LevelOff and false. A stored value that is not a level is an error.
 func (s *Store) GetLevel(ctx context.Context, task string) (api.Level, bool, error) {
 	if task == "" {
 		return 0, false, errEmptyTask
@@ -21,10 +22,13 @@ func (s *Store) GetLevel(ctx context.Context, task string) (api.Level, bool, err
 	var level int
 	err := s.db.QueryRowContext(ctx, "SELECT level FROM dial_levels WHERE task = ?", task).Scan(&level)
 	if errors.Is(err, sql.ErrNoRows) {
-		return api.DefaultLevel, false, nil
+		return api.LevelOff, false, nil
 	}
 	if err != nil {
-		return 0, false, fmt.Errorf("store: get level of %q: %w", task, err)
+		return api.LevelOff, false, fmt.Errorf("%w: level of %q: %v", store.ErrDamagedLevel, task, err)
+	}
+	if !api.Level(level).Valid() {
+		return api.LevelOff, false, fmt.Errorf("%w: level of %q is %d", store.ErrDamagedLevel, task, level)
 	}
 	return api.Level(level), true, nil
 }
@@ -45,10 +49,15 @@ func (s *Store) SetLevel(ctx context.Context, task string, level, ceiling api.Le
 		return fmt.Errorf("store: set level of %q: %w", task, err)
 	}
 	defer tx.Rollback()
-	prev := int(api.DefaultLevel)
-	err = tx.QueryRowContext(ctx, "SELECT level FROM dial_levels WHERE task = ?", task).Scan(&prev)
+	// A missing or damaged row has no level to record as the previous one.
+	prev := int(api.LevelOff)
+	var old any
+	err = tx.QueryRowContext(ctx, "SELECT level FROM dial_levels WHERE task = ?", task).Scan(&old)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return fmt.Errorf("store: set level of %q: %w", task, err)
+	}
+	if n, ok := old.(int64); ok && api.Level(n).Valid() {
+		prev = int(n)
 	}
 	if _, err := tx.ExecContext(ctx,
 		`INSERT INTO dial_levels (task, level) VALUES (?, ?)

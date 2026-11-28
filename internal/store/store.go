@@ -24,6 +24,18 @@ var (
 	ErrAboveCeiling = errors.New("store: dial level above the ceiling")
 	// ErrDamaged means a stored run does not decode or does not validate.
 	ErrDamaged = errors.New("store: stored run is damaged")
+	// ErrKeyBusy means another unfinished run holds the concurrency key.
+	ErrKeyBusy = errors.New("store: concurrency key is held by an unfinished run")
+	// ErrDamagedLevel means a stored dial level is not a level.
+	ErrDamagedLevel = errors.New("store: stored dial level is damaged")
+	// ErrNoClaim means the run has no claim.
+	ErrNoClaim = errors.New("store: run has no claim")
+	// ErrBadStep means a publish step call was not valid: a bad slot, kind or
+	// host reference, or a run that has ended.
+	ErrBadStep = errors.New("store: publish step not valid")
+	// ErrStepConflict means a publish step call disagrees with what is stored:
+	// another list of steps, or another host reference.
+	ErrStepConflict = errors.New("store: publish step conflicts with the stored step")
 	// ErrNewerSchema means the database was made by a newer version.
 	ErrNewerSchema = errors.New("store: database schema is newer than this program")
 )
@@ -57,15 +69,14 @@ type LevelChange struct {
 	Task string
 	Time time.Time
 	// Previous is the level before the change. For the first change it is
-	// api.DefaultLevel, the level a task has until one is set.
+	// api.LevelOff: a task has no level until one is set.
 	Previous api.Level
 	Level    api.Level
 }
 
 // ClampLevel returns the level cut down to the ceiling. A stored level can sit
-// above a ceiling that was lowered later, and a level that was never set is
-// the default, so read a level through this before you act on it. A negative
-// value counts as off.
+// above a ceiling that was lowered later, so read a level through this before
+// you act on it. A negative value counts as off.
 func ClampLevel(level, ceiling api.Level) api.Level {
 	if ceiling < api.LevelOff {
 		ceiling = api.LevelOff
@@ -96,22 +107,77 @@ type Store interface {
 	// task, goal, ticket and creation time cannot change.
 	UpdateRun(ctx context.Context, r *api.Run) error
 
+	// MarkClaimReleased sets claim.released on a run, in any phase, even an
+	// ended one. It is the only change a run that has ended can take. It
+	// fails with ErrNoClaim when the run has no claim, and does nothing when
+	// the release was already recorded.
+	MarkClaimReleased(ctx context.Context, id string) error
+	// ListUnreleasedClaims returns the runs that ended with a claim whose
+	// release was not recorded, oldest first. Damaged runs are returned by id
+	// in the second value.
+	ListUnreleasedClaims(ctx context.Context) ([]*api.Run, []string, error)
+
+	// The count functions return the count and the ids of damaged runs among
+	// the runs they looked at. A run is damaged when its body does not
+	// decode or does not agree with its columns. A damaged run is still
+	// counted by its columns, so the number is never lower than the truth,
+	// and the caller must hold the ticket while the second value is not empty.
+
 	// CountAttempts counts the work-stage starts of a ticket, for the tasks
-	// that share its attempts (implement and fix-ci). A run that a restart
-	// cut off does not count.
-	CountAttempts(ctx context.Context, ticket int) (int, error)
-	// FailInterrupted marks every run that a previous process left in the
-	// working, verifying or publishing phase as failed and cut off by a
-	// restart. Queued and held runs lost no work and are left alone. Call it
-	// at start-up. It returns the ids it marked, and the ids of damaged runs
-	// it skipped.
-	FailInterrupted(ctx context.Context) (marked, damaged []string, err error)
+	// that share its attempts (implement and fix-ci). A run that ended with
+	// cut_off, claim_lost or goal_not_approved does not count. A run that
+	// ended with no_process does.
+	CountAttempts(ctx context.Context, ticket int) (int, []string, error)
+	// CountGoalAttempts counts the work-stage starts of one task for a goal,
+	// by the same rule as CountAttempts. Goal must be 1 or more.
+	CountGoalAttempts(ctx context.Context, goal int, task string) (int, []string, error)
+	// CountCutOffs counts the runs of a ticket, of any task, that ended with
+	// cut_off since the last ResetCounts.
+	CountCutOffs(ctx context.Context, ticket int) (int, []string, error)
+	// CountClaimLost counts the runs of a ticket, of any task, that ended with
+	// claim_lost since the last ResetCounts.
+	CountClaimLost(ctx context.Context, ticket int) (int, []string, error)
+	// ResetCounts sets the cut-off and claim-lost counts of a ticket to zero.
+	// Call it when a trusted person removes factory:needs-human. It never
+	// changes attempts. It returns how many runs stopped counting.
+	ResetCounts(ctx context.Context, ticket int) (int, error)
+
+	// FailInterrupted cuts off every run that a previous process left in the
+	// working phase: it ends failed with the end reason cut_off. Runs in
+	// verifying and publishing are not changed. They are returned in Resume
+	// so the caller can resume them. Queued and held runs lost no work and
+	// are left alone. Call it at start-up.
+	FailInterrupted(ctx context.Context) (Interrupted, error)
+
+	// PlanSteps stores the publish steps of a run, in order, all planned. The
+	// run must exist and not have ended. When steps are already stored, the
+	// list must be the same, and nothing changes. Another list fails with
+	// ErrStepConflict.
+	PlanSteps(ctx context.Context, run string, steps []PlannedStep) error
+	// MarkStepDone records the host's reference for a planned step. An empty
+	// reference is refused. The same reference again is a no-op. Another
+	// reference fails with ErrStepConflict. An unknown run or slot fails with
+	// ErrNotFound. It works on a run that has ended, because it records
+	// something that already happened.
+	MarkStepDone(ctx context.Context, run, slot, hostRef string) error
+	// ListSteps returns the steps of a run in order. A run with no steps
+	// gives an empty list. An unknown run fails with ErrNotFound.
+	ListSteps(ctx context.Context, run string) ([]PublishStep, error)
+
+	// SetAcceptanceSource records the commit the acceptance checks of a goal
+	// were made at and the run that made it. The run must exist and belong to
+	// the goal. A second call replaces the first.
+	SetAcceptanceSource(ctx context.Context, goal int, commit, run string) error
+	// GetAcceptanceSource returns the source of a goal, or ErrNotFound. It
+	// never returns a zero value without an error.
+	GetAcceptanceSource(ctx context.Context, goal int) (AcceptanceSource, error)
 
 	// GetLevel returns the stored dial level of a task. When none was set it
-	// returns api.DefaultLevel and false. The stored level is not changed when
-	// a ceiling is lowered later, so it can sit above the ceiling. Pass it
-	// through ClampLevel with the current ceiling before you act on it. An
-	// empty task name is an error.
+	// returns api.LevelOff and false, never a level that runs work. A stored
+	// value that is not a level is an ErrDamagedLevel error. The stored level
+	// is not changed when a ceiling is lowered later, so it can sit above the
+	// ceiling. Pass it through ClampLevel with the current ceiling before you
+	// act on it. An empty task name is an error.
 	GetLevel(ctx context.Context, task string) (api.Level, bool, error)
 	// SetLevel stores the level, and logs the change. The ceiling comes from
 	// the task file or the platform. A level above it fails with
@@ -122,4 +188,70 @@ type Store interface {
 
 	// Close releases the database.
 	Close() error
+}
+
+// Interrupted is what FailInterrupted found.
+type Interrupted struct {
+	// CutOff holds the ids of the working runs that were ended with cut_off.
+	CutOff []string
+	// Resume holds the ids of the verifying and publishing runs, unchanged.
+	Resume []string
+	// Damaged holds the ids of runs in those phases that could not be read.
+	// They are left as they are.
+	Damaged []string
+}
+
+// StepKind is the kind of a publish step.
+type StepKind string
+
+// Publish step kinds.
+const (
+	StepPush        StepKind = "push"
+	StepPullRequest StepKind = "open_pr"
+	StepComment     StepKind = "comment"
+	StepLabel       StepKind = "label"
+)
+
+// Valid reports whether k is a step kind.
+func (k StepKind) Valid() bool {
+	switch k {
+	case StepPush, StepPullRequest, StepComment, StepLabel:
+		return true
+	}
+	return false
+}
+
+// StepState is the state of a publish step.
+type StepState string
+
+// Publish step states.
+const (
+	StepPlanned StepState = "planned"
+	StepDone    StepState = "done"
+)
+
+// PlannedStep is one step to plan. The slot is the part of a run marker id
+// after the dot: 1 to 32 letters, digits, underscore or dash.
+type PlannedStep struct {
+	Slot string
+	Kind StepKind
+}
+
+// PublishStep is a stored step. Order starts at 1. HostRef is empty until the
+// step is done, and is never empty after.
+type PublishStep struct {
+	Run     string
+	Slot    string
+	Kind    StepKind
+	State   StepState
+	HostRef string
+	Order   int
+}
+
+// AcceptanceSource is the commit the acceptance checks of a goal were made
+// at, and the run that made it.
+type AcceptanceSource struct {
+	Goal   int
+	Commit string
+	Run    string
 }

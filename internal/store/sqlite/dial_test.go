@@ -10,11 +10,11 @@ import (
 	"github.com/openagentix/factory/internal/store"
 )
 
-func TestGetLevelDefault(t *testing.T) {
+func TestGetLevelMissingIsOffAndNotSet(t *testing.T) {
 	s := openTemp(t)
 	got, set, err := s.GetLevel(context.Background(), api.TaskImplement)
-	if err != nil || set || got != api.DefaultLevel {
-		t.Errorf("GetLevel = %v, %v, %v; want default, false, nil", got, set, err)
+	if err != nil || set || got != api.LevelOff {
+		t.Errorf("GetLevel = %v, %v, %v; want off, false, nil", got, set, err)
 	}
 }
 
@@ -45,7 +45,7 @@ func TestSetLevel(t *testing.T) {
 			got, set, _ := s.GetLevel(ctx, api.TaskImplement)
 			log, _ := s.LevelLog(ctx, api.TaskImplement)
 			if failed {
-				if set || got != api.DefaultLevel || len(log) != 0 {
+				if set || got != api.LevelOff || len(log) != 0 {
 					t.Errorf("a refused change left state: %v %v %v", got, set, log)
 				}
 				return
@@ -76,7 +76,7 @@ func TestLevelLog(t *testing.T) {
 		t.Fatal(err)
 	}
 	want := []struct{ prev, level api.Level }{
-		{api.DefaultLevel, api.LevelGuided}, {api.LevelGuided, api.LevelOff},
+		{api.LevelOff, api.LevelGuided}, {api.LevelGuided, api.LevelOff},
 		{api.LevelOff, api.LevelOff}, {api.LevelOff, api.LevelAutopilot},
 	}
 	if len(log) != len(want) {

@@ -94,7 +94,7 @@ func TestConcurrentUse(t *testing.T) {
 	for err := range errs {
 		t.Error(err)
 	}
-	if n, _ := s.CountAttempts(ctx, 7); n != workers*perWorker {
+	if n, _, _ := s.CountAttempts(ctx, 7); n != workers*perWorker {
 		t.Errorf("attempts = %d, want %d", n, workers*perWorker)
 	}
 	if log, _ := s.LevelLog(ctx, "implement"); len(log) != workers*perWorker {

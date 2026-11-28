@@ -13,8 +13,9 @@ const (
 	// StagingRef is the one staging branch.
 	StagingRef = "refs/heads/factory-staging"
 	// MirrorRef holds the mirror of the project's default branch. It is
-	// written only by SetDefaultMirror, and only from a fetch of the real
-	// remote, which is not part of this package.
+	// written only by SetDefaultMirror and AdoptMirror. AdoptMirror copies
+	// the objects of a fetch of the real remote, which githost makes. This
+	// package never sees the token.
 	MirrorRef = "refs/mirror/default"
 )
 

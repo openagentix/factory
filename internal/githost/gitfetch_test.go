@@ -14,6 +14,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/openagentix/factory/internal/repo"
 )
 
 // fetchPusher makes a pusher whose fixed remote is the local bare repository
@@ -381,4 +383,47 @@ func TestGitHubFetchDefaultBranchUsesTheReportedHead(t *testing.T) {
 		t.Fatal("fetched although the API failed")
 	}
 	assertEmptyDir(t, tmpRoot)
+}
+
+// The repository a fetch makes must pass the factory repository's guard, and
+// the whole path from the remote to the mirror must work: this is what the
+// orchestrator does.
+func TestFetchedRepositoryIsAdoptedIntoTheFactoryRepository(t *testing.T) {
+	fx := newGitFixture(t)
+	tmpRoot := fetchTmp(t)
+	factory := filepath.Join(t.TempDir(), "factory.git")
+	must(t, repo.Init(factory))
+	r, err := repo.Open(factory)
+	must(t, err)
+	ctx := context.Background()
+	p := fetchPusher(t, fx, "")
+	info := DefaultBranchInfo{Name: "main", Commit: fx.base}
+	f, err := p.fetchBranch(ctx, info, FetchLimits{})
+	must(t, err)
+	must(t, r.AdoptMirror(ctx, f.GitDir(), f.Commit, repo.ZeroID, repo.Limits{}))
+	must(t, f.Close())
+	if got, err := r.MirrorHead(ctx); err != nil || got != fx.base {
+		t.Fatalf("mirror = %q %v", got, err)
+	}
+	if b, err := r.ReadFile(ctx, repo.MirrorRef, "f.txt", 100); err != nil || string(b) != "base" {
+		t.Fatalf("ReadFile = %q %v", b, err)
+	}
+	assertEmptyDir(t, tmpRoot)
+	// A second fetch of a moved branch, with a stale old value, loses the swap
+	// and leaves the mirror where it was.
+	runGit(t, fx.work, "push", "--force", fx.bare, fx.c1+":refs/heads/main")
+	f, err = p.fetchBranch(ctx, DefaultBranchInfo{Name: "main", Commit: fx.c1}, FetchLimits{})
+	must(t, err)
+	defer f.Close()
+	var conflict *repo.RefConflictError
+	if err := r.AdoptMirror(ctx, f.GitDir(), f.Commit, repo.ZeroID, repo.Limits{}); !errors.As(err, &conflict) {
+		t.Fatalf("err = %v, want a conflict", err)
+	}
+	if got, _ := r.MirrorHead(ctx); got != fx.base {
+		t.Fatalf("mirror moved to %q", got)
+	}
+	must(t, r.AdoptMirror(ctx, f.GitDir(), f.Commit, fx.base, repo.Limits{}))
+	if got, _ := r.MirrorHead(ctx); got != fx.c1 {
+		t.Fatalf("mirror = %q", got)
+	}
 }

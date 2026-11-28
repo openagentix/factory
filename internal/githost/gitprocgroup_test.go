@@ -10,6 +10,13 @@ import (
 	"time"
 )
 
+// procGroupBound is how long a call with a limit of 1 s may take. It is wide,
+// because a loaded machine is slow, and it only guards against a call that
+// waits for the helper programs of git until the 120 s low-speed stall. The
+// check that the group was killed is the survivor check, which does not
+// depend on timing.
+const procGroupBound = 20 * time.Second
+
 // holdingServer answers no request until the test ends, like a remote that
 // accepted the connection and then went silent.
 func holdingServer(t *testing.T) (hostPort string) {
@@ -63,8 +70,8 @@ func TestFetchBranchTimeoutKillsTheWholeProcessGroup(t *testing.T) {
 		f.Close()
 		t.Fatal("fetch from a silent server succeeded")
 	}
-	if d := time.Since(start); d > 3*time.Second {
-		t.Fatalf("returned after %v, want close to the limit of 1s", d)
+	if d := time.Since(start); d > procGroupBound {
+		t.Fatalf("returned after %v, want under %v", d, procGroupBound)
 	}
 	waitNoProcesses(t, hp)
 	assertEmptyDir(t, tmpRoot)
@@ -82,8 +89,8 @@ func TestPushCancelKillsTheWholeProcessGroup(t *testing.T) {
 	if err := p.push(ctx, fx.work, fx.c1, "factory/run-1", false); err == nil {
 		t.Fatal("push to a silent server succeeded")
 	}
-	if d := time.Since(start); d > 3*time.Second {
-		t.Fatalf("returned after %v, want close to the limit of 1s", d)
+	if d := time.Since(start); d > procGroupBound {
+		t.Fatalf("returned after %v, want under %v", d, procGroupBound)
 	}
 	waitNoProcesses(t, hp)
 }

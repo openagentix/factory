@@ -94,6 +94,19 @@ func (f *FetchedBranch) Close() error {
 
 const fetchRef = "refs/oxf/fetch"
 
+// Limits that a fetch does not have:
+//   - Memory. index-pack --strict inflates objects to check them, and a small
+//     pack can hold one object that inflates to a huge size. FetchLimits.MaxBytes
+//     counts bytes on disk, not that. Only MaxDuration stops it.
+//   - A kill of this process. The children of git run in their own process
+//     group, which this process kills when a limit or a cancel comes. If this
+//     process itself is killed with SIGKILL, nothing kills them. They live on
+//     with the token in their environment until the server closes the
+//     connection or the low-speed stall ends the transfer: http.lowSpeedTime
+//     is 120 seconds, so about two minutes.
+//   - The bytes of the size watcher are counted every 25 ms, so a fast remote
+//     can write a little over the limit before git is killed.
+//
 // fetchBranch fetches exactly one branch, with the token, into a fresh
 // temporary bare repository, and checks that the head is the one in info. On
 // any error the temporary repository is removed.

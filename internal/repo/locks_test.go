@@ -13,7 +13,9 @@ import (
 // The wait for a lock file is short in tests. The default is checked below.
 func TestMain(m *testing.M) {
 	lockWait = 300 * time.Millisecond
-	os.Exit(m.Run())
+	code := m.Run()
+	cleanupShared()
+	os.Exit(code)
 }
 
 func TestLockWaitDefault(t *testing.T) {

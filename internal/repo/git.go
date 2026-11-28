@@ -97,7 +97,7 @@ func buildGit(ctx context.Context, gitDir string, extra []string, args []string)
 	cmd.Dir = dir
 	cmd.Env = append(gitEnv(), "GIT_CEILING_DIRECTORIES="+ceiling)
 	for _, kv := range extra {
-		if name, _, ok := strings.Cut(kv, "="); ok && identityEnv[name] {
+		if name, _, ok := strings.Cut(kv, "="); ok && (identityEnv[name] || name == objectDirEnv) {
 			cmd.Env = append(cmd.Env, kv)
 		}
 	}
@@ -123,6 +123,11 @@ var identityEnv = map[string]bool{
 	"GIT_AUTHOR_NAME": true, "GIT_AUTHOR_EMAIL": true, "GIT_AUTHOR_DATE": true,
 	"GIT_COMMITTER_NAME": true, "GIT_COMMITTER_EMAIL": true, "GIT_COMMITTER_DATE": true,
 }
+
+// objectDirEnv is the one other variable a caller may add: the directory that
+// git reads and writes objects in, for a copy that is checked before it is
+// moved into the repository.
+const objectDirEnv = "GIT_OBJECT_DIRECTORY"
 
 // runGit runs git and returns its standard output.
 func runGit(ctx context.Context, dir string, args ...string) ([]byte, error) {

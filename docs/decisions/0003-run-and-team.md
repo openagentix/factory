@@ -302,6 +302,7 @@ A commit a teammate's machine makes is signed off in that teammate's own name, f
 - **The factory's own pull requests are found by author, branch prefix, base and the head repository's name**, not by a label and not by the host's fork flag. A list that is cut short means the count is unknown, and the caller must hold. A pull request closed while the list is read can be missed or seen twice.
 - **A repository that was renamed or moved** is noticed from the names in the host's answers and stops these reads. One case is not noticed: between the two requests that read the default branch, the repository is renamed and a new one is made at the old name.
 - None of these reads has run against a real host. What the host sends for a label put on when an issue is made, for a forked repository and for a bot's permission is not confirmed.
+- **Fetching the default branch (`internal/githost`, `internal/repo`), built and not yet used.** Memory is not bounded by the size limit: git inflates each object to check it, and a small pack can hold a very large object. Only the time limit stops that. If `oxf` itself is killed outright, git's helper programs can live for about two more minutes with the token in their environment. Each fetch that moves the mirror adds one pack, and nothing repacks them yet. A push that runs longer than one hour can have its work directory removed by another `oxf` that starts; it then fails. A crash can leave one unfinished copy, at most the size limit, until the next clean-up. A mirror ref that an agent running as the same user turned into a symbolic ref is followed (record 0002). A default branch that was force-pushed is taken as it is. Only one `oxf` process per factory repository is covered.
 
 ## Not settled
 
@@ -317,3 +318,5 @@ A commit a teammate's machine makes is signed off in that teammate's own name, f
 On 2026-11-27 record 0004 changed these rules: an `oxf:answer` comment from a trusted person, unedited, is an answer; `paused` is a held reason; `person_said_no` is a rework reason; machine settings have an optional `webPort` field.
 
 On 2026-11-28 the Limits gained the git host reads built for the orchestrator: label actor, the factory's own pull requests, the default branch.
+
+On 2026-11-28 the Limits gained the fetch of the default branch.

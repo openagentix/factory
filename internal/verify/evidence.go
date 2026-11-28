@@ -2,6 +2,7 @@ package verify
 
 import (
 	"fmt"
+	"strings"
 
 	"github.com/openagentix/factory/internal/api"
 )
@@ -31,10 +32,26 @@ type EvidenceInput struct {
 	Checks []CheckOutcome
 	// TestPatterns replaces DefaultTestPatterns when not nil.
 	TestPatterns []string
-	// UsageSource is who counted the usage, for example "harness".
-	UsageSource string
-	Limits      api.RunLimits
+	// Worker and Usage are facts the orchestrator knows, never the worker's
+	// own words. Worker holds the adapter name and the version read from the
+	// program. The model comes from the task file. Usage is what the adapter
+	// read from the harness event stream. Result.Harness and Result.Usage
+	// are never read.
+	Worker WorkerFacts
+	Usage  api.Usage
+	Limits api.RunLimits
 }
+
+// WorkerFacts is what the caller knows about the program that ran.
+type WorkerFacts struct {
+	// Name is the adapter name. It must equal the harness the task names.
+	Name string
+	// Version is the version read from the program. It is required.
+	Version string
+}
+
+// UsageSourceHarness is the source of usage counted from the event stream.
+const UsageSourceHarness = "harness"
 
 // Built is the bundle and the facts that later stages and the engineering
 // view need and the bundle has no field for.
@@ -64,6 +81,9 @@ func buildEvidence(in EvidenceInput) (*Built, error) {
 	if in.Result == nil || in.Task == nil || in.Factory == nil || in.Changes == nil {
 		return nil, fmt.Errorf("evidence: result, task, factory and changes are required")
 	}
+	if err := checkWorkerFacts(in); err != nil {
+		return nil, err
+	}
 	cs := in.Changes
 	paths := cs.Paths()
 	tests, err := ClassifyTestFiles(cs, in.TestPatterns)
@@ -85,7 +105,7 @@ func buildEvidence(in EvidenceInput) (*Built, error) {
 		Method:           in.Method,
 		MethodUsed:       in.MethodUsed,
 		Trigger:          in.Trigger,
-		Worker:           in.Result.Harness,
+		Worker:           api.HarnessInfo{Name: in.Worker.Name, Version: in.Worker.Version, Model: in.Task.Spec.Worker.Model},
 		Base:             in.Base,
 		Commit:           in.Commit,
 		Diff:             api.DiffSummary{Files: len(paths), Added: cs.Added, Removed: cs.Removed, Paths: nonNil(paths)},
@@ -96,12 +116,11 @@ func buildEvidence(in EvidenceInput) (*Built, error) {
 		TestFilesChanged: tests.Changed,
 		TestFilesAdded:   tests.Added,
 		Acceptance:       []api.AcceptanceEntry{},
-		Usage:            in.Result.Usage,
+		Usage:            in.Usage,
 		Limits:           in.Limits,
 	}
-	if in.UsageSource != "" {
-		ev.Usage.Source = in.UsageSource
-	}
+	// Locally the harness counts and nothing enforces a limit.
+	ev.Usage.Source, ev.Usage.Enforced = UsageSourceHarness, false
 	if ev.Claims == nil {
 		ev.Claims = []api.Claim{}
 	}
@@ -132,6 +151,22 @@ func buildEvidence(in EvidenceInput) (*Built, error) {
 		return nil, fmt.Errorf("evidence: %w", err)
 	}
 	return &Built{Evidence: ev, Uncovered: UncoveredFiles(cs, in.Result.Claims)}, nil
+}
+
+// checkWorkerFacts refuses missing or mismatched worker facts. There is no
+// default: a bundle with a guessed worker would be a false record.
+func checkWorkerFacts(in EvidenceInput) error {
+	switch {
+	case strings.TrimSpace(in.Worker.Name) == "":
+		return fmt.Errorf("evidence: the worker name is required from the caller")
+	case strings.TrimSpace(in.Worker.Version) == "":
+		return fmt.Errorf("evidence: the worker version is required from the caller")
+	case in.Worker.Name != in.Task.Spec.Worker.Harness:
+		return fmt.Errorf("evidence: the harness that ran is not the harness the task names")
+	case in.Usage.Billing == "":
+		return fmt.Errorf("evidence: the usage is required from the caller")
+	}
+	return nil
 }
 
 func nonNil(s []string) []string {

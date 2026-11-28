@@ -18,9 +18,16 @@ func testResult() *api.Result {
 		Claims: []api.Claim{{Text: "Added a move endpoint with a test",
 			Files: []string{"internal/booking/move.go", "internal/booking/move_test.go"}}},
 		Rulings: []api.Ruling{{Decision: "Kept the old endpoint as an alias", Why: "Two callers still use it", CostIfWrong: "One extra route to remove later"}},
-		Usage:   api.Usage{Billing: api.BillingPlan, InputTokens: 12000, OutputTokens: 3400},
-		Harness: api.HarnessInfo{Name: "claude-code", Version: "2.1.326"},
+		// A worker can write anything here. The bundle must never use it.
+		Usage:   api.Usage{Billing: api.BillingPlan, InputTokens: 1, OutputTokens: 1, Source: "worker", Enforced: true},
+		Harness: api.HarnessInfo{Name: "codex", Version: "9.9.9", Model: "forged-model"},
 	}
+}
+
+func testTask() *api.Task {
+	t := taskNamed("implement")
+	t.Spec.Worker = api.Worker{Harness: "claude-code", Model: "claude-opus-4"}
+	return t
 }
 
 func testFactoryFile() *api.Factory {
@@ -31,12 +38,14 @@ func testFactoryFile() *api.Factory {
 
 func baseInput(cs *ChangeSet) EvidenceInput {
 	return EvidenceInput{
-		Run: "r_01H8Z", Task: taskNamed("implement"), Factory: testFactoryFile(),
+		Run: "r_01H8Z", Task: testTask(), Factory: testFactoryFile(),
 		Goal: 40, Ticket: 42, Attempt: 1, Mode: api.ModeUnattended,
 		Method: "builtin", MethodUsed: "builtin",
 		Trigger: api.TriggerRef{Kind: "issueLabeled", Ref: "#42"},
 		Base:    "9f2c1e7", Commit: "a1b2c3d",
 		Changes: cs, Result: testResult(),
+		Worker: WorkerFacts{Name: "claude-code", Version: "2.1.326"},
+		Usage:  api.Usage{Billing: api.BillingPlan, InputTokens: 12000, OutputTokens: 3400},
 		Checks: []CheckOutcome{{Result: api.CheckResult{Name: "test", ExitCode: 0, DurationSeconds: 41, RanBy: RanByOrchestrator}}},
 		Limits: api.RunLimits{Deadline: "30m", MaxCostUSD: 5},
 	}
@@ -72,13 +81,13 @@ func TestBuildEvidence(t *testing.T) {
 	if !reflect.DeepEqual(b.Uncovered, []string{"internal/booking/old.go"}) {
 		t.Errorf("uncovered = %v", b.Uncovered)
 	}
-	if ev.Worker.Name != "claude-code" || len(ev.Claims) != 1 || len(ev.Rulings) != 1 {
+	if ev.Worker != (api.HarnessInfo{Name: "claude-code", Version: "2.1.326", Model: "claude-opus-4"}) || len(ev.Claims) != 1 || len(ev.Rulings) != 1 {
 		t.Errorf("worker parts: %+v", ev)
 	}
 	if len(ev.Checks) != 1 || ev.Checks[0].Name != "test" {
 		t.Errorf("checks = %+v", ev.Checks)
 	}
-	if ev.Usage.Billing != api.BillingPlan || ev.Usage.InputTokens != 12000 {
+	if ev.Usage.Billing != api.BillingPlan || ev.Usage.InputTokens != 12000 || ev.Usage.Source != "harness" || ev.Usage.Enforced {
 		t.Errorf("usage = %+v", ev.Usage)
 	}
 	// Stages after verify fill these.
@@ -206,5 +215,72 @@ func TestBuildEvidence_FailsClosed(t *testing.T) {
 	}
 	if b.Evidence.ProtectedPaths.OK || !strings.Contains(b.Evidence.ProtectedPaths.Touched[0], "<U+202E>") {
 		t.Errorf("a suspicious path must fail verification: %+v", b.Evidence.ProtectedPaths)
+	}
+}
+
+func TestBuildEvidence_WorkerFactsComeFromTheCaller(t *testing.T) {
+	// testResult claims another harness, version, model and usage.
+	b, err := BuildEvidence(baseInput(modified("a.go")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ev := b.Evidence
+	if ev.Worker.Name != "claude-code" || ev.Worker.Version != "2.1.326" || ev.Worker.Model != "claude-opus-4" {
+		t.Errorf("worker must come from the caller and the task: %+v", ev.Worker)
+	}
+	if ev.Usage.InputTokens != 12000 || ev.Usage.Source != "harness" || ev.Usage.Enforced {
+		t.Errorf("usage must come from the caller: %+v", ev.Usage)
+	}
+}
+
+func TestBuildEvidence_SameBundleWhateverTheWorkerClaims(t *testing.T) {
+	a, err := BuildEvidence(baseInput(modified("a.go")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	in := baseInput(modified("a.go"))
+	in.Result.Harness = api.HarnessInfo{Name: "stub", Version: "0", Model: "m"}
+	in.Result.Usage = api.Usage{Billing: api.BillingMetered, InputTokens: 7, Source: "governance", Enforced: true}
+	b, err := BuildEvidence(in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(a.Evidence, b.Evidence) {
+		t.Errorf("a different claim changed the bundle:\n%+v\n%+v", a.Evidence, b.Evidence)
+	}
+}
+
+func TestBuildEvidence_MissingWorkerFactsAreAnError(t *testing.T) {
+	cases := map[string]func(*EvidenceInput){
+		"no name":          func(in *EvidenceInput) { in.Worker.Name = "" },
+		"no version":       func(in *EvidenceInput) { in.Worker.Version = "" },
+		"blank version":    func(in *EvidenceInput) { in.Worker.Version = "  " },
+		"name not task's":  func(in *EvidenceInput) { in.Worker.Name = "codex" },
+		"no usage":         func(in *EvidenceInput) { in.Usage = api.Usage{} },
+		"no billing":       func(in *EvidenceInput) { in.Usage.Billing = "" },
+		"task has no work": func(in *EvidenceInput) { in.Task.Spec.Worker = api.Worker{} },
+	}
+	for name, mod := range cases {
+		in := baseInput(modified("a.go"))
+		mod(&in)
+		b, err := BuildEvidence(in)
+		if err == nil {
+			t.Errorf("%s: want an error", name)
+		}
+		if b == nil || b.Evidence == nil {
+			t.Errorf("%s: want a non-nil value with the error", name)
+		}
+	}
+}
+
+func TestBuildEvidence_EmptyModelStaysEmpty(t *testing.T) {
+	in := baseInput(modified("a.go"))
+	in.Task.Spec.Worker.Model = ""
+	b, err := BuildEvidence(in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if b.Evidence.Worker.Model != "" {
+		t.Errorf("model = %q: the worker's own claim must not fill it", b.Evidence.Worker.Model)
 	}
 }

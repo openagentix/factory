@@ -19,7 +19,9 @@ const (
 	LevelAutomaticAccept Level = 3
 )
 
-// DefaultLevel is the level a task starts at.
+// DefaultLevel is the level that `oxf init` proposes for a task, before the
+// ceiling is applied. A task with no stored level has no level: the store
+// never returns this value for a missing row.
 const DefaultLevel = LevelAutopilot
 
 // Valid reports whether l is one of the four levels.

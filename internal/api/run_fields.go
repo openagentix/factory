@@ -148,6 +148,9 @@ func (r *Run) checkRunFields(p *problems) {
 	if r.StartedOnHost != nil && r.StartedOnHost.IsZero() {
 		p.add("startedOnHost", "must not be the zero time")
 	}
+	if r.StartedOnHost != nil && (r.Phase == PhaseQueued || r.Phase == PhaseHeld) {
+		p.add("startedOnHost", "must be empty until the run has reached the working phase")
+	}
 }
 
 func (s RunSubject) String() string { return fmt.Sprintf("%s@%s#%d", s.Run, s.Commit, s.Attempt) }

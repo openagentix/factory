@@ -67,6 +67,12 @@ func TestRunValidateNewFields(t *testing.T) {
 		{"claim with no comment", func(r *Run) { r.Claim = &RunClaim{} }, "claim.comment: "},
 		{"claim with a negative comment", func(r *Run) { r.Claim = &RunClaim{Comment: -3} }, "claim.comment: "},
 		{"started on host", func(r *Run) { t := r.CreatedAt; r.StartedOnHost = &t }, ""},
+		{"started on host on a queued run", func(r *Run) { t := r.CreatedAt; r.Phase, r.StartedOnHost = PhaseQueued, &t }, "startedOnHost: "},
+		{"started on host on a held run", func(r *Run) {
+			t := r.CreatedAt
+			held(r)
+			r.HeldReason, r.StartedOnHost = HeldCap, &t
+		}, "startedOnHost: "},
 		{"started on host is zero", func(r *Run) { r.StartedOnHost = &time.Time{} }, "startedOnHost: "},
 		{"bad id", func(r *Run) { r.ID = "r 1" }, "id: "},
 		{"id with a marker break", func(r *Run) { r.ID = "r-->1" }, "id: "},

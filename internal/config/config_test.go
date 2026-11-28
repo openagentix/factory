@@ -20,6 +20,8 @@ metadata: { name: main }
 spec:
   repository: Acme/Widgets
   defaultWorker: { harness: claude-code }
+  trustedLogins:
+    - { login: alice, id: 1001 }
 `
 
 func taskYAML(name, harnessName, prompt string) string {
@@ -37,14 +39,31 @@ spec:
 
 // fakeReader serves files from a map and records every read.
 type fakeReader struct {
-	files map[string]string
-	fail  map[string]error
-	reads []string
-	caps  map[string]int64
+	files   map[string]string
+	fail    map[string]error
+	reads   []string
+	caps    map[string]int64
+	resolve map[string]string
+	// cancelOn cancels the context passed to Load when this path is read.
+	cancelOn string
+	cancel   context.CancelFunc
 }
 
-func (f *fakeReader) ReadFile(_ context.Context, c, path string, max int64) ([]byte, error) {
+func (f *fakeReader) Resolve(_ context.Context, rev string) (string, error) {
+	if r, ok := f.resolve[rev]; ok {
+		return r, nil
+	}
+	return rev, nil
+}
+
+func (f *fakeReader) ReadFile(ctx context.Context, c, path string, max int64) ([]byte, error) {
 	f.reads = append(f.reads, c+" "+path)
+	if path == f.cancelOn {
+		f.cancel()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if f.caps == nil {
 		f.caps = map[string]int64{}
 	}
@@ -152,17 +171,35 @@ func TestLoad_ValueIsImmutable(t *testing.T) {
 }
 
 func TestLoad_CapsOnEveryFile(t *testing.T) {
-	fr := &fakeReader{files: goodFiles()}
-	if _, err := Load(context.Background(), fr, request(t)); err != nil {
-		t.Fatal(err)
+	pad := func(base string, size int) string {
+		// A YAML comment at the end keeps the file valid.
+		fill := size - len(base) - 1
+		return base + "#" + strings.Repeat("a", fill)
 	}
-	for path, max := range fr.caps {
-		if max < 1 || max > 1<<20 {
-			t.Errorf("%s: cap %d", path, max)
+	files := []struct {
+		path string
+		max  int
+		make func(size int) string
+	}{
+		{".factory/factory.yaml", MaxFactoryBytes, func(n int) string { return pad(factoryYAML, n) }},
+		{".factory/tasks/review.yaml", MaxTaskBytes, func(n int) string { return pad(taskYAML("review", "codex", "prompts/review.md"), n) }},
+		{".factory/prompts/review.md", MaxPromptBytes, func(n int) string { return strings.Repeat("a", n) }},
+	}
+	for _, f := range files {
+		for _, over := range []int{0, 1} {
+			m := goodFiles()
+			m[f.path] = f.make(f.max + over)
+			if len(m[f.path]) != f.max+over {
+				t.Fatalf("%s: test file is %d bytes, want %d", f.path, len(m[f.path]), f.max+over)
+			}
+			_, err := Load(context.Background(), &fakeReader{files: m}, request(t))
+			switch {
+			case over == 0 && err != nil:
+				t.Errorf("%s at the cap must load: %v", f.path, err)
+			case over == 1 && ReasonOf(err) != ReasonRead:
+				t.Errorf("%s one byte over the cap must be refused with read: %v", f.path, err)
+			}
 		}
-	}
-	if len(fr.caps) == 0 {
-		t.Fatal("no read")
 	}
 }
 
@@ -196,26 +233,21 @@ func TestLoad_Denials(t *testing.T) {
 			m[".factory/tasks/review.yaml"] = taskYAML("implement", "codex", "prompts/review.md")
 		}, ReasonInvalid},
 		{"repository differs", func(_ map[string]string, r *Request) { r.Repository = "acme/other" }, ReasonRepository},
-		{"repository folded by unicode", func(m map[string]string, _ *Request) {
+		{"non-ASCII repository in the file is invalid", func(m map[string]string, _ *Request) {
 			// The Kelvin sign folds to k in Unicode, never in ASCII.
-			m[".factory/factory.yaml"] = strings.Replace(factoryYAML, "Acme/Widgets", "acme/Åit", 1)
+			m[".factory/factory.yaml"] = strings.Replace(factoryYAML, "Acme/Widgets", "acme/\u212Bit", 1)
 		}, ReasonParse},
+		{"caller repository with a Kelvin sign", func(_ map[string]string, r *Request) { r.Repository = "acme/\u212Aidgets" }, ReasonRepository},
+		{"annotated tag id", func(_ map[string]string, r *Request) {}, ReasonCommit},
 		{"caller repository not plain", func(_ map[string]string, r *Request) { r.Repository = "acme/widgets\n" }, ReasonRepository},
 		{"caller repository empty", func(_ map[string]string, r *Request) { r.Repository = "" }, ReasonRepository},
 		{"task names stub", func(m map[string]string, _ *Request) {
 			m[".factory/tasks/review.yaml"] = taskYAML("review", "stub", "prompts/review.md")
 		}, ReasonHarness},
-		{"task names a harness not installed", func(_ map[string]string, r *Request) {
-			s, _ := harness.Adapters([]settings.Harness{{Name: "claude-code", Path: "/a/claude"}}, false, "")
-			r.Harnesses = s
-		}, ReasonHarness},
 		{"default worker names stub", func(m map[string]string, _ *Request) {
 			m[".factory/factory.yaml"] = strings.Replace(factoryYAML, "claude-code", "stub", 1)
 		}, ReasonHarness},
 		{"no harness set", func(_ map[string]string, r *Request) { r.Harnesses = nil }, ReasonRequest},
-		{"method is a file", func(m map[string]string, _ *Request) {
-			m[".factory/tasks/review.yaml"] = taskYAML("review", "codex", "prompts/review.md") + "  method: methods/mine.md\n"
-		}, ReasonUnsupported},
 		{"prompt escapes", func(m map[string]string, _ *Request) {
 			m[".factory/tasks/review.yaml"] = taskYAML("review", "codex", "../../etc/passwd")
 		}, ReasonParse},
@@ -237,6 +269,9 @@ func TestLoad_Denials(t *testing.T) {
 			req := request(t)
 			c.mod(m, &req)
 			fr := &fakeReader{files: m}
+			if c.name == "annotated tag id" {
+				fr.resolve = map[string]string{commit: strings.Repeat("b", 40)}
+			}
 			cfg, err := Load(context.Background(), fr, req)
 			if err == nil || cfg != nil {
 				t.Fatalf("want a refusal, got %v %v", cfg, err)
@@ -309,6 +344,7 @@ func TestLoad_ReasonCodesAreStable(t *testing.T) {
 	// Callers store these. Do not rename them.
 	want := map[Reason]string{
 		ReasonRequest: "request", ReasonCommit: "commit", ReasonMissing: "missing", ReasonRead: "read",
+		ReasonCanceled: "canceled", ReasonHarnessNotInstalled: "harness_not_installed",
 		ReasonParse: "parse", ReasonInvalid: "invalid", ReasonRepository: "repository",
 		ReasonHarness: "harness", ReasonPrompt: "prompt", ReasonUnsupported: "unsupported", ReasonNoTasks: "no-tasks",
 	}
@@ -316,5 +352,139 @@ func TestLoad_ReasonCodesAreStable(t *testing.T) {
 		if string(r) != s {
 			t.Errorf("%q != %q", r, s)
 		}
+	}
+}
+
+func TestLoad_NotRunnableTasksDoNotFailTheLoad(t *testing.T) {
+	scheduled := strings.Replace(taskYAML("review", "codex", "prompts/review.md"),
+		`issueLabeled: { label: "factory:ready" }`, `schedule: { cron: "0 3 * * 1" }`, 1)
+	oneHarness, err := harness.Adapters([]settings.Harness{{Name: "claude-code", Path: "/a/claude"}}, false, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cases := []struct {
+		name   string
+		mod    func(m map[string]string, req *Request)
+		task   string
+		reason Reason
+	}{
+		{"harness not installed", func(_ map[string]string, r *Request) { r.Harnesses = oneHarness }, "review", ReasonHarnessNotInstalled},
+		{"schedule trigger", func(m map[string]string, _ *Request) { m[".factory/tasks/review.yaml"] = scheduled }, "review", ReasonUnsupported},
+		{"brainstorm", func(m map[string]string, _ *Request) {
+			m[".factory/tasks/brainstorm.yaml"] = taskYAML("brainstorm", "claude-code", "prompts/review.md")
+		}, "brainstorm", ReasonUnsupported},
+		{"decompose", func(m map[string]string, _ *Request) {
+			m[".factory/tasks/decompose.yaml"] = taskYAML("decompose", "claude-code", "prompts/review.md")
+		}, "decompose", ReasonUnsupported},
+		{"plugin method", func(m map[string]string, _ *Request) {
+			m[".factory/tasks/review.yaml"] = taskYAML("review", "codex", "prompts/review.md") + "  method: plugin:superpowers\n"
+		}, "review", ReasonUnsupported},
+		{"method file", func(m map[string]string, _ *Request) {
+			m[".factory/tasks/review.yaml"] = taskYAML("review", "codex", "prompts/review.md") + "  method: methods/mine.md\n"
+		}, "review", ReasonUnsupported},
+		{"unsupported wins over not installed", func(m map[string]string, r *Request) {
+			r.Harnesses = oneHarness
+			m[".factory/tasks/review.yaml"] = scheduled
+		}, "review", ReasonUnsupported},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			m := goodFiles()
+			req := request(t)
+			c.mod(m, &req)
+			cfg, err := Load(context.Background(), &fakeReader{files: m}, req)
+			if err != nil {
+				t.Fatalf("the load must succeed: %v", err)
+			}
+			ok, why := cfg.Runnable(c.task)
+			if ok || why != c.reason {
+				t.Errorf("Runnable(%s) = %v %q, want false %q", c.task, ok, why, c.reason)
+			}
+			found := false
+			for _, nr := range cfg.NotRunnable() {
+				if nr.Task == c.task && nr.Reason == c.reason {
+					found = true
+				}
+			}
+			if !found {
+				t.Errorf("NotRunnable() = %+v", cfg.NotRunnable())
+			}
+			if ok, why := cfg.Runnable("implement"); c.name != "harness not installed" && (!ok || why != "") {
+				t.Errorf("implement must still run: %v %q", ok, why)
+			}
+		})
+	}
+	// A default worker that is not installed is not an error.
+	m := goodFiles()
+	m[".factory/factory.yaml"] = strings.Replace(factoryYAML, "defaultWorker: { harness: claude-code }", "defaultWorker: { harness: codex }", 1)
+	req := request(t)
+	req.Harnesses = oneHarness
+	if _, err := Load(context.Background(), &fakeReader{files: m}, req); err != nil {
+		t.Errorf("an uninstalled default worker must not fail the load: %v", err)
+	}
+	cfg, _ := Load(context.Background(), &fakeReader{files: goodFiles()}, request(t))
+	if ok, why := cfg.Runnable("nothing"); ok || why == "" {
+		t.Errorf("an unknown task is not runnable: %v %q", ok, why)
+	}
+}
+
+func TestLoad_DemoRunsTheStubOnly(t *testing.T) {
+	demo, err := harness.Adapters(nil, true, "/opt/oxf/oxf")
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := goodFiles()
+	m[".factory/factory.yaml"] = strings.Replace(factoryYAML, "claude-code", "stub", 1)
+	m[".factory/tasks/review.yaml"] = taskYAML("review", "stub", "prompts/review.md")
+	req := request(t)
+	req.Harnesses = demo
+	cfg, err := Load(context.Background(), &fakeReader{files: m}, req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ok, _ := cfg.Runnable("review"); !ok {
+		t.Error("a stub task runs in demo")
+	}
+	if ok, why := cfg.Runnable("implement"); ok || why != ReasonHarnessNotInstalled {
+		t.Errorf("a claude-code task does not run in demo: %v %q", ok, why)
+	}
+}
+
+func TestLoad_CancelledContextIsNeverMissing(t *testing.T) {
+	// Already cancelled.
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	_, err := Load(ctx, &fakeReader{files: goodFiles()}, request(t))
+	if ReasonOf(err) != ReasonCanceled || !errors.Is(err, context.Canceled) {
+		t.Errorf("err = %v", err)
+	}
+	// Cancelled while a task file is read. The task must not be skipped.
+	for _, path := range []string{".factory/factory.yaml", ".factory/tasks/implement.yaml", ".factory/tasks/review.yaml", ".factory/prompts/review.md"} {
+		ctx, cancel := context.WithCancel(context.Background())
+		fr := &fakeReader{files: goodFiles(), cancelOn: path, cancel: cancel}
+		cfg, err := Load(ctx, fr, request(t))
+		if cfg != nil || ReasonOf(err) != ReasonCanceled || !errors.Is(err, context.Canceled) {
+			t.Errorf("cancel at %s: %v %v", path, cfg, err)
+		}
+		cancel()
+	}
+	// A reader that fails with a missing-file error while the context is
+	// cancelled still counts as cancelled.
+	ctx, cancel = context.WithCancel(context.Background())
+	fr := &fakeReader{files: map[string]string{}, cancelOn: ".factory/factory.yaml", cancel: cancel}
+	fr.fail = map[string]error{".factory/factory.yaml": fmt.Errorf("x: %w", repo.ErrNoSuchFile)}
+	if _, err := Load(ctx, fr, request(t)); ReasonOf(err) != ReasonCanceled {
+		t.Errorf("err = %v", err)
+	}
+	// A deadline.
+	ctx, cancel = context.WithTimeout(context.Background(), 0)
+	defer cancel()
+	_, err = Load(ctx, &fakeReader{files: goodFiles()}, request(t))
+	if ReasonOf(err) != ReasonCanceled || !errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("deadline: %v", err)
+	}
+	// The text stays fixed.
+	if !strings.HasPrefix(err.Error(), "config: ") {
+		t.Errorf("text = %q", err)
 	}
 }

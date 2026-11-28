@@ -8,9 +8,15 @@
 // local path.
 //
 // Everything is checked before a value is returned. Any file that is present
-// but not allowed, not valid or not served by this build stops the whole load.
+// but not allowed or not valid stops the whole load, and so does a task or the
+// factory file that names the stub harness when the stub is not in the set.
 // A task file that is not in the commit means that task does not run (record
 // 0003), so it is left out; a commit with no task file at all is an error.
+//
+// Two things do not stop the load but make one task not runnable here: it
+// names a harness that is not installed on this machine, or it asks for
+// something the engine does not serve yet. Runnable and NotRunnable say which,
+// with a stored reason code.
 //
 // A file's text is untrusted. It may hold a prompt attack or a secret. An
 // error from this package holds a fixed phrase and a fixed path, never a
@@ -25,7 +31,6 @@ import (
 	"errors"
 	"fmt"
 	"regexp"
-	"strings"
 
 	"github.com/openagentix/factory/internal/api"
 	"github.com/openagentix/factory/internal/harness"
@@ -73,8 +78,14 @@ const (
 	ReasonInvalid Reason = "invalid"
 	// ReasonRepository: spec.repository is not the repository asked for.
 	ReasonRepository Reason = "repository"
-	// ReasonHarness: a worker names a harness that is not in the set.
+	// ReasonHarness: a worker names the stub harness and the stub is not in
+	// the set. This stops the load.
 	ReasonHarness Reason = "harness"
+	// ReasonHarnessNotInstalled: the task names a harness that is not
+	// installed on this machine. The task is not runnable here.
+	ReasonHarnessNotInstalled Reason = "harness_not_installed"
+	// ReasonCanceled: the context ended. The error wraps the context error.
+	ReasonCanceled Reason = "canceled"
 	// ReasonPrompt: the prompt file of a task is missing or empty.
 	ReasonPrompt Reason = "prompt"
 	// ReasonUnsupported: a task asks for something this build does not serve.
@@ -84,17 +95,19 @@ const (
 )
 
 var phrases = map[Reason]string{
-	ReasonRequest:     "the request is not complete",
-	ReasonCommit:      "the commit must be a full lower case hex id",
-	ReasonMissing:     "the file is not in the commit",
-	ReasonRead:        "the file cannot be read",
-	ReasonParse:       "the file is not valid",
-	ReasonInvalid:     "the files do not fit together",
-	ReasonRepository:  "the repository is not the one asked for",
-	ReasonHarness:     "a worker names a harness that may not run",
-	ReasonPrompt:      "the prompt file is missing or empty",
-	ReasonUnsupported: "the task asks for something that is not supported",
-	ReasonNoTasks:     "the commit holds no task file",
+	ReasonRequest:             "the request is not complete",
+	ReasonCommit:              "the commit must be a full lower case hex id",
+	ReasonMissing:             "the file is not in the commit",
+	ReasonRead:                "the file cannot be read",
+	ReasonParse:               "the file is not valid",
+	ReasonInvalid:             "the files do not fit together",
+	ReasonRepository:          "the repository is not the one asked for",
+	ReasonHarness:             "a worker names a harness that may not run",
+	ReasonHarnessNotInstalled: "the task names a harness that is not installed here",
+	ReasonCanceled:            "the load was cancelled",
+	ReasonPrompt:              "the prompt file is missing or empty",
+	ReasonUnsupported:         "the task asks for something that is not supported",
+	ReasonNoTasks:             "the commit holds no task file",
 }
 
 // Error is the one error type of this package. Path is a fixed path of this
@@ -103,7 +116,12 @@ var phrases = map[Reason]string{
 type Error struct {
 	Reason Reason
 	Path   string
+	// cause is the context error for ReasonCanceled. It is never printed.
+	cause error
 }
+
+// Unwrap returns the context error of a cancelled load.
+func (e *Error) Unwrap() error { return e.cause }
 
 func (e *Error) Error() string {
 	p, ok := phrases[e.Reason]
@@ -127,6 +145,10 @@ func ReasonOf(err error) Reason {
 
 // Reader is the one read the loader needs. *repo.Repo has it.
 type Reader interface {
+	// Resolve turns a revision into a full commit id. The loader asks it
+	// about the commit it was given and refuses unless the answer is the
+	// same id, so an annotated tag or a tree id is not taken for a commit.
+	Resolve(ctx context.Context, rev string) (string, error)
 	ReadFile(ctx context.Context, commit, path string, maxBytes int64) ([]byte, error)
 }
 
@@ -138,8 +160,10 @@ type Request struct {
 	// Repository is the repository the factory works on, as owner/name.
 	// spec.repository must equal it in ASCII lower case.
 	Repository string
-	// Harnesses is the set of harnesses that may run. A worker that names
-	// another one stops the load. It is required.
+	// Harnesses is the set of harnesses that may run here. A worker that
+	// names the stub when the set has none stops the load. A task that names
+	// another harness that is not in the set is not runnable here. It is
+	// required.
 	Harnesses *harness.Set
 }
 
@@ -158,6 +182,13 @@ type Config struct {
 	taskRaw     map[string][]byte
 	prompts     map[string]Prompt
 	taskOrdered []string
+	blocked     map[string]Reason
+}
+
+// Blocked says that a loaded task cannot run on this machine, and why.
+type Blocked struct {
+	Task   string
+	Reason Reason
 }
 
 var (
@@ -171,6 +202,19 @@ func Load(ctx context.Context, r Reader, req Request) (*Config, error) {
 		return nil, &Error{Reason: ReasonRequest}
 	}
 	if !fullID.MatchString(req.Commit) {
+		return nil, &Error{Reason: ReasonCommit}
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, canceled("", err)
+	}
+	got, err := r.Resolve(ctx, req.Commit)
+	if err != nil {
+		if ctx.Err() != nil {
+			return nil, canceled("", ctx.Err())
+		}
+		return nil, &Error{Reason: ReasonCommit}
+	}
+	if got != req.Commit {
 		return nil, &Error{Reason: ReasonCommit}
 	}
 	if !repoName.MatchString(req.Repository) {
@@ -188,11 +232,11 @@ func Load(ctx context.Context, r Reader, req Request) (*Config, error) {
 	if asciiLower(factory.Spec.Repository) != asciiLower(req.Repository) {
 		return nil, &Error{Reason: ReasonRepository, Path: FactoryPath}
 	}
-	if _, err := req.Harnesses.Get(factory.Spec.DefaultWorker.Harness); err != nil {
+	if err := checkStub(req.Harnesses, factory.Spec.DefaultWorker.Harness); err != nil {
 		return nil, &Error{Reason: ReasonHarness, Path: FactoryPath}
 	}
 
-	c := &Config{commit: req.Commit, factoryRaw: raw, taskRaw: map[string][]byte{}, prompts: map[string]Prompt{}}
+	c := &Config{commit: req.Commit, factoryRaw: raw, taskRaw: map[string][]byte{}, prompts: map[string]Prompt{}, blocked: map[string]Reason{}}
 	var tasks []*api.Task
 	for _, name := range TaskNames {
 		path := tasksDir + name + ".yaml"
@@ -210,17 +254,19 @@ func Load(ctx context.Context, r Reader, req Request) (*Config, error) {
 		if t.Metadata.Name != name {
 			return nil, &Error{Reason: ReasonInvalid, Path: path}
 		}
-		if t.Spec.Method != api.MethodBuiltin && !isPlugin(t.Spec.Method) {
-			// A prompt file as a method is not served yet.
-			return nil, &Error{Reason: ReasonUnsupported, Path: path}
-		}
-		if _, err := req.Harnesses.Get(t.Spec.Worker.Harness); err != nil {
+		if err := checkStub(req.Harnesses, t.Spec.Worker.Harness); err != nil {
 			return nil, &Error{Reason: ReasonHarness, Path: path}
+		}
+		if why := blockedReason(req.Harnesses, name, t); why != "" {
+			c.blocked[name] = why
 		}
 		pdata, err := read(ctx, r, req.Commit, api.FactoryDir+"/"+t.Spec.Prompt, MaxPromptBytes)
 		if err != nil {
-			if ReasonOf(err) == ReasonMissing {
+			switch ReasonOf(err) {
+			case ReasonMissing:
 				return nil, &Error{Reason: ReasonPrompt, Path: path}
+			case ReasonCanceled:
+				return nil, canceled(path, errors.Unwrap(err))
 			}
 			return nil, &Error{Reason: ReasonRead, Path: path}
 		}
@@ -245,7 +291,14 @@ func Load(ctx context.Context, r Reader, req Request) (*Config, error) {
 // read reads one fixed path. It never returns the reader's own error text,
 // which can hold a path or a piece of an object.
 func read(ctx context.Context, r Reader, commit, path string, max int64) ([]byte, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, canceled(path, err)
+	}
 	data, err := r.ReadFile(ctx, commit, path, max)
+	// A context that ended is never a missing or a refused file.
+	if cerr := ctx.Err(); cerr != nil {
+		return nil, canceled(path, cerr)
+	}
 	switch {
 	case err == nil:
 		return data, nil
@@ -256,8 +309,37 @@ func read(ctx context.Context, r Reader, commit, path string, max int64) ([]byte
 	}
 }
 
-func isPlugin(m string) bool {
-	return strings.HasPrefix(m, api.MethodPluginPrefix)
+// checkStub refuses the stub harness when the set does not hold it. The
+// stub never runs outside demo mode.
+func checkStub(set *harness.Set, name string) error {
+	if name != api.HarnessStub {
+		return nil
+	}
+	_, err := set.Get(name)
+	return err
+}
+
+// blockedReason says why a task cannot run on this machine, or "". What the
+// engine does not serve yet comes first, because it is true on every machine.
+func blockedReason(set *harness.Set, name string, t *api.Task) Reason {
+	switch {
+	case name == api.TaskBrainstorm || name == api.TaskDecompose:
+		return ReasonUnsupported
+	case t.Spec.Trigger.Kind() == "schedule":
+		return ReasonUnsupported
+	case t.Spec.Method != api.MethodBuiltin:
+		// A plugin or a prompt file as a method is not served yet.
+		return ReasonUnsupported
+	}
+	if _, err := set.Get(t.Spec.Worker.Harness); err != nil {
+		return ReasonHarnessNotInstalled
+	}
+	return ""
+}
+
+// canceled builds the error for a context that ended.
+func canceled(path string, cause error) *Error {
+	return &Error{Reason: ReasonCanceled, Path: path, cause: cause}
 }
 
 // asciiLower lowers only A to Z. Unicode folding is never used, so two names
@@ -318,4 +400,29 @@ func (c *Config) Prompt(task string) (Prompt, bool) {
 		return Prompt{}, false
 	}
 	return Prompt{Bytes: append([]byte(nil), p.Bytes...), Hash: p.Hash}, true
+}
+
+// Runnable says whether a task can run on this machine. When it cannot, the
+// reason is a stored code: ReasonUnsupported, ReasonHarnessNotInstalled, or
+// ReasonMissing for a task that was not loaded.
+func (c *Config) Runnable(task string) (bool, Reason) {
+	if _, ok := c.taskRaw[task]; !ok {
+		return false, ReasonMissing
+	}
+	if why, bad := c.blocked[task]; bad {
+		return false, why
+	}
+	return true, ""
+}
+
+// NotRunnable lists the loaded tasks that cannot run here, with the reason,
+// in the order of TaskNames.
+func (c *Config) NotRunnable() []Blocked {
+	var out []Blocked
+	for _, n := range c.taskOrdered {
+		if why, bad := c.blocked[n]; bad {
+			out = append(out, Blocked{Task: n, Reason: why})
+		}
+	}
+	return out
 }

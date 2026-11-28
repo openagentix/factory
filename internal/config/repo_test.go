@@ -2,6 +2,7 @@ package config
 
 import (
 	"context"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -177,5 +178,46 @@ func TestLoad_RealRepositoryRefusals(t *testing.T) {
 				t.Errorf("reason = %q, want %q (%v)", got, c.reason, err)
 			}
 		})
+	}
+}
+
+func TestLoad_RealRepositoryAnnotatedTagIsNotACommit(t *testing.T) {
+	g := newGitRepo(t)
+	g.writeGood()
+	sha := g.commit()
+	g.git("tag", "-a", "-m", "v", "v1")
+	tag := g.git("rev-parse", "v1")
+	if tag == sha {
+		t.Fatal("test setup: the tag must have its own id")
+	}
+	req := request(t)
+	req.Commit = tag
+	if _, err := Load(context.Background(), g.open(), req); ReasonOf(err) != ReasonCommit {
+		t.Errorf("annotated tag: %v", err)
+	}
+	req.Commit = g.git("rev-parse", "HEAD^{tree}")
+	if _, err := Load(context.Background(), g.open(), req); ReasonOf(err) != ReasonCommit {
+		t.Errorf("tree id: %v", err)
+	}
+	req.Commit = strings.Repeat("c", 40)
+	if _, err := Load(context.Background(), g.open(), req); ReasonOf(err) != ReasonCommit {
+		t.Errorf("unknown id: %v", err)
+	}
+	req.Commit = sha
+	if _, err := Load(context.Background(), g.open(), req); err != nil {
+		t.Errorf("the commit itself: %v", err)
+	}
+}
+
+func TestLoad_RealRepositoryCancelled(t *testing.T) {
+	g := newGitRepo(t)
+	g.writeGood()
+	req := request(t)
+	req.Commit = g.commit()
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	_, err := Load(ctx, g.open(), req)
+	if ReasonOf(err) != ReasonCanceled || !errors.Is(err, context.Canceled) {
+		t.Errorf("err = %v", err)
 	}
 }

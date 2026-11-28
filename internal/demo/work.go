@@ -111,6 +111,14 @@ func (d *Demo) movePhase(ctx context.Context, id string, to api.Phase, fn func(*
 	}
 	now := d.now()
 	run.Phase = to
+	if to == api.PhaseFailed {
+		// The run record needs an end reason. The ledger holds the same code.
+		var facts collect.RunFacts
+		if fn != nil {
+			fn(&facts)
+		}
+		run.EndReason = string(facts.EndReason)
+	}
 	if to == api.PhaseWorking && run.StartedAt == nil {
 		run.StartedAt = &now
 	}
@@ -346,7 +354,8 @@ func (d *Demo) secondOpinion(ctx context.Context, j job, res *result, subject st
 	now := d.now()
 	run := &api.Run{ID: rid, Task: api.TaskReview, Attempt: res.attempt, Goal: j.goal, Ticket: j.ticket, Mode: api.ModeUnattended,
 		Method: api.MethodBuiltin, MethodUsed: api.MethodBuiltin, Trigger: api.TriggerRef{Kind: api.TriggerFactory, Ref: "#" + fmt.Sprint(max(j.ticket, j.goal))},
-		Limits: api.RunLimits{Deadline: "5m"}, Phase: api.PhaseQueued, CreatedAt: now}
+		Limits: api.RunLimits{Deadline: "5m"}, Phase: api.PhaseQueued, CreatedAt: now,
+		Input: api.RunInput{Subject: &api.RunSubject{Run: res.runID, Commit: res.commit, Attempt: res.attempt}}}
 	err := d.mutate(ctx, func() error {
 		if err := d.st.CreateRun(ctx, run); err != nil {
 			return err

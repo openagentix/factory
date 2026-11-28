@@ -79,6 +79,11 @@ func (r *Repo) updateRef(ctx context.Context, ref, commit, old string) error {
 		return err
 	}
 	defer unlock()
+	return r.updateRefLocked(ctx, ref, commit, old)
+}
+
+// updateRefLocked is updateRef for a caller that holds the repository lock.
+func (r *Repo) updateRefLocked(ctx context.Context, ref, commit, old string) error {
 	if !isFullID(old) {
 		return fmt.Errorf("the old value of a ref must be a full lower case id or ZeroID, not %q", Visible(old, 50))
 	}

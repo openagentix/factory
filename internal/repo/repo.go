@@ -215,6 +215,11 @@ func (r *Repo) Prune(ctx context.Context, olderThan time.Duration) error {
 		return err
 	}
 	defer unlock()
+	// Quarantines that a crash left, older than the expiry.
+	if root, err := os.OpenRoot(r.dir); err == nil {
+		removeQuarantines(root, r.dir, olderThan)
+		root.Close()
+	}
 	_, err = runGit(ctx, r.dir, "prune", fmt.Sprintf("--expire=%d.seconds.ago", int64(olderThan.Seconds())))
 	return err
 }

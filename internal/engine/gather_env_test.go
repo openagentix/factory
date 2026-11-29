@@ -2,7 +2,6 @@ package engine
 
 import (
 	"context"
-	"errors"
 	"os"
 	"path/filepath"
 	"testing"
@@ -164,7 +163,20 @@ func newEnv(t *testing.T, throttle bool) *env {
 
 func (e *env) gather() Gathered {
 	e.t.Helper()
-	return Gather(context.Background(), e.src, Input{Live: orchestrator.Ok(map[string]bool{})})
+	g := Gather(context.Background(), e.src, Input{Live: orchestrator.Ok(map[string]bool{})})
+	noSecrets(e.t, g.Snapshot, g.Labels, g.Trust, g.Goals)
+	e.noLeakOnTheHost()
+	return g
+}
+
+// noLeakOnTheHost looks at every comment the factory has posted.
+func (e *env) noLeakOnTheHost() {
+	e.t.Helper()
+	for n := 1; n <= 12; n++ {
+		if cs, err := e.h.ListComments(context.Background(), n, time.Time{}); err == nil {
+			noSecrets(e.t, cs)
+		}
+	}
 }
 
 // setLevel stores the implement level.
@@ -174,5 +186,3 @@ func (e *env) setLevel(l api.Level) {
 		e.t.Fatal(err)
 	}
 }
-
-var errBoom = errors.New("boom: secret host text")

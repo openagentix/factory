@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/openagentix/factory/internal/githost"
@@ -28,7 +29,7 @@ type GoalHost interface {
 // again. Nothing here puts host text in an error.
 func ApplyGoal(ctx context.Context, st GoalStore, h GoalHost, out GoalOutcome) error {
 	switch out.Kind {
-	case GoalUnknown, GoalNotAGoal, GoalIdle:
+	case GoalKindUnknown, GoalNotAGoal, GoalIdle:
 		return nil
 	case GoalAlreadyApproved:
 		if out.EchoDue {
@@ -145,6 +146,12 @@ func refuse(ctx context.Context, st GoalStore, h GoalHost, out GoalOutcome, why 
 // lost is found and not made twice. A list that cannot be read in full and
 // does not hold the comment is an error and nothing is posted.
 func postOnce(ctx context.Context, h GoalHost, number int, markerID, text string, search bool) (int64, error) {
+	// PostComment adds the marker line itself and breaks any comment opener in
+	// the text. A text that already holds a marker would be sent mangled and
+	// with two markers, so it is refused here.
+	if strings.Contains(text, "<!--") {
+		return 0, errors.New("engine: the text already holds a marker line, and PostComment adds its own")
+	}
 	if search {
 		cs, err := h.ListComments(ctx, number, time.Time{})
 		for _, c := range cs {

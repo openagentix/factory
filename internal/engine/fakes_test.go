@@ -36,6 +36,8 @@ type flakyHost struct {
 	*githost.Fake
 	fail map[string]error
 	prs  []githost.PullRequest
+	// issues is what a failed ListOpenIssues returns with its error.
+	issues []githost.Issue
 }
 
 func newFlaky(f *githost.Fake, op string, err error) *flakyHost {
@@ -77,11 +79,18 @@ func (h *flakyHost) FixedLabelIDs(ctx context.Context) (map[string]string, error
 	return h.Fake.FixedLabelIDs(ctx)
 }
 
-func (h *flakyHost) ListIssues(ctx context.Context, label string) ([]githost.Issue, error) {
-	if err := h.fail["ListIssues"]; err != nil {
-		return nil, err
+func (h *flakyHost) ListOpenIssues(ctx context.Context, label string) ([]githost.Issue, error) {
+	if err := h.fail["ListOpenIssues"]; err != nil {
+		return h.issues, err
 	}
-	return h.Fake.ListIssues(ctx, label)
+	return h.Fake.ListOpenIssues(ctx, label)
+}
+
+func (h *flakyHost) WritePermission(ctx context.Context, login string) (bool, error) {
+	if err := h.fail["WritePermission"]; err != nil {
+		return false, err
+	}
+	return h.Fake.WritePermission(ctx, login)
 }
 
 func (h *flakyHost) IssueFacts(ctx context.Context, n int) (githost.IssueFacts, error) {
@@ -89,4 +98,18 @@ func (h *flakyHost) IssueFacts(ctx context.Context, n int) (githost.IssueFacts, 
 		return githost.IssueFacts{}, err
 	}
 	return h.Fake.IssueFacts(ctx, n)
+}
+
+func (h *flakyHost) PostComment(ctx context.Context, n int, runID, body string) (int64, error) {
+	if err := h.fail["PostComment"]; err != nil {
+		return 0, err
+	}
+	return h.Fake.PostComment(ctx, n, runID, body)
+}
+
+func (h *flakyHost) ListComments(ctx context.Context, n int, since time.Time) ([]githost.Comment, error) {
+	if err := h.fail["ListComments"]; err != nil {
+		return nil, err
+	}
+	return h.Fake.ListComments(ctx, n, since)
 }

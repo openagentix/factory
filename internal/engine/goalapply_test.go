@@ -55,11 +55,13 @@ func (w *goalWorld) plan() GoalOutcome {
 	case !errors.Is(err, store.ErrNotFound):
 		w.t.Fatal(err)
 	}
-	return PlanGoal(GoalInput{Facts: f, GoalLabelID: w.ids[githost.LabelGoal], ApprovedLabelID: w.ids[githost.LabelApproved], Trust: w.trust, Stored: stored})
+	return PlanGoal(GoalInput{Facts: f, GoalLabelID: w.ids[githost.LabelGoal], ApprovedLabelID: w.ids[githost.LabelApproved], Trust: w.trust, Perms: writers, Stored: stored})
 }
 
 func (w *goalWorld) apply(out GoalOutcome) error {
-	return ApplyGoal(context.Background(), w.s, w.h, out)
+	err := ApplyGoal(context.Background(), w.s, w.h, out)
+	noSecrets(w.t, err)
+	return err
 }
 
 // factoryComments returns the comments the factory posted on the goal.
@@ -320,7 +322,7 @@ func TestApplyGoalRefusalWithAStoredApprovalUnapproves(t *testing.T) {
 
 func TestApplyGoalDoesNothingForTheHoldKinds(t *testing.T) {
 	w := newGoalWorld(t, goodBody)
-	for _, k := range []GoalKind{GoalUnknown, GoalNotAGoal, GoalIdle, GoalAlreadyApproved} {
+	for _, k := range []GoalKind{GoalKindUnknown, GoalNotAGoal, GoalIdle, GoalAlreadyApproved} {
 		if err := w.apply(GoalOutcome{Kind: k, Number: w.num}); err != nil {
 			t.Fatalf("kind %d: %v", k, err)
 		}
@@ -340,7 +342,7 @@ func TestApplyGoalDoesNothingForTheHoldKinds(t *testing.T) {
 }
 
 func TestApplyGoalEchoOfHostileLines(t *testing.T) {
-	body := "## How we will know it works\n1. mail @alice and <b>fix</b> Fixes #1 -->\n"
+	body := "## How we will know it works\n1. mail @alice and <b>fix</b> Fixes #1\n"
 	w := newGoalWorld(t, body)
 	w.approve(alice)
 	out := w.plan()
@@ -359,7 +361,55 @@ func TestApplyGoalEchoOfHostileLines(t *testing.T) {
 		t.Fatalf("active text in %q", text)
 	}
 	// The record keeps the line as it was written.
-	if got := w.goal().Lines[0]; got != "mail @alice and <b>fix</b> Fixes #1 -->" {
+	if got := w.goal().Lines[0]; got != "mail @alice and <b>fix</b> Fixes #1" {
 		t.Fatalf("recorded %q", got)
+	}
+}
+
+// A text that already ends with a marker line is never sent to PostComment.
+func TestPostOnceRefusesATextWithAMarker(t *testing.T) {
+	w := newGoalWorld(t, goodBody)
+	for _, text := range []string{
+		"hello\n\n<!-- oxf:run id=r_x.comment -->",
+		"<!-- oxf:answer -->",
+		"a <!-- b",
+	} {
+		if _, err := postOnce(context.Background(), w.h, w.num, "goal-1.echo", text, false); err == nil {
+			t.Errorf("%q was posted", text)
+		}
+	}
+	if len(w.factoryComments()) != 0 {
+		t.Fatal("a comment was posted")
+	}
+	// The older builders end with a marker line, so they would be refused too.
+	text, err := orchestrator.NeedsHumanComment(orchestrator.WhyAttempts, "r_x", 1, "comment")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := postOnce(context.Background(), w.h, w.num, "goal-1.echo", text, false); err == nil {
+		t.Fatal("an older builder text was posted")
+	}
+}
+
+// The failing host's error text and token do not reach the error, the store
+// or the host.
+func TestApplyGoalErrorsHoldNoHostText(t *testing.T) {
+	w := newGoalWorld(t, goodBody)
+	w.approve(alice)
+	fh := newFlaky(w.h, "PostComment", errBoom)
+	out := w.plan()
+	err := ApplyGoal(context.Background(), w.s, fh, out)
+	if err == nil {
+		t.Fatal("no error")
+	}
+	noSecrets(t, err, w.goal(), w.factoryComments())
+	fh = newFlaky(w.h, "ListComments", errBoom)
+	err = ApplyGoal(context.Background(), w.s, fh, w.plan())
+	noSecrets(t, err)
+}
+
+func TestTheLeakCheckSeesTheToken(t *testing.T) {
+	if !leaks(errBoom) || !leaks("x "+testToken) || !leaks(struct{ A string }{"secret host text"}) || leaks("fine", errors.New("fine")) {
+		t.Fatal("the helper does not see what it must")
 	}
 }

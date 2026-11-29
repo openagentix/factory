@@ -376,6 +376,7 @@ func readTrust(ctx context.Context, h Host, cfg *config.Config, facts orchestrat
 	if err != nil {
 		return orchestrator.Failed[*Trust](CodeTrust)
 	}
+	t.UsePermissions(h)
 	return orchestrator.Ok(t)
 }
 

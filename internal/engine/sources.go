@@ -23,7 +23,8 @@ type Host interface {
 	DefaultBranch(ctx context.Context) (githost.DefaultBranchInfo, error)
 	ListAgentPullRequests(ctx context.Context, state githost.PRState) ([]githost.PullRequest, error)
 	FixedLabelIDs(ctx context.Context) (map[string]string, error)
-	ListIssues(ctx context.Context, label string) ([]githost.Issue, error)
+	ListOpenIssues(ctx context.Context, label string) ([]githost.Issue, error)
+	WritePermission(ctx context.Context, login string) (bool, error)
 	IssueFacts(ctx context.Context, number int) (githost.IssueFacts, error)
 	ListComments(ctx context.Context, number int, since time.Time) ([]githost.Comment, error)
 	PostComment(ctx context.Context, number int, runID, body string) (int64, error)
@@ -89,6 +90,7 @@ func (g GitHubFetcher) Fetch(ctx context.Context) (Fetched, error) {
 
 // GoalStore is the part of the store the goal approval uses.
 type GoalStore interface {
+	ListApprovedGoals(ctx context.Context) ([]int, error)
 	GetGoal(ctx context.Context, number int) (store.Goal, error)
 	RecordGoal(ctx context.Context, g store.Goal) (store.RecordResult, error)
 	ReapproveGoal(ctx context.Context, number int, lines []string, eventID string, at time.Time) (store.ApproveResult, error)

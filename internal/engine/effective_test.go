@@ -18,6 +18,9 @@ func ev(id, label string, added bool, actor githost.Identity, sec int) githost.L
 	}
 }
 
+// writers says that alice and bob have write permission.
+var writers = Permissions{1001: {Write: true, Known: true}, 1002: {Write: true, Known: true}}
+
 var mallory = githost.Identity{Login: "mallory", ID: 6666}
 
 func factsWith(events ...githost.LabelEvent) githost.IssueFacts {
@@ -92,15 +95,15 @@ func TestEffectiveLabelState(t *testing.T) {
 		}(), false, LabelOff, ""},
 	}
 	for _, c := range cases {
-		got, e := Effective(c.facts, L, tr, c.personOnly)
+		got, e := Effective(c.facts, L, tr, writers, c.personOnly)
 		if got != c.want || e.ID != c.wantEvent {
 			t.Errorf("%s: got state %d event %q, want %d %q", c.name, got, e.ID, c.want, c.wantEvent)
 		}
 	}
-	if got, _ := Effective(factsWith(ev("e1", L, true, alice, 1)), "", tr, false); got != LabelUnknown {
+	if got, _ := Effective(factsWith(ev("e1", L, true, alice, 1)), "", tr, writers, false); got != LabelUnknown {
 		t.Error("an empty label id must be unknown")
 	}
-	if got, _ := Effective(factsWith(ev("e1", L, true, alice, 1)), L, nil, false); got != LabelUnknown {
+	if got, _ := Effective(factsWith(ev("e1", L, true, alice, 1)), L, nil, writers, false); got != LabelUnknown {
 		t.Error("no trust must be unknown")
 	}
 }

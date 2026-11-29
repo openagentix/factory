@@ -29,7 +29,7 @@ func goalFacts(body string, events ...githost.LabelEvent) githost.IssueFacts {
 
 func plan(t *testing.T, f githost.IssueFacts, stored StoredGoal) GoalOutcome {
 	t.Helper()
-	return PlanGoal(GoalInput{Facts: f, GoalLabelID: lGoal, ApprovedLabelID: lApproved, Trust: mustTrust(t), Stored: stored})
+	return PlanGoal(GoalInput{Facts: f, GoalLabelID: lGoal, ApprovedLabelID: lApproved, Trust: mustTrust(t), Perms: writers, Stored: stored})
 }
 
 var noStored = StoredGoal{Read: true}
@@ -160,12 +160,12 @@ func TestPlanGoalCutHistory(t *testing.T) {
 	f := goalFacts(goodBody)
 	f.EventsCut = true
 	f.LabelEvents = []githost.LabelEvent{ev("g1", lGoal, true, alice, 1)}
-	if got := plan(t, f, storedGoal(true, "a1", goodLines)); got.Kind != GoalUnknown {
+	if got := plan(t, f, storedGoal(true, "a1", goodLines)); got.Kind != GoalKindUnknown {
 		t.Fatalf("%+v", got)
 	}
 	// The tail holds neither label: the goal label is unknown too.
 	f.LabelEvents = nil
-	if got := plan(t, f, noStored); got.Kind != GoalUnknown {
+	if got := plan(t, f, noStored); got.Kind != GoalKindUnknown {
 		t.Fatalf("%+v", got)
 	}
 	// The approval event is in the tail, and so is the goal label's.
@@ -262,7 +262,7 @@ func TestPlanGoalAlreadyApproved(t *testing.T) {
 
 func TestPlanGoalHoldsOnMissingFacts(t *testing.T) {
 	f := goalFacts(goodBody, ev("a1", lApproved, true, alice, 2))
-	in := GoalInput{Facts: f, GoalLabelID: lGoal, ApprovedLabelID: lApproved, Trust: mustTrust(t), Stored: noStored}
+	in := GoalInput{Facts: f, GoalLabelID: lGoal, ApprovedLabelID: lApproved, Trust: mustTrust(t), Perms: writers, Stored: noStored}
 	if got := PlanGoal(in); got.Kind != GoalApproveAndEcho {
 		t.Fatalf("control: %+v", got)
 	}
@@ -280,7 +280,7 @@ func TestPlanGoalHoldsOnMissingFacts(t *testing.T) {
 	for name, m := range mut {
 		c := in
 		m(&c)
-		if got := PlanGoal(c); got.Kind != GoalUnknown {
+		if got := PlanGoal(c); got.Kind != GoalKindUnknown {
 			t.Errorf("%s: %+v", name, got)
 		}
 	}
@@ -288,7 +288,7 @@ func TestPlanGoalHoldsOnMissingFacts(t *testing.T) {
 	c := in
 	c.Stored = storedGoal(true, "a1", goodLines)
 	c.Stored.Goal.Number = 41
-	if got := PlanGoal(c); got.Kind != GoalUnknown {
+	if got := PlanGoal(c); got.Kind != GoalKindUnknown {
 		t.Errorf("another number: %+v", got)
 	}
 }
@@ -296,7 +296,7 @@ func TestPlanGoalHoldsOnMissingFacts(t *testing.T) {
 func TestPlanGoalEventWithoutTime(t *testing.T) {
 	zero := ev("a1", lApproved, true, alice, 2)
 	zero.At = time.Time{}
-	if got := plan(t, goalFacts(goodBody, zero), noStored); got.Kind != GoalUnknown {
+	if got := plan(t, goalFacts(goodBody, zero), noStored); got.Kind != GoalKindUnknown {
 		t.Fatalf("zero time: %+v", got)
 	}
 }

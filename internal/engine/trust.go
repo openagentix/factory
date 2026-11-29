@@ -18,11 +18,14 @@ import (
 //
 // The factory's account is on the list so that its claims and markers count
 // (Identities). It is never a trusted person: what it adds or removes counts
-// only as the factory's own act. Not checked here: that the person has write
-// permission (a read of the host that this type does not make).
+// only as the factory's own act. IsPerson is the list check only. Person (in
+// trustperm.go) adds the write permission, read from the host.
 type Trust struct {
 	list []githost.Identity
 	self githost.Identity
+
+	// perm is the host read behind Person (trustperm.go). Nil until set.
+	perm *permState
 }
 
 // NewTrust joins the list from factory.yaml with the identity the propose

@@ -9,12 +9,12 @@ import (
 )
 
 // GoalKind is what one look at a goal issue decides. The zero value is
-// GoalUnknown: hold, change nothing.
+// GoalKindUnknown: hold, change nothing.
 type GoalKind int
 
 const (
-	// GoalUnknown means a read or a fact is missing or cut. Nothing changes.
-	GoalUnknown GoalKind = iota
+	// GoalKindUnknown means a read or a fact is missing or cut. Nothing changes.
+	GoalKindUnknown GoalKind = iota
 	// GoalNotAGoal means factory:goal is not in effect and nothing approved is stored.
 	GoalNotAGoal
 	// GoalIdle means a goal that is not approved and has nothing to do.
@@ -66,7 +66,10 @@ type GoalInput struct {
 	GoalLabelID     string
 	ApprovedLabelID string
 	Trust           *Trust
-	Stored          StoredGoal
+	// Perms holds the write permission of the listed actors of the label
+	// events. The caller reads it before it plans (see RunGoalStep).
+	Perms  Permissions
+	Stored StoredGoal
 }
 
 // PlanGoal decides what to do with one goal issue. It makes no call. The
@@ -95,8 +98,8 @@ func PlanGoal(in GoalInput) GoalOutcome {
 		return out
 	}
 	storedApproved := in.Stored.Found && in.Stored.Goal.Approved
-	goalState, _ := Effective(f, in.GoalLabelID, in.Trust, false)
-	appState, add := Effective(f, in.ApprovedLabelID, in.Trust, true)
+	goalState, _ := Effective(f, in.GoalLabelID, in.Trust, in.Perms, false)
+	appState, add := Effective(f, in.ApprovedLabelID, in.Trust, in.Perms, true)
 
 	no := f.State == "closed" || goalState == LabelOff || appState == LabelOff
 	if appState == LabelOn && !no {

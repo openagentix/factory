@@ -22,6 +22,7 @@ type storeFails struct {
 	countStarted func(task string, since time.Time) (int, []string, error)
 	getPaused    func() (bool, bool, error)
 	since        *time.Time
+	listApproved func() ([]int, error)
 }
 
 func (s *storeFails) ListRuns(ctx context.Context, f store.RunFilter) ([]*api.Run, []string, error) {
@@ -447,7 +448,7 @@ func TestGatherGoalStepListFailures(t *testing.T) {
 	if err := e.s.SetPaused(ctx, false); err != nil {
 		t.Fatal(err)
 	}
-	e.src.Host = newFlaky(e.h, "ListIssues", errBoom)
+	e.src.Host = newFlaky(e.h, "ListOpenIssues", errBoom)
 	g := e.gather()
 	if !g.Goals.Ran || g.Goals.ListErr != GoalListFailed {
 		t.Fatalf("%+v", g.Goals)
@@ -471,3 +472,10 @@ func TestGatherGoalStepListFailures(t *testing.T) {
 }
 
 func ptr[T any](v T) *T { return &v }
+
+func (s *storeFails) ListApprovedGoals(ctx context.Context) ([]int, error) {
+	if s.listApproved != nil {
+		return s.listApproved()
+	}
+	return s.StateStore.ListApprovedGoals(ctx)
+}

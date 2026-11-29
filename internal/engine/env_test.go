@@ -2,6 +2,8 @@ package engine
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -70,12 +72,32 @@ func storeLabels(t *testing.T, s store.Store, h *githost.Fake) map[string]string
 	return ids
 }
 
-func noSecrets(t *testing.T, texts ...string) {
-	t.Helper()
-	for _, s := range texts {
-		if strings.ContainsAny(s, " \n") && len(s) > 40 {
-			t.Errorf("a code or error looks like host text: %q", s)
+// testToken is the made-up token the failing fakes put in their errors. A
+// code, an error, a comment or a report that holds it, or the text the host
+// gave with it, leaks host text.
+const testToken = "ghp_TESTONLY0123456789abcdefghijklmnopqrstuv"
+
+var errBoom = errors.New("boom: secret host text " + testToken)
+
+// leaks reports whether the printed form of any part holds the token or the
+// host's error text.
+func leaks(parts ...any) bool {
+	for _, p := range parts {
+		s := fmt.Sprintf("%+v", p)
+		if err, ok := p.(error); ok && err != nil {
+			s = err.Error()
 		}
+		if strings.Contains(s, testToken) || strings.Contains(s, "secret host text") {
+			return true
+		}
+	}
+	return false
+}
+
+func noSecrets(t *testing.T, parts ...any) {
+	t.Helper()
+	if leaks(parts...) {
+		t.Errorf("the token or host text appears in %+v", parts)
 	}
 }
 

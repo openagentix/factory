@@ -162,7 +162,11 @@ type Store interface {
 	// comparison of removals uses these numbers instead. The first removal of a
 	// ticket gets 1, the next 2, and so on, only growing. The same event id for
 	// the same ticket returns the number it already has (the time is not
-	// changed). An event id noted for another ticket fails with
+	// changed). A new event whose time is before the latest noted time of the
+	// ticket fails with ErrRemovalOutOfOrder (an equal time is allowed). The
+	// number is above every number the registry, the count resets and the
+	// ticket actions hold for the ticket, so a hand-deleted row cannot make a
+	// number come back. An event id noted for another ticket fails with
 	// ErrRemovalConflict. A bad ticket, event id or time fails with
 	// ErrBadRemoval. THE CALLER MUST NOTE REMOVALS IN THE ORDER THE HOST LISTS
 	// THEM, oldest first, because the order of the calls is the order of the
@@ -218,9 +222,12 @@ type Store interface {
 	// lines must equal the recorded ones exactly, or the call fails with
 	// ErrGoalConflict. The new label event is added to the goal's events. The
 	// same event id again is a no-op, and changes nothing even if the goal was
-	// not approved since. An event id that is a refusal, or an approval of
-	// another goal, fails with ErrGoalConflict.
-	ReapproveGoal(ctx context.Context, number int, lines []string, eventID string, at time.Time) error
+	// not approved since, and the result says Changed false with the stored
+	// Approved state. A new event whose time is before the latest approving
+	// event of the goal fails with ErrGoalOutOfOrder. An equal time is allowed.
+	// An event id that is a refusal, or an approval of another goal, fails with
+	// ErrGoalConflict.
+	ReapproveGoal(ctx context.Context, number int, lines []string, eventID string, at time.Time) (ApproveResult, error)
 	// SetGoalEcho records the id of the echo comment of a goal, once. The id
 	// must be above 0. The same id again is a no-op. Another id fails with
 	// ErrGoalConflict.

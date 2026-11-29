@@ -12,7 +12,8 @@ import (
 
 // NoteRemoval gives a removal its number. The host's label event ids have no
 // order, so the numbers follow the order of the calls: the caller notes
-// removals in the order the host lists them, oldest first.
+// removals in the order the host lists them, oldest first. A new event older
+// than the latest noted one is refused.
 func (s *Store) NoteRemoval(ctx context.Context, ticket int, eventID string, at time.Time) (int64, error) {
 	switch {
 	case ticket < 1:
@@ -39,7 +40,21 @@ func (s *Store) NoteRemoval(ctx context.Context, ticket int, eventID string, at 
 	case !errors.Is(err, sql.ErrNoRows):
 		return 0, fmt.Errorf("store: note removal: %w", err)
 	}
-	if err := tx.QueryRowContext(ctx, "SELECT COALESCE(MAX(seq), 0) + 1 FROM removals WHERE ticket = ?", ticket).Scan(&seq); err != nil {
+	// A new event must not be older than the latest one noted.
+	var latestAt string
+	err = tx.QueryRowContext(ctx, "SELECT at FROM removals WHERE ticket = ? ORDER BY seq DESC LIMIT 1", ticket).Scan(&latestAt)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return 0, fmt.Errorf("store: note removal: %w", err)
+	}
+	if err == nil && formatTime(at) < latestAt {
+		return 0, fmt.Errorf("%w: ticket %d", store.ErrRemovalOutOfOrder, ticket)
+	}
+	// The next number is above every number any table remembers for the
+	// ticket, so a hand-deleted row cannot make a number come back.
+	if err := tx.QueryRowContext(ctx, `SELECT MAX(
+		(SELECT COALESCE(MAX(seq), 0) FROM removals WHERE ticket = ?1),
+		(SELECT COALESCE(MAX(removal), 0) FROM count_resets WHERE ticket = ?1),
+		(SELECT COALESCE(MAX(removal), 0) FROM ticket_actions WHERE ticket = ?1)) + 1`, ticket).Scan(&seq); err != nil {
 		return 0, fmt.Errorf("store: note removal: %w", err)
 	}
 	if _, err := tx.ExecContext(ctx, "INSERT INTO removals (ticket, seq, event_id, at) VALUES (?, ?, ?, ?)",

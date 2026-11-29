@@ -27,6 +27,12 @@ var (
 	ErrBadRemoval = errors.New("store: removal call not valid")
 	// ErrRemovalConflict means an event id was noted for another ticket.
 	ErrRemovalConflict = errors.New("store: removal event is noted for another ticket")
+	// ErrRemovalOutOfOrder means a new removal event is older than the latest
+	// one noted for the ticket.
+	ErrRemovalOutOfOrder = errors.New("store: removal event is older than the latest noted one")
+	// ErrGoalOutOfOrder means a new approving event is older than the latest
+	// one stored for the goal.
+	ErrGoalOutOfOrder = errors.New("store: approving event is older than the latest stored one")
 	// ErrUnknownRemoval means a removal number was never noted for the ticket.
 	ErrUnknownRemoval = errors.New("store: removal number was never noted for the ticket")
 	// ErrLabelNamesMissing means the stored label ids lack a name the caller
@@ -66,6 +72,13 @@ type RecordResult struct {
 	Created bool
 	// Approved is the approved state now stored for the goal.
 	Approved bool
+}
+
+// ApproveResult is what ReapproveGoal says. Approved is the state now
+// stored. Changed is true only when this call flipped it.
+type ApproveResult struct {
+	Approved bool
+	Changed  bool
 }
 
 // Removal is a removal of factory:needs-human with the number the store gave.

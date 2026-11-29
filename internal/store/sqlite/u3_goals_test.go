@@ -128,7 +128,7 @@ func TestGoalUnapproveAndReapprove(t *testing.T) {
 	if err := s.UnapproveGoal(ctx, 40); !errors.Is(err, store.ErrNotFound) {
 		t.Fatalf("unknown goal: %v", err)
 	}
-	if err := s.ReapproveGoal(ctx, 40, []string{"a", "b"}, "LE_2", at2); !errors.Is(err, store.ErrNotFound) {
+	if _, err := s.ReapproveGoal(ctx, 40, []string{"a", "b"}, "LE_2", at2); !errors.Is(err, store.ErrNotFound) {
 		t.Fatalf("reapprove unknown goal: %v", err)
 	}
 	s.RecordGoal(ctx, goalOf(40, "a", "b"))
@@ -140,17 +140,17 @@ func TestGoalUnapproveAndReapprove(t *testing.T) {
 		t.Errorf("after un-approve: %+v", g)
 	}
 	// Other lines are refused and the text is not in the error.
-	err := s.ReapproveGoal(ctx, 40, []string{"a", "SECRET-LINE"}, "LE_2", at2)
+	_, err := s.ReapproveGoal(ctx, 40, []string{"a", "SECRET-LINE"}, "LE_2", at2)
 	if !errors.Is(err, store.ErrGoalConflict) || strings.Contains(err.Error(), "SECRET-LINE") {
 		t.Errorf("other lines: %v", err)
 	}
-	if err := s.ReapproveGoal(ctx, 40, []string{"a"}, "LE_2", at2); !errors.Is(err, store.ErrGoalConflict) {
+	if _, err := s.ReapproveGoal(ctx, 40, []string{"a"}, "LE_2", at2); !errors.Is(err, store.ErrGoalConflict) {
 		t.Errorf("fewer lines: %v", err)
 	}
-	if err := s.ReapproveGoal(ctx, 40, []string{"a", "b"}, "", at2); !errors.Is(err, store.ErrBadGoal) {
+	if _, err := s.ReapproveGoal(ctx, 40, []string{"a", "b"}, "", at2); !errors.Is(err, store.ErrBadGoal) {
 		t.Errorf("no event: %v", err)
 	}
-	if err := s.ReapproveGoal(ctx, 40, []string{"a", "b"}, "LE_2", time.Time{}); !errors.Is(err, store.ErrBadGoal) {
+	if _, err := s.ReapproveGoal(ctx, 40, []string{"a", "b"}, "LE_2", time.Time{}); !errors.Is(err, store.ErrBadGoal) {
 		t.Errorf("no time: %v", err)
 	}
 	if g, _ := s.GetGoal(ctx, 40); g.Approved {
@@ -161,7 +161,7 @@ func TestGoalUnapproveAndReapprove(t *testing.T) {
 	if g, _ := s.GetGoal(ctx, 40); g.Approved {
 		t.Error("RecordGoal approved a goal again")
 	}
-	if err := s.ReapproveGoal(ctx, 40, []string{"a", "b"}, "LE_2", at2); err != nil {
+	if _, err := s.ReapproveGoal(ctx, 40, []string{"a", "b"}, "LE_2", at2); err != nil {
 		t.Fatal(err)
 	}
 	g, _ = s.GetGoal(ctx, 40)
@@ -170,7 +170,7 @@ func TestGoalUnapproveAndReapprove(t *testing.T) {
 	}
 	// The same event again is a no-op, even after another un-approve.
 	s.UnapproveGoal(ctx, 40)
-	if err := s.ReapproveGoal(ctx, 40, []string{"a", "b"}, "LE_2", at2); err != nil {
+	if _, err := s.ReapproveGoal(ctx, 40, []string{"a", "b"}, "LE_2", at2); err != nil {
 		t.Errorf("same event again: %v", err)
 	}
 	if g, _ := s.GetGoal(ctx, 40); g.Approved {
@@ -185,7 +185,7 @@ func TestGoalUnapproveAndReapprove(t *testing.T) {
 	// An event of another goal is refused.
 	s.RecordGoal(ctx, store.Goal{Number: 41, Lines: []string{"x"}, EventID: "LE_other", EventAt: evAt})
 	s.UnapproveGoal(ctx, 41)
-	if err := s.ReapproveGoal(ctx, 41, []string{"x"}, "LE_2", at2); !errors.Is(err, store.ErrGoalConflict) {
+	if _, err := s.ReapproveGoal(ctx, 41, []string{"x"}, "LE_2", at2); !errors.Is(err, store.ErrGoalConflict) {
 		t.Errorf("event of another goal: %v", err)
 	}
 	if _, err := s.RecordGoal(ctx, store.Goal{Number: 42, Lines: []string{"x"}, EventID: "LE_2", EventAt: evAt}); !errors.Is(err, store.ErrGoalConflict) {
@@ -211,7 +211,7 @@ func TestOneEventIsNotBothApprovalAndRefusal(t *testing.T) {
 		t.Errorf("no-op record by a refused event: %v", err)
 	}
 	s.UnapproveGoal(ctx, 40)
-	if err := s.ReapproveGoal(ctx, 40, []string{"a"}, "LE_r", evAt); !errors.Is(err, store.ErrGoalConflict) {
+	if _, err := s.ReapproveGoal(ctx, 40, []string{"a"}, "LE_r", evAt); !errors.Is(err, store.ErrGoalConflict) {
 		t.Errorf("reapprove by a refused event: %v", err)
 	}
 	if _, err := s.GetGoal(ctx, 41); !errors.Is(err, store.ErrNotFound) {
@@ -233,7 +233,7 @@ func TestGoalLinesWriteRuleIsStrictReadRuleIsNot(t *testing.T) {
 		if _, err := s.RecordGoal(ctx, goalOf(41, l)); !errors.Is(err, store.ErrBadGoal) {
 			t.Errorf("%s: %v, want ErrBadGoal", name, err)
 		}
-		if err := s.ReapproveGoal(ctx, 40, []string{l}, "LE_x"+name, evAt); !errors.Is(err, store.ErrBadGoal) {
+		if _, err := s.ReapproveGoal(ctx, 40, []string{l}, "LE_x"+name, evAt); !errors.Is(err, store.ErrBadGoal) {
 			t.Errorf("reapprove %s: %v, want ErrBadGoal", name, err)
 		}
 	}
@@ -476,5 +476,35 @@ func TestGoalConcurrentRecord(t *testing.T) {
 	wg.Wait()
 	if created != 1 {
 		t.Errorf("created %d times, want 1", created)
+	}
+}
+
+func TestReapproveResultAndOrder(t *testing.T) {
+	ctx := context.Background()
+	s := openTemp(t)
+	lines := []string{"a", "b"}
+	s.RecordGoal(ctx, goalOf(40, lines...))
+	later := evAt.Add(time.Hour)
+	// Already approved: a new event is recorded, nothing flips.
+	res, err := s.ReapproveGoal(ctx, 40, lines, "LE_2", later)
+	if err != nil || res != (store.ApproveResult{Approved: true, Changed: false}) {
+		t.Errorf("approved goal = %+v, %v", res, err)
+	}
+	s.UnapproveGoal(ctx, 40)
+	// A replay after the un-approve says: not approved, not changed.
+	res, err = s.ReapproveGoal(ctx, 40, lines, "LE_2", later)
+	if err != nil || res != (store.ApproveResult{Approved: false, Changed: false}) {
+		t.Errorf("replay = %+v, %v; want not approved, not changed", res, err)
+	}
+	// A new event older than the latest one is refused. Equal is allowed.
+	if _, err := s.ReapproveGoal(ctx, 40, lines, "LE_old", evAt); !errors.Is(err, store.ErrGoalOutOfOrder) {
+		t.Errorf("older event: %v, want ErrGoalOutOfOrder", err)
+	}
+	if g, _ := s.GetGoal(ctx, 40); g.Approved || g.LatestEventID != "LE_2" {
+		t.Errorf("a refused call changed the goal: %+v", g)
+	}
+	res, err = s.ReapproveGoal(ctx, 40, lines, "LE_3", later)
+	if err != nil || res != (store.ApproveResult{Approved: true, Changed: true}) {
+		t.Errorf("new event = %+v, %v; want approved, changed", res, err)
 	}
 }

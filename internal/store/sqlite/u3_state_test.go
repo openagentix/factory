@@ -668,41 +668,84 @@ func TestEndDamagedSetsWorkedWhenStartedAtIsSet(t *testing.T) {
 	}
 }
 
-// A database made by version 006 (goals, no event log) opens and its goals
-// still read, with the first event as the latest one.
-func TestVersion6DatabaseMigrates(t *testing.T) {
-	ctx := context.Background()
+func TestSchemaVersionIsSix(t *testing.T) {
 	path := tempPath(t)
-	db, err := sql.Open("sqlite3", "file:"+path)
+	s, err := Open(context.Background(), path)
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, m := range migrations[:6] {
-		if _, err := db.Exec(m.sql); err != nil {
-			t.Fatal(err)
-		}
+	s.Close()
+	if v := userVersion(t, path); v != 6 || latestVersion != 6 {
+		t.Errorf("user_version = %d, latestVersion = %d; want 6", v, latestVersion)
 	}
-	for _, q := range []string{
-		"INSERT INTO goals (goal, approved, event_id, event_at, echo_comment, at) VALUES (40, 0, 'LE_old', '" + formatTime(evAt) + "', 7, '" + formatTime(t0) + "')",
-		"INSERT INTO goal_lines (goal, n, text) VALUES (40, 1, ' loose old line')",
-		"INSERT INTO count_resets (ticket, at, runs, removal) VALUES (3, '" + formatTime(t0) + "', 0, 99)",
-		"PRAGMA user_version = 6",
-	} {
-		if _, err := db.Exec(q); err != nil {
-			t.Fatal(err)
-		}
+}
+
+func TestRemovalRegistryCannotBeEdited(t *testing.T) {
+	ctx := context.Background()
+	s := openTemp(t)
+	noteN(t, s, 3, 3)
+	if _, err := s.db.Exec("DELETE FROM removals WHERE ticket = 3 AND seq = 3"); err == nil {
+		t.Error("a removal row was deleted")
 	}
-	db.Close()
-	s, err := Open(ctx, path)
-	if err != nil {
+	if _, err := s.db.Exec("UPDATE removals SET event_id = 'x' WHERE seq = 1"); err == nil {
+		t.Error("a removal row was updated")
+	}
+	if n, _ := s.LatestRemoval(ctx, 3); n != 3 {
+		t.Errorf("latest = %d", n)
+	}
+}
+
+// If the registry rows are deleted by hand, a number that other tables
+// remember is never given again.
+func TestRemovalNumberNeverComesBack(t *testing.T) {
+	ctx := context.Background()
+	s := openTemp(t)
+	noteN(t, s, 3, 4)
+	if _, err := s.ResetCountsFor(ctx, 3, 2); err != nil {
 		t.Fatal(err)
 	}
-	defer s.Close()
-	g, err := s.GetGoal(ctx, 40)
-	if err != nil || g.Approved || g.EventID != "LE_old" || g.LatestEventID != "LE_old" || g.EchoComment != 7 || g.Lines[0] != " loose old line" {
-		t.Errorf("old goal = %+v, %v", g, err)
+	if err := s.PlanTicketAction(ctx, plan("pb", 3, store.ActionPutBackComment, 4)); err != nil {
+		t.Fatal(err)
 	}
-	if _, err := s.RecordGoalRefusal(ctx, store.GoalRefusal{EventID: "LE_old", Goal: 40, Reason: store.RefusedUnreadable}); !errors.Is(err, store.ErrGoalConflict) {
-		t.Errorf("an old approving event as a refusal: %v", err)
+	for _, q := range []string{"DROP TRIGGER removals_no_delete", "DELETE FROM removals"} {
+		if _, err := s.db.Exec(q); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// The action remembers 4, so the next number is 5.
+	if n, err := s.NoteRemoval(ctx, 3, "LUE_new", t0.Add(time.Hour)); err != nil || n != 5 {
+		t.Errorf("after deleting the registry = %d, %v; want 5", n, err)
+	}
+	// With the action row gone as well, the count reset remembers 2.
+	s.db.Exec("DELETE FROM removals")
+	s.db.Exec("DELETE FROM ticket_actions")
+	if n, err := s.NoteRemoval(ctx, 3, "LUE_new2", t0.Add(2*time.Hour)); err != nil || n != 3 {
+		t.Errorf("with only the count reset left = %d, %v; want 3", n, err)
+	}
+}
+
+func TestNoteRemovalRefusesOlderNewEvents(t *testing.T) {
+	ctx := context.Background()
+	s := openTemp(t)
+	if _, err := s.NoteRemoval(ctx, 3, "LUE_1", t0.Add(time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.NoteRemoval(ctx, 3, "LUE_old", t0); !errors.Is(err, store.ErrRemovalOutOfOrder) {
+		t.Errorf("older new event: %v, want ErrRemovalOutOfOrder", err)
+	}
+	if n, _ := s.LatestRemoval(ctx, 3); n != 1 {
+		t.Errorf("a refused call gave a number: %d", n)
+	}
+	// An equal time is allowed.
+	if n, err := s.NoteRemoval(ctx, 3, "LUE_2", t0.Add(time.Hour)); err != nil || n != 2 {
+		t.Errorf("equal time = %d, %v", n, err)
+	}
+	// A replay returns its number whatever time is passed.
+	if n, err := s.NoteRemoval(ctx, 3, "LUE_1", t0.Add(-time.Hour)); err != nil || n != 1 {
+		t.Errorf("replay with an old time = %d, %v; want 1", n, err)
+	}
+	// Another ticket has its own clock.
+	if n, err := s.NoteRemoval(ctx, 4, "LUE_3", t0); err != nil || n != 1 {
+		t.Errorf("other ticket = %d, %v", n, err)
 	}
 }

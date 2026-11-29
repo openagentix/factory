@@ -259,46 +259,57 @@ func (s *Store) UnapproveGoal(ctx context.Context, number int) error {
 }
 
 // ReapproveGoal approves a stored goal again, with a new label event.
-func (s *Store) ReapproveGoal(ctx context.Context, number int, lines []string, eventID string, at time.Time) error {
+func (s *Store) ReapproveGoal(ctx context.Context, number int, lines []string, eventID string, at time.Time) (store.ApproveResult, error) {
 	if err := checkGoalArgs(number, lines, eventID, at); err != nil {
-		return err
+		return store.ApproveResult{}, err
 	}
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
-		return fmt.Errorf("store: reapprove goal %d: %w", number, err)
+		return store.ApproveResult{}, fmt.Errorf("store: reapprove goal %d: %w", number, err)
 	}
 	defer tx.Rollback()
 	if err := checkNotRefusal(ctx, tx, eventID); err != nil {
-		return err
+		return store.ApproveResult{}, err
 	}
-	if _, err := approvedOf(ctx, tx, number); err != nil {
-		return err
+	was, err := approvedOf(ctx, tx, number)
+	if err != nil {
+		return store.ApproveResult{}, err
 	}
 	have, err := goalLines(ctx, tx, number)
 	if err != nil {
-		return err
+		return store.ApproveResult{}, err
 	}
 	if !sameLines(have, lines) {
-		return fmt.Errorf("%w: goal %d is stored with other lines; changed lines need a new goal", store.ErrGoalConflict, number)
+		return store.ApproveResult{}, fmt.Errorf("%w: goal %d is stored with other lines; changed lines need a new goal", store.ErrGoalConflict, number)
 	}
 	var goal int
 	err = tx.QueryRowContext(ctx, "SELECT goal FROM goal_events WHERE event_id = ?", eventID).Scan(&goal)
 	switch {
 	case err == nil && goal == number:
-		return nil
+		return store.ApproveResult{Approved: was}, nil
 	case err == nil:
-		return fmt.Errorf("%w: the label event approved another goal", store.ErrGoalConflict)
+		return store.ApproveResult{}, fmt.Errorf("%w: the label event approved another goal", store.ErrGoalConflict)
 	case !errors.Is(err, sql.ErrNoRows):
-		return fmt.Errorf("store: reapprove goal %d: %w", number, err)
+		return store.ApproveResult{}, fmt.Errorf("store: reapprove goal %d: %w", number, err)
+	}
+	var latest string
+	if err := tx.QueryRowContext(ctx, "SELECT event_at FROM goal_events WHERE goal = ? ORDER BY seq DESC LIMIT 1", number).Scan(&latest); err != nil {
+		return store.ApproveResult{}, fmt.Errorf("%w: goal %d has no approving event", store.ErrDamaged, number)
+	}
+	if formatTime(at) < latest {
+		return store.ApproveResult{}, fmt.Errorf("%w: goal %d", store.ErrGoalOutOfOrder, number)
 	}
 	if _, err := tx.ExecContext(ctx, "INSERT INTO goal_events (goal, event_id, event_at, at) VALUES (?, ?, ?, ?)",
 		number, eventID, formatTime(at), formatTime(s.now())); err != nil {
-		return fmt.Errorf("store: reapprove goal %d: %w", number, err)
+		return store.ApproveResult{}, fmt.Errorf("store: reapprove goal %d: %w", number, err)
 	}
 	if err := s.setApproved(ctx, tx, number, true); err != nil {
-		return err
+		return store.ApproveResult{}, err
 	}
-	return tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return store.ApproveResult{}, fmt.Errorf("store: reapprove goal %d: %w", number, err)
+	}
+	return store.ApproveResult{Approved: true, Changed: !was}, nil
 }
 
 func b2i(b bool) int {

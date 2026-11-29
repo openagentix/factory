@@ -29,6 +29,7 @@ There is no release yet. While the version is 0.x, minor releases can change int
 
 ### Added
 
+- The store now keeps what the first version on a real repository needs, and nothing uses it yet: an approved goal with its lines, which are never rewritten; each approval and each refused approval; the factory's own actions on a ticket, so a fixed comment is posted once; each removal of `factory:needs-human` by a person, numbered in order, and which one the counts were reset for; the pause flag; the ids of the factory's labels on the host; and how many runs of a task started since a given time.
 - The factory can read one issue with its label history in one request: the text, the author, the time of the last edit and of the last title change, the labels with their ids, who added or removed each label and when, and the parent issue. A reply that is cut or not complete is an error. Nothing uses this read yet.
 - Reads for the checks at start: who the token's user is and what it may do, whether the repository is public, and whether the default branch needs an approval of the latest push that the token's own user cannot give or go around.
 - A draft pull request from a `factory/` branch may now go into the default branch, as record 0003 says for the first version. The factory takes over an existing pull request only when it is its own draft.

@@ -45,6 +45,11 @@ type GoalOutcome struct {
 	// Unapprove is true on a refusal when the store still says approved: the
 	// executor un-approves first, because a removal was missed between two cycles.
 	Unapprove bool
+	// EchoDue is true when the goal is recorded as approved but its echo
+	// comment is not stored: a crash came between the record and the post. It
+	// is set on GoalAlreadyApproved and GoalReapprove, and the executor then
+	// finishes the echo. Lines are the recorded ones.
+	EchoDue bool
 }
 
 // StoredGoal is what the store says of a goal. Read is false when the read
@@ -129,7 +134,7 @@ func PlanGoal(in GoalInput) GoalOutcome {
 			// a person removes the label and adds it again.
 			out.Kind = GoalIdle
 		case code == ParseOK && slices.Equal(lines, st.Lines):
-			out.Kind = GoalAlreadyApproved
+			out.Kind, out.Lines, out.EchoDue = GoalAlreadyApproved, slices.Clone(st.Lines), st.EchoComment == 0
 		default:
 			out.Kind = GoalUnapprove
 		}
@@ -141,7 +146,7 @@ func PlanGoal(in GoalInput) GoalOutcome {
 	case !slices.Equal(lines, st.Lines):
 		out.Kind, out.Unapprove = GoalRefuseChangedLines, storedApproved
 	default:
-		out.Kind, out.Lines = GoalReapprove, lines
+		out.Kind, out.Lines, out.EchoDue = GoalReapprove, lines, st.EchoComment == 0
 	}
 	return out
 }

@@ -205,6 +205,9 @@ func TestPlanGoalReapprovalAndChangedLines(t *testing.T) {
 	if got.Kind != GoalReapprove || got.EventID != "a2" || !reflect.DeepEqual(got.Lines, goodLines) || !got.EventAt.Equal(at(6)) {
 		t.Fatalf("%+v", got)
 	}
+	if got.EchoDue != true {
+		t.Fatalf("a goal with no echo stored: %+v", got)
+	}
 	// The same, with the store still saying approved (the removal was missed).
 	got = plan(t, goalFacts(goodBody, newAdd), storedGoal(true, "a1", goodLines))
 	if got.Kind != GoalReapprove {
@@ -230,6 +233,15 @@ func TestPlanGoalReapprovalAndChangedLines(t *testing.T) {
 func TestPlanGoalAlreadyApproved(t *testing.T) {
 	f := goalFacts(goodBody, ev("a1", lApproved, true, alice, 2))
 	if got := plan(t, f, storedGoal(true, "a1", goodLines)); got.Kind != GoalAlreadyApproved {
+		t.Fatalf("%+v", got)
+	}
+	// The echo comment is not stored: a crash came before the post.
+	due := storedGoal(true, "a1", goodLines)
+	if got := plan(t, f, due); got.Kind != GoalAlreadyApproved || !got.EchoDue || !reflect.DeepEqual(got.Lines, goodLines) {
+		t.Fatalf("%+v", got)
+	}
+	due.Goal.EchoComment = 77
+	if got := plan(t, f, due); got.EchoDue {
 		t.Fatalf("%+v", got)
 	}
 	// Stored not approved, and the latest add is the one that approved it: the

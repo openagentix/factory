@@ -809,7 +809,7 @@ func (f *Fake) OpenPullRequest(_ context.Context, spec PRSpec) (PullRequest, err
 			// as it is, and the call is refused.
 			own := isFactoryLogin(it.Author, self.Login) && f.idFor(it.Author) == self.ID
 			if !own || (strings.HasPrefix(spec.Head, BranchPrefix) && !p.draft) {
-				return PullRequest{}, refuse("the pull request is not the factory's own draft: it is not changed")
+				return PullRequest{}, &PullRequestTakenError{Number: it.Number, Head: spec.Head, Base: spec.Base}
 			}
 			existing = it
 		}
@@ -1298,12 +1298,27 @@ func (f *Fake) RenameLabel(oldName, newName string) {
 	}
 }
 
-// DeleteRepositoryLabel removes a label from the repository's label list, so
-// that FixedLabelIDs cannot find it. Issues keep their events.
+// DeleteRepositoryLabel removes a label from the repository and from every
+// issue, so that FixedLabelIDs cannot find it. Old events stay, and show the
+// label as unknown.
 func (f *Fake) DeleteRepositoryLabel(name string) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	id, ok := f.labelIDs[asciiLower(name)]
+	if !ok {
+		return
+	}
 	delete(f.labelIDs, asciiLower(name))
+	delete(f.labelNames, id)
+	for _, it := range f.items {
+		var keep []string
+		for _, l := range it.Labels {
+			if !asciiEqualFold(l, name) {
+				keep = append(keep, l)
+			}
+		}
+		it.Labels = keep
+	}
 }
 
 // SetTimelineWindow sets how many label and title events one IssueFacts

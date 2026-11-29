@@ -34,17 +34,29 @@ func protectionJSON(p ProtectionFacts) map[string]any {
 func rulesJSON(p ProtectionFacts) []any {
 	out := []any{}
 	if p.ApprovalsRequired > 0 {
-		out = append(out, map[string]any{"type": "pull_request", "parameters": map[string]any{
+		out = append(out, map[string]any{"type": "pull_request", "ruleset_id": 1, "parameters": map[string]any{
 			"required_approving_review_count": p.ApprovalsRequired, "dismiss_stale_reviews_on_push": p.DismissStale,
 			"require_last_push_approval": p.LastPushApproval, "require_code_owner_review": false, "required_review_thread_resolution": false}})
 	}
 	if p.ForcePushesBlocked {
-		out = append(out, map[string]any{"type": "non_fast_forward"})
+		out = append(out, map[string]any{"type": "non_fast_forward", "ruleset_id": 1})
 	}
 	if p.DeletionBlocked {
-		out = append(out, map[string]any{"type": "deletion"})
+		out = append(out, map[string]any{"type": "deletion", "ruleset_id": 1})
 	}
 	return out
+}
+
+// rulesetsFor is what the read of ruleset 1 answers for these facts. An unknown
+// self-bypass is a ruleset the token cannot read.
+func rulesetsFor(p ProtectionFacts) map[int]map[string]any {
+	switch p.SelfBypass {
+	case SelfBypassNever:
+		return map[int]map[string]any{1: {"id": 1, "enforcement": "active", "current_user_can_bypass": "never"}}
+	case SelfBypassPossible:
+		return map[int]map[string]any{1: {"id": 1, "enforcement": "active", "current_user_can_bypass": "always"}}
+	}
+	return map[int]map[string]any{}
 }
 
 func runRepoFactsSuite(t *testing.T, mk func(t *testing.T) *world) {
@@ -121,7 +133,7 @@ func runRepoFactsSuite(t *testing.T, mk func(t *testing.T) *world) {
 			classic := ProtectionFacts{Readable: true, Source: ProtectionClassic, Branch: w.defaultName, ApprovalsRequired: 1, LastPushApproval: true,
 				DismissStale: true, ForcePushesBlocked: true, DeletionBlocked: true, EnforceAdmins: true}
 			rulesets := ProtectionFacts{Readable: true, Source: ProtectionRulesets, Branch: w.defaultName, ApprovalsRequired: 2, LastPushApproval: true,
-				DismissStale: true, ForcePushesBlocked: true, DeletionBlocked: true, BypassUnknown: true}
+				DismissStale: true, ForcePushesBlocked: true, DeletionBlocked: true, BypassUnknown: true, SelfBypass: SelfBypassNever}
 			for _, full := range []ProtectionFacts{classic, rulesets} {
 				w.setProtection(full)
 				p, err := w.host.BranchProtection(ctx)
@@ -155,6 +167,17 @@ func runRepoFactsSuite(t *testing.T, mk func(t *testing.T) *world) {
 					if got != weak || got.AnswersCheck5() {
 						t.Errorf("%v, %s: %+v", full.Source, name, got)
 					}
+				}
+			}
+			// The rulesets source also needs the token's own account to be unable to bypass.
+			for _, sb := range []SelfBypass{SelfBypassPossible, SelfBypassUnknown} {
+				weak := rulesets
+				weak.SelfBypass = sb
+				w.setProtection(weak)
+				got, err := w.host.BranchProtection(ctx)
+				must(t, err)
+				if got != weak || got.AnswersCheck5() {
+					t.Errorf("rulesets, self bypass %v: %+v", sb, got)
 				}
 			}
 			// The classic source also needs admins held to the rules and a known, empty bypass.

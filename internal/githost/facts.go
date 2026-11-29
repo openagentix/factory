@@ -54,8 +54,15 @@ type LabelRef struct {
 //
 // Actor: the host spells a bot's login without the "[bot]" suffix here. Match
 // an actor on the numeric id and the kind, and require AccountUser for a
-// person. Both parts of Actor are always set: an event with no actor, or with
-// an actor with no numeric id, fails the whole read.
+// person.
+//
+// Unknown parts. A deleted user leaves an event with no actor: ActorKnown is
+// false and Actor and ActorKind are zero. An event with an unknown actor is
+// NEVER by a trusted person. A deleted label leaves an event with no label:
+// LabelKnown is false and LabelID and Label are empty. An event with an
+// unknown label is NEVER an event of a factory label whose id is recorded.
+// When the parts are known, an actor with no numeric id still fails the whole
+// read.
 type LabelEvent struct {
 	// ID is the host's opaque id of the event. It is not a number and is not
 	// ordered. The order of the events in IssueFacts.LabelEvents is the order
@@ -63,11 +70,13 @@ type LabelEvent struct {
 	ID      string
 	LabelID string
 	// Label is the label's name now, not when the event happened.
-	Label     string
-	Added     bool
-	Actor     Identity
-	ActorKind AccountKind
-	At        time.Time
+	Label      string
+	LabelKnown bool
+	Added      bool
+	Actor      Identity
+	ActorKind  AccountKind
+	ActorKnown bool
+	At         time.Time
 }
 
 // IssueRef names an issue, possibly in another repository.
@@ -225,6 +234,29 @@ func (s ProtectionSource) String() string {
 	return "unknown"
 }
 
+// SelfBypass says whether the propose token's own account can bypass the rules
+// that were read. The zero value is "not known" and never passes a check.
+type SelfBypass int
+
+const (
+	SelfBypassUnknown SelfBypass = iota
+	// SelfBypassNever is true only when every ruleset that supplied a rule is
+	// active and the host says the current user can never bypass it.
+	SelfBypassNever
+	// SelfBypassPossible is when a ruleset says the current user can bypass.
+	SelfBypassPossible
+)
+
+func (b SelfBypass) String() string {
+	switch b {
+	case SelfBypassNever:
+		return "never"
+	case SelfBypassPossible:
+		return "possible"
+	}
+	return "unknown"
+}
+
 // ProtectionFacts are the facts of the rules of the default branch, as far as
 // the propose token can read them, from one source. When Readable is false
 // every other field is empty and means nothing: not readable is never
@@ -257,7 +289,12 @@ type ProtectionFacts struct {
 	// ReviewBypass is true when users, teams or apps are named as allowed to
 	// skip the pull request reviews. Only the classic source says.
 	ReviewBypass bool
-	// BypassUnknown is true when who may bypass the rules cannot be read. It is
+	// SelfBypass is read for the rulesets source: whether the token's own
+	// account can bypass the rulesets that supplied the rules. It is
+	// SelfBypassUnknown for the classic source, which has no such read; there an
+	// admin token is told by TokenAdmin and named bypass by ReviewBypass.
+	SelfBypass SelfBypass
+	// BypassUnknown is true when WHO ELSE may bypass the rules cannot be read. It is
 	// always true for rulesets: a user without rights over the settings cannot
 	// read the bypass actors of a ruleset. That is a limit the record names
 	// (the factory cannot see who else has a bypass). For the classic source it
@@ -272,7 +309,7 @@ type ProtectionFacts struct {
 // approvals; force pushes and deletion of the branch are blocked; and, for the
 // classic source only, administrators are held to the rules and no bypass is
 // named and the bypass is known. Rulesets cannot show their bypass actors, so
-// BypassUnknown does not fail them: that is the limit the record names.
+// BypassUnknown (who else can bypass) does not fail them: that is the limit the record names. They also need the token's own account to be unable to bypass (SelfBypass).
 func (p ProtectionFacts) AnswersCheck5() bool {
 	if !p.Readable || p.TokenAdmin || p.ApprovalsRequired < 1 || !p.LastPushApproval || !p.DismissStale || !p.ForcePushesBlocked || !p.DeletionBlocked {
 		return false
@@ -281,7 +318,7 @@ func (p ProtectionFacts) AnswersCheck5() bool {
 	case ProtectionClassic:
 		return p.EnforceAdmins && !p.ReviewBypass && !p.BypassUnknown
 	case ProtectionRulesets:
-		return true
+		return p.SelfBypass == SelfBypassNever
 	}
 	return false
 }

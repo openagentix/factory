@@ -85,6 +85,9 @@ type GitHub struct {
 	maxBytes   int
 	settleTime time.Duration
 	sleep      func(ctx context.Context, d time.Duration) error
+	// window is how many timeline items the IssueFacts query asks for. The
+	// query text says 100; only tests change this, to match a small test server.
+	window int
 
 	mu     sync.Mutex
 	login  string
@@ -132,6 +135,7 @@ func NewGitHub(cfg GitHubConfig) (*GitHub, error) {
 	if g.clock == nil {
 		g.clock = time.Now
 	}
+	g.window = timelineWindow
 	g.settleTime, g.sleep = cfg.ClaimSettle, cfg.Sleep
 	if g.settleTime <= 0 {
 		g.settleTime = ClaimSettle
@@ -900,9 +904,9 @@ func (g *GitHub) ownDraftCheck(p ghPR, spec PRSpec, self Identity) error {
 	case p.Head.Repo == nil || !g.sameRepo(p.Head.Repo.FullName):
 		return refuse("the pull request does not come from this repository")
 	case p.User.ID <= 0 || p.User.ID != self.ID || !asciiEqualFold(p.User.Login, self.Login):
-		return refuse("the pull request is not the factory's own: it is not changed")
+		return &PullRequestTakenError{Number: p.Number, Head: spec.Head, Base: spec.Base}
 	case strings.HasPrefix(spec.Head, BranchPrefix) && !p.Draft:
-		return refuse("the pull request is not a draft: it is not changed")
+		return &PullRequestTakenError{Number: p.Number, Head: spec.Head, Base: spec.Base}
 	}
 	return nil
 }

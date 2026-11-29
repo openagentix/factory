@@ -116,20 +116,26 @@ func newGitHubWorld(t *testing.T) *world {
 		setProtection: func(p ProtectionFacts) {
 			srv.mu.Lock()
 			defer srv.mu.Unlock()
-			srv.protection, srv.protectionStatus, srv.rules = nil, 0, nil
+			srv.protection, srv.protectionStatus, srv.rules, srv.rulesets = nil, 0, nil, nil
 			switch {
 			case !p.Readable:
 				srv.protectionStatus = 403
 			case p.Source == ProtectionRulesets:
 				srv.protectionStatus, srv.rules = 404, rulesJSON(p)
+				srv.rulesets = rulesetsFor(p)
 			default:
 				srv.protection = protectionJSON(p)
 			}
 		},
 		renameLabel: func(o, n string) { srv.mu.Lock(); srv.renameLabel(o, n); srv.mu.Unlock() },
-		deleteLabel: func(name string) { srv.mu.Lock(); delete(srv.labelIDs, asciiLower(name)); srv.mu.Unlock() },
-		setWindow:   func(n int) { srv.mu.Lock(); srv.gqlCap = n; srv.mu.Unlock() },
-		closeIssue:  func(n int) { srv.mu.Lock(); srv.items[n].state = "closed"; srv.mu.Unlock() },
+		deleteLabel: func(name string) { srv.mu.Lock(); srv.deleteLabel(name); srv.mu.Unlock() },
+		setWindow: func(n int) {
+			srv.mu.Lock()
+			srv.gqlCap = n
+			host.window, noAccept.window = n, n
+			srv.mu.Unlock()
+		},
+		closeIssue: func(n int) { srv.mu.Lock(); srv.items[n].state = "closed"; srv.mu.Unlock() },
 		seedPR: func(author, head, base string) int {
 			srv.mu.Lock()
 			defer srv.mu.Unlock()

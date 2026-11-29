@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -52,6 +53,10 @@ fragment Who on Actor {
   ... on Bot { databaseId }
   ... on Organization { databaseId }
 }`
+
+// timelineWindow is the number of timeline items one IssueFacts response holds
+// (the "last: 100" of the query).
+const timelineWindow = 100
 
 // graphqlURL is the GraphQL address for the REST base address: the base
 // with /graphql added, or, for a base that ends in /api/v3 (an enterprise
@@ -132,12 +137,13 @@ func (c gqlConn) complete(what string, got int) error {
 // tail checks a connection read from the back. It returns true when older
 // items exist that were not read. The number read must equal the total when
 // nothing is older, and be less than it when something is.
-func (c gqlConn) tail(what string, got int) (bool, error) {
+func (c gqlConn) tail(what string, got, window int) (bool, error) {
 	if c.TotalCount == nil || c.PageInfo == nil || c.PageInfo.HasPreviousPage == nil {
 		return false, oddFacts(what + " has no totals")
 	}
 	cut := *c.PageInfo.HasPreviousPage
-	if (!cut && *c.TotalCount != got) || (cut && *c.TotalCount <= got) {
+	if (!cut && *c.TotalCount != got) || (cut && (*c.TotalCount <= got || got != window)) {
+		// A cut answer holds exactly the window. Fewer is not "the newest 100".
 		return false, oddFacts(what + " has a total that does not fit the items read")
 	}
 	return cut, nil
@@ -334,11 +340,12 @@ func (g *GitHub) IssueFacts(ctx context.Context, number int) (IssueFacts, error)
 		return IssueFacts{}, oddFacts("no timeline")
 	}
 	f.TitleChangedAt = f.Created
-	cut, err := is.TimelineItems.tail("the timeline items", len(is.TimelineItems.Nodes))
+	cut, err := is.TimelineItems.tail("the timeline items", len(is.TimelineItems.Nodes), g.window)
 	if err != nil {
 		return IssueFacts{}, err
 	}
 	f.EventsCut = cut
+	f.OldestEventAt = f.Created // when nothing happened since the creation
 	seen := map[string]bool{}
 	var prev time.Time
 	for i, n := range is.TimelineItems.Nodes {
@@ -367,15 +374,21 @@ func (g *GitHub) IssueFacts(ctx context.Context, number int) (IssueFacts, error)
 		case "RenamedTitleEvent":
 			f.TitleChanged, f.TitleChangedAt = true, at
 		case "LabeledEvent", "UnlabeledEvent":
-			if n.Label == nil || n.Label.Name == nil || *n.Label.Name == "" || n.Label.ID == nil || *n.Label.ID == "" {
-				return IssueFacts{}, oddFacts("a label event with no label id or name")
+			ev := LabelEvent{ID: *n.ID, Added: n.Typename == "LabeledEvent", At: at}
+			if n.Label != nil { // a deleted label leaves an event with no label
+				if n.Label.Name == nil || *n.Label.Name == "" || n.Label.ID == nil || *n.Label.ID == "" {
+					return IssueFacts{}, oddFacts("a label event with a label that has no id or name")
+				}
+				ev.LabelID, ev.Label, ev.LabelKnown = *n.Label.ID, *n.Label.Name, true
 			}
-			who, kind, err := n.Actor.who("the actor of a label event")
-			if err != nil {
-				return IssueFacts{}, err
+			if n.Actor != nil { // a deleted user leaves an event with no actor
+				who, kind, err := n.Actor.who("the actor of a label event")
+				if err != nil {
+					return IssueFacts{}, err
+				}
+				ev.Actor, ev.ActorKind, ev.ActorKnown = who, kind, true
 			}
-			f.LabelEvents = append(f.LabelEvents, LabelEvent{ID: *n.ID, LabelID: *n.Label.ID, Label: *n.Label.Name, Added: n.Typename == "LabeledEvent",
-				Actor: who, ActorKind: kind, At: at})
+			f.LabelEvents = append(f.LabelEvents, ev)
 		default:
 			return IssueFacts{}, oddFacts("a timeline item of a kind that was not asked for")
 		}
@@ -635,9 +648,13 @@ func (g *GitHub) classicProtection(ctx context.Context, branch string) (Protecti
 func (g *GitHub) rulesetProtection(ctx context.Context, branch string) (ProtectionFacts, bool, error) {
 	// The strictest of the rules counts: rules of several rulesets add up.
 	p := ProtectionFacts{Readable: true, Source: ProtectionRulesets, Branch: branch, BypassUnknown: true}
+	var ids []int
+	seenID := map[int]bool{}
+	noID := false
 	err := g.getAll(ctx, g.path("/rules/branches/"+url.PathEscape(branch)), nil, func(raw json.RawMessage) error {
 		var rule struct {
 			Type       string `json:"type"`
+			RulesetID  *int   `json:"ruleset_id"`
 			Parameters *struct {
 				Count    *int  `json:"required_approving_review_count"`
 				Dismiss  *bool `json:"dismiss_stale_reviews_on_push"`
@@ -646,6 +663,13 @@ func (g *GitHub) rulesetProtection(ctx context.Context, branch string) (Protecti
 		}
 		if err := json.Unmarshal(raw, &rule); err != nil {
 			return errors.New("githost: bad rule JSON")
+		}
+		switch {
+		case rule.RulesetID == nil || *rule.RulesetID <= 0:
+			noID = true // a rule of no known ruleset: who can bypass it is not known
+		case !seenID[*rule.RulesetID]:
+			seenID[*rule.RulesetID] = true
+			ids = append(ids, *rule.RulesetID)
 		}
 		switch rule.Type {
 		case "pull_request":
@@ -669,7 +693,56 @@ func (g *GitHub) rulesetProtection(ctx context.Context, branch string) (Protecti
 	if err != nil { // a cut list too: a short list of rules is never an answer
 		return ProtectionFacts{}, false, err
 	}
+	p.SelfBypass = SelfBypassUnknown
+	if len(ids) > 0 && !noID {
+		sb, err := g.selfBypass(ctx, ids)
+		if err != nil {
+			return ProtectionFacts{}, false, err
+		}
+		p.SelfBypass = sb
+	}
 	return p, true, nil
+}
+
+// selfBypass reads each ruleset that gave a rule and says whether the token's
+// own account can bypass any of them. The ruleset must be active and the host
+// must say the current user can never bypass it. A read the host refuses (403,
+// 404), a missing field and a value that is not known leave it unknown. Any
+// other failure, a rate limit and a 5xx among them, is an error.
+func (g *GitHub) selfBypass(ctx context.Context, ids []int) (SelfBypass, error) {
+	result := SelfBypassNever
+	for _, id := range ids {
+		var rs struct {
+			Enforcement *string `json:"enforcement"`
+			CanBypass   *string `json:"current_user_can_bypass"`
+		}
+		_, status, _, err := g.doStatus(ctx, g.propose, http.MethodGet, g.base.String()+g.path("/rulesets/"+strconv.Itoa(id)), nil, &rs, maxBody)
+		one := SelfBypassUnknown
+		switch {
+		case unreadable(err):
+		case err != nil:
+			return 0, err
+		case status != http.StatusOK:
+			return 0, errOddAnswer
+		case rs.Enforcement == nil || rs.CanBypass == nil:
+		default:
+			switch *rs.CanBypass {
+			case "never":
+				if *rs.Enforcement == "active" {
+					one = SelfBypassNever
+				}
+			case "always", "pull_requests_only", "exempt":
+				one = SelfBypassPossible
+			}
+		}
+		switch {
+		case one == SelfBypassPossible:
+			return SelfBypassPossible, nil
+		case one == SelfBypassUnknown:
+			result = SelfBypassUnknown
+		}
+	}
+	return result, nil
 }
 
 // fixedLabelsQuery asks for each fixed label by name, with variables only.

@@ -65,6 +65,9 @@ type ghServer struct {
 	repoAccess     *Access
 	// rules is what the active rules read answers with; nil means 404.
 	rules []any
+	// rulesets maps a ruleset id to what the read of that ruleset answers; a
+	// ruleset not listed answers 404.
+	rulesets map[int]map[string]any
 	// protection is the body the protection read answers with, and
 	// protectionStatus its status (0 means 200).
 	protection       map[string]any
@@ -194,6 +197,15 @@ func newGHServer(t *testing.T, git gitFixture, clock *testClock, fx Fixture) *gh
 			return
 		}
 		s.paginate(w, r, s.rules)
+	})
+	h("GET "+R+"/rulesets/{id}", func(w http.ResponseWriter, r *http.Request, _ string) {
+		id, _ := strconv.Atoi(r.PathValue("id"))
+		rs, ok := s.rulesets[id]
+		if !ok {
+			writeJSON(w, 404, map[string]any{"message": "Not Found"})
+			return
+		}
+		writeJSON(w, 200, rs)
 	})
 	h("POST /graphql", s.graphql)
 	h("GET "+R+"/branches/{branch}", func(w http.ResponseWriter, r *http.Request, _ string) {
@@ -641,11 +653,17 @@ func (s *ghServer) graphql(w http.ResponseWriter, r *http.Request, _ string) {
 		id := "EV_" + strconv.FormatInt(e["id"].(int64), 10)
 		switch e["event"] {
 		case "labeled", "unlabeled":
+			var label any
+			if lb, ok := e["label"].(map[string]any); ok {
+				if name := s.labelNames[lb["id"].(string)]; name != "" && s.labelIDs[asciiLower(name)] == lb["id"] {
+					label = map[string]any{"id": lb["id"], "name": name}
+				}
+			}
 			t := "LabeledEvent"
 			if e["event"] == "unlabeled" {
 				t = "UnlabeledEvent"
 			}
-			timeline = append(timeline, map[string]any{"__typename": t, "id": id, "createdAt": at, "actor": s.gqlActor(e["actor"]), "label": e["label"]})
+			timeline = append(timeline, map[string]any{"__typename": t, "id": id, "createdAt": at, "actor": s.gqlActor(e["actor"]), "label": label})
 		case "renamed":
 			timeline = append(timeline, map[string]any{"__typename": "RenamedTitleEvent", "id": id, "createdAt": at})
 		}
@@ -717,3 +735,18 @@ func (s *ghServer) renameLabel(oldName, newName string) {
 
 // labelName is the current name of the label with this id.
 func (s *ghServer) labelName(id string) string { return s.labelNames[id] }
+
+// deleteLabel takes a label off the repository and off every issue. The events
+// stay, with no label.
+func (s *ghServer) deleteLabel(name string) {
+	delete(s.labelIDs, asciiLower(name))
+	for _, it := range s.items {
+		var keep []string
+		for _, l := range it.labels {
+			if !asciiEqualFold(l, name) {
+				keep = append(keep, l)
+			}
+		}
+		it.labels = keep
+	}
+}

@@ -34,7 +34,7 @@ func runFactsSuite(t *testing.T, mk func(t *testing.T) *world) {
 			if f.EventsCut || !f.TitleChangeKnown || !f.OldestEventAt.Equal(start) {
 				t.Fatalf("cut %v, title known %v, oldest %v", f.EventsCut, f.TitleChangeKnown, f.OldestEventAt)
 			}
-			want := []LabelEvent{{Added: true, Label: LabelReady, LabelID: f.Labels[0].ID, Actor: owner, ActorKind: AccountUser, At: start}}
+			want := []LabelEvent{{Added: true, Label: LabelReady, LabelID: f.Labels[0].ID, LabelKnown: true, Actor: owner, ActorKind: AccountUser, ActorKnown: true, At: start}}
 			if len(f.LabelEvents) != 1 {
 				t.Fatalf("events = %+v", f.LabelEvents)
 			}
@@ -147,14 +147,45 @@ func runFactsSuite(t *testing.T, mk func(t *testing.T) *world) {
 				t.Fatalf("a pull request is not an issue: %v", err)
 			}
 		}},
-		{"an event with no actor fails the whole read, whatever the label", func(t *testing.T, w *world) {
+		{"an event with no actor is returned with the actor unknown", func(t *testing.T, w *world) {
 			for _, label := range []string{LabelReady, "bug"} {
 				n := w.seedIssue("T", "repo-owner", "OWNER")
 				w.labelAs(n, label, "") // the actor is gone
 				f, err := w.host.IssueFacts(ctx, n)
-				if err == nil || !reflect.DeepEqual(f, IssueFacts{}) {
-					t.Fatalf("%s: facts = %+v, err = %v, want an error and no facts", label, f, err)
+				must(t, err)
+				if len(f.LabelEvents) != 1 {
+					t.Fatalf("%s: events = %+v", label, f.LabelEvents)
 				}
+				e := f.LabelEvents[0]
+				if e.ActorKnown || e.Actor != (Identity{}) || e.ActorKind != 0 || !e.LabelKnown || e.LabelID == "" || e.At.IsZero() || !e.Added {
+					t.Fatalf("%s: event = %+v", label, e)
+				}
+			}
+		}},
+		{"a deleted label leaves events with the label unknown, and is off the issue", func(t *testing.T, w *world) {
+			n := w.seedIssue("T", "repo-owner", "OWNER")
+			w.labelAsID(n, "bug", Identity{"alice", 1001}, true)
+			w.labelAsID(n, LabelReady, Identity{"alice", 1001}, true)
+			w.deleteLabel("bug")
+			f, err := w.host.IssueFacts(ctx, n)
+			must(t, err)
+			if f.HasLabel("bug") || len(f.Labels) != 1 || len(f.LabelEvents) != 2 {
+				t.Fatalf("labels %+v, events %+v", f.Labels, f.LabelEvents)
+			}
+			gone, kept := f.LabelEvents[0], f.LabelEvents[1]
+			if gone.LabelKnown || gone.LabelID != "" || gone.Label != "" || !gone.ActorKnown || gone.Actor.ID != 1001 {
+				t.Fatalf("event of the deleted label = %+v", gone)
+			}
+			if !kept.LabelKnown || kept.LabelID == "" || kept.Label != LabelReady {
+				t.Fatalf("other event = %+v", kept)
+			}
+		}},
+		{"with no events and nothing cut the times are the creation time", func(t *testing.T, w *world) {
+			n := w.seedIssue("T", "repo-owner", "OWNER")
+			f, err := w.host.IssueFacts(ctx, n)
+			must(t, err)
+			if f.EventsCut || len(f.LabelEvents) != 0 || f.OldestEventAt.IsZero() || !f.OldestEventAt.Equal(f.Created) || !f.TitleChangedAt.Equal(f.Created) || !f.TitleChangeKnown {
+				t.Fatalf("facts = %+v", f)
 			}
 		}},
 		{"a bot is told by its kind and its login has no suffix", func(t *testing.T, w *world) {

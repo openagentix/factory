@@ -27,8 +27,9 @@ func runOpenPRSuite(t *testing.T, mk func(t *testing.T) *world) {
 			before, err := w.host.GetPullRequest(ctx, n)
 			must(t, err)
 			_, err = w.host.OpenPullRequest(ctx, PRSpec{Head: heads[name], Base: w.defaultName, Title: "changed", Body: "changed"})
-			if !errors.Is(err, ErrRefused) {
-				t.Errorf("%s: err = %v, want ErrRefused", name, err)
+			var taken *PullRequestTakenError
+			if !errors.Is(err, ErrRefused) || !errors.As(err, &taken) || taken.Number != n || taken.Head != heads[name] {
+				t.Errorf("%s: err = %v, want *PullRequestTakenError for pull request %d", name, err, n)
 			}
 			after, err := w.host.GetPullRequest(ctx, n)
 			must(t, err)
@@ -102,6 +103,12 @@ func TestOpenPullRequestChecksWhatTheHostSends_GitHub(t *testing.T) {
 		patched, posted, err := run(list, own)
 		if !errors.Is(err, ErrRefused) || patched || posted {
 			t.Errorf("%s: err = %v, patched %v, posted %v", name, err, patched, posted)
+		}
+		var taken *PullRequestTakenError
+		isTaken := errors.As(err, &taken)
+		wantTaken := map[string]bool{"not a draft": true, "another user": true, "same login, new id": true, "no id": true}[name]
+		if isTaken != wantTaken || (isTaken && taken.Number != 5) {
+			t.Errorf("%s: taken error = %v, want %v", name, isTaken, wantTaken)
 		}
 	}
 	// What the host answers is checked too: a new pull request that is not a draft.

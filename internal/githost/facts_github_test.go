@@ -98,14 +98,12 @@ func TestIssueFactsRefusesEveryBadAnswer_GitHub(t *testing.T) {
 		"label with no name":       func(a m) { issueOf(a)["labels"].(m)["nodes"] = []any{m{}} },
 		"labels is null":           func(a m) { issueOf(a)["labels"] = nil },
 		"timeline is null":         func(a m) { issueOf(a)["timelineItems"] = nil },
-		"null actor, factory":      func(a m) { issueOf(a)["timelineItems"].(m)["nodes"].([]any)[0].(m)["actor"] = nil },
 		"actor with no id":         func(a m) { delete(issueOf(a)["timelineItems"].(m)["nodes"].([]any)[0].(m)["actor"].(m), "databaseId") },
 		"actor id zero":            func(a m) { issueOf(a)["timelineItems"].(m)["nodes"].([]any)[0].(m)["actor"].(m)["databaseId"] = 0 },
 		"actor with a bad login":   func(a m) { issueOf(a)["timelineItems"].(m)["nodes"].([]any)[0].(m)["actor"].(m)["login"] = "a b" },
 		"actor of a strange kind": func(a m) {
 			issueOf(a)["timelineItems"].(m)["nodes"].([]any)[0].(m)["actor"].(m)["__typename"] = "Mannequin"
 		},
-		"event with no label":   func(a m) { issueOf(a)["timelineItems"].(m)["nodes"].([]any)[0].(m)["label"] = nil },
 		"event with no time":    func(a m) { delete(issueOf(a)["timelineItems"].(m)["nodes"].([]any)[0].(m), "createdAt") },
 		"event with a bad time": func(a m) { issueOf(a)["timelineItems"].(m)["nodes"].([]any)[0].(m)["createdAt"] = "yesterday" },
 		"event with no id":      func(a m) { issueOf(a)["timelineItems"].(m)["nodes"].([]any)[0].(m)["id"] = "" },
@@ -236,16 +234,67 @@ func TestIssueFactsReturnsEveryLabelEvent_GitHub(t *testing.T) {
 	}
 }
 
-// A cut timeline is not an error: it is said, with the oldest time read.
+// A cut timeline is not an error: it is said, with the oldest time read. A
+// cut answer holds exactly the window.
 func TestIssueFactsCutTimelineIsSaid_GitHub(t *testing.T) {
+	cut := func(n int) m {
+		a := deepCopy(baseIssue())
+		var nodes []any
+		for i := 0; i < n; i++ {
+			nodes = append(nodes, m{"__typename": "LabeledEvent", "id": fmt.Sprintf("E%d", i), "createdAt": "2026-11-26T09:00:01Z", "actor": gqlActorJSON("alice", 1001), "label": m{"id": "LA_9", "name": "bug"}})
+		}
+		issueOf(a)["timelineItems"] = m{"totalCount": 250, "pageInfo": m{"hasPreviousPage": true}, "nodes": nodes}
+		return a
+	}
+	f, err := serveGQL(t, func() (int, m) { return 200, cut(timelineWindow) }).IssueFacts(context.Background(), 7)
+	must(t, err)
+	if !f.EventsCut || f.OldestEventAt.Format("15:04:05") != "09:00:01" || f.TitleChangeKnown || f.TitleChanged || !f.TitleChangedAt.Equal(f.OldestEventAt) || len(f.LabelEvents) != timelineWindow {
+		t.Fatalf("facts = %+v", f)
+	}
+	for _, n := range []int{0, 1, timelineWindow - 1} {
+		if f, err := serveGQL(t, func() (int, m) { return 200, cut(n) }).IssueFacts(context.Background(), 7); err == nil || f.Complete {
+			t.Errorf("a cut answer with %d items: %+v %v", n, f, err)
+		}
+	}
+}
+
+// With no events at all and nothing cut, the times are the creation time.
+func TestIssueFactsNoEventsGiveCreationTimes_GitHub(t *testing.T) {
 	a := deepCopy(baseIssue())
-	nodes := issueOf(a)["timelineItems"].(m)["nodes"].([]any)
-	nodes = nodes[:1] // no title change in the window
-	issueOf(a)["timelineItems"] = m{"totalCount": 250, "pageInfo": m{"hasPreviousPage": true}, "nodes": nodes}
+	issueOf(a)["timelineItems"] = m{"totalCount": 0, "pageInfo": m{"hasPreviousPage": false}, "nodes": []any{}}
 	f, err := serveGQL(t, func() (int, m) { return 200, a }).IssueFacts(context.Background(), 7)
 	must(t, err)
-	if !f.EventsCut || f.OldestEventAt.Format("15:04:05") != "09:00:01" || f.TitleChangeKnown || f.TitleChanged || !f.TitleChangedAt.Equal(f.OldestEventAt) {
+	if f.OldestEventAt.IsZero() || !f.OldestEventAt.Equal(f.Created) || !f.TitleChangedAt.Equal(f.Created) || !f.TitleChangeKnown || f.EventsCut {
 		t.Fatalf("facts = %+v", f)
+	}
+}
+
+// A deleted user and a deleted label leave events that are returned, marked.
+func TestIssueFactsUnknownActorAndLabel_GitHub(t *testing.T) {
+	a := deepCopy(baseIssue())
+	nodes := issueOf(a)["timelineItems"].(m)["nodes"].([]any)
+	nodes[0].(m)["actor"] = nil
+	nodes = append(nodes, m{"__typename": "UnlabeledEvent", "id": "E3", "createdAt": "2026-11-26T09:00:03Z", "actor": gqlActorJSON("x", 1), "label": nil})
+	issueOf(a)["timelineItems"].(m)["nodes"] = nodes
+	issueOf(a)["timelineItems"].(m)["totalCount"] = len(nodes)
+	f, err := serveGQL(t, func() (int, m) { return 200, a }).IssueFacts(context.Background(), 7)
+	must(t, err)
+	if len(f.LabelEvents) != 2 {
+		t.Fatalf("events = %+v", f.LabelEvents)
+	}
+	e0, e1 := f.LabelEvents[0], f.LabelEvents[1]
+	if e0.ActorKnown || e0.Actor != (Identity{}) || e0.ActorKind != 0 || !e0.LabelKnown || e0.LabelID != "LA_1" {
+		t.Errorf("unknown actor: %+v", e0)
+	}
+	if !e1.ActorKnown || e1.Actor.ID != 1 || e1.LabelKnown || e1.LabelID != "" || e1.Label != "" || e1.Added {
+		t.Errorf("unknown label: %+v", e1)
+	}
+	// An actor that is there but has no numeric id still fails the read, and so
+	// does a label that the issue carries now with no id.
+	b := deepCopy(baseIssue())
+	delete(issueOf(b)["timelineItems"].(m)["nodes"].([]any)[0].(m)["actor"].(m), "databaseId")
+	if _, err := serveGQL(t, func() (int, m) { return 200, b }).IssueFacts(context.Background(), 7); err == nil {
+		t.Error("an actor with no id was accepted")
 	}
 }
 

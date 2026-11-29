@@ -18,6 +18,17 @@ func repoServer(t *testing.T, repoBody string, protStatus int, protBody string) 
 
 // repoServerRules is repoServer that also answers the read of the active rules.
 func repoServerRules(t *testing.T, repoBody string, protStatus int, protBody string, rulesStatus int, rulesBody string) (*GitHub, *[]string) {
+	return repoServerAll(t, repoBody, protStatus, protBody, rulesStatus, rulesBody, map[string]rulesetAnswer{"1": {200, `{"id":1,"enforcement":"active","current_user_can_bypass":"never"}`}})
+}
+
+type rulesetAnswer struct {
+	status int
+	body   string
+}
+
+// repoServerAll is repoServerRules that also answers the reads of single
+// rulesets, by id. A ruleset not listed answers 404.
+func repoServerAll(t *testing.T, repoBody string, protStatus int, protBody string, rulesStatus int, rulesBody string, rulesets map[string]rulesetAnswer) (*GitHub, *[]string) {
 	t.Helper()
 	var paths []string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -30,6 +41,15 @@ func repoServerRules(t *testing.T, repoBody string, protStatus int, protBody str
 				w.WriteHeader(protStatus)
 			}
 			fmt.Fprint(w, protBody)
+		case "/repos/demo/demo/rulesets/1", "/repos/demo/demo/rulesets/2", "/repos/demo/demo/rulesets/3":
+			a, ok := rulesets[strings.TrimPrefix(r.URL.Path, "/repos/demo/demo/rulesets/")]
+			if !ok {
+				a = rulesetAnswer{404, `{"message":"Not Found"}`}
+			}
+			if a.status >= 400 {
+				w.WriteHeader(a.status)
+			}
+			fmt.Fprint(w, a.body)
 		case "/repos/demo/demo/rules/branches/main":
 			if rulesStatus >= 400 {
 				w.WriteHeader(rulesStatus)
@@ -255,8 +275,8 @@ func TestProtectionReadIsNeverProtectedWhenItCannotBeRead_GitHub(t *testing.T) {
 	}
 }
 
-const rulesGood = `[{"type":"pull_request","parameters":{"required_approving_review_count":1,"dismiss_stale_reviews_on_push":true,"require_last_push_approval":true}},` +
-	`{"type":"non_fast_forward"},{"type":"deletion"},{"type":"creation"}]`
+const rulesGood = `[{"type":"pull_request","ruleset_id":1,"parameters":{"required_approving_review_count":1,"dismiss_stale_reviews_on_push":true,"require_last_push_approval":true}},` +
+	`{"type":"non_fast_forward","ruleset_id":1},{"type":"deletion","ruleset_id":1},{"type":"creation","ruleset_id":1}]`
 
 func TestProtectionFromRulesetsWhenTheClassicReadIsNotAllowed_GitHub(t *testing.T) {
 	ctx := context.Background()
@@ -267,22 +287,22 @@ func TestProtectionFromRulesetsWhenTheClassicReadIsNotAllowed_GitHub(t *testing.
 	for _, classic := range []int{403, 404} {
 		p, err := read(classic, 200, rulesGood)
 		want := ProtectionFacts{Readable: true, Source: ProtectionRulesets, Branch: "main", ApprovalsRequired: 1, LastPushApproval: true, DismissStale: true,
-			ForcePushesBlocked: true, DeletionBlocked: true, BypassUnknown: true}
+			ForcePushesBlocked: true, DeletionBlocked: true, BypassUnknown: true, SelfBypass: SelfBypassNever}
 		if err != nil || p != want || !p.AnswersCheck5() {
 			t.Errorf("classic %d: %+v %v", classic, p, err)
 		}
 	}
 	for name, body := range map[string]string{
 		"no rules":             `[]`,
-		"no pull request rule": `[{"type":"non_fast_forward"},{"type":"deletion"}]`,
-		"no force push rule":   `[{"type":"pull_request","parameters":{"required_approving_review_count":1,"dismiss_stale_reviews_on_push":true,"require_last_push_approval":true}},{"type":"deletion"}]`,
-		"no deletion rule":     `[{"type":"pull_request","parameters":{"required_approving_review_count":1,"dismiss_stale_reviews_on_push":true,"require_last_push_approval":true}},{"type":"non_fast_forward"}]`,
+		"no pull request rule": `[{"type":"non_fast_forward","ruleset_id":1},{"type":"deletion","ruleset_id":1}]`,
+		"no force push rule":   `[{"type":"pull_request","ruleset_id":1,"parameters":{"required_approving_review_count":1,"dismiss_stale_reviews_on_push":true,"require_last_push_approval":true}},{"type":"deletion","ruleset_id":1}]`,
+		"no deletion rule":     `[{"type":"pull_request","ruleset_id":1,"parameters":{"required_approving_review_count":1,"dismiss_stale_reviews_on_push":true,"require_last_push_approval":true}},{"type":"non_fast_forward","ruleset_id":1}]`,
 		"zero approvals":       strings.Replace(rulesGood, `"required_approving_review_count":1`, `"required_approving_review_count":0`, 1),
 		"no count":             strings.Replace(rulesGood, `"required_approving_review_count":1,`, "", 1),
 		"stale kept":           strings.Replace(rulesGood, `"dismiss_stale_reviews_on_push":true`, `"dismiss_stale_reviews_on_push":false`, 1),
 		"stale left out":       strings.Replace(rulesGood, `"dismiss_stale_reviews_on_push":true,`, "", 1),
 		"last push left out":   strings.Replace(rulesGood, `,"require_last_push_approval":true`, "", 1),
-		"no parameters":        `[{"type":"pull_request"},{"type":"non_fast_forward"},{"type":"deletion"}]`,
+		"no parameters":        `[{"type":"pull_request","ruleset_id":1},{"type":"non_fast_forward","ruleset_id":1},{"type":"deletion","ruleset_id":1}]`,
 	} {
 		p, err := read(404, 200, body)
 		if err != nil || !p.Readable || p.Source != ProtectionRulesets || p.AnswersCheck5() {
@@ -290,8 +310,8 @@ func TestProtectionFromRulesetsWhenTheClassicReadIsNotAllowed_GitHub(t *testing.
 		}
 	}
 	// Rules from several rulesets add up: the strictest of each counts.
-	p, err := read(404, 200, `[{"type":"pull_request","parameters":{"required_approving_review_count":1}},`+
-		`{"type":"pull_request","parameters":{"required_approving_review_count":2,"dismiss_stale_reviews_on_push":true,"require_last_push_approval":true}},{"type":"non_fast_forward"},{"type":"deletion"}]`)
+	p, err := read(404, 200, `[{"type":"pull_request","ruleset_id":1,"parameters":{"required_approving_review_count":1}},`+
+		`{"type":"pull_request","ruleset_id":1,"parameters":{"required_approving_review_count":2,"dismiss_stale_reviews_on_push":true,"require_last_push_approval":true}},{"type":"non_fast_forward","ruleset_id":1},{"type":"deletion","ruleset_id":1}]`)
 	if err != nil || p.ApprovalsRequired != 2 || !p.AnswersCheck5() {
 		t.Errorf("several: %+v %v", p, err)
 	}
@@ -327,5 +347,90 @@ func TestProtectionFromRulesetsWhenTheClassicReadIsNotAllowed_GitHub(t *testing.
 	g.maxBytes = 10
 	if p, err := g.BranchProtection(ctx); err == nil || p.Readable {
 		t.Errorf("cut rules: %+v %v", p, err)
+	}
+}
+
+// The token's own account must not be able to bypass any ruleset that gave a
+// rule. Every distinct ruleset is read once.
+func TestRulesetSelfBypass_GitHub(t *testing.T) {
+	ctx := context.Background()
+	never := rulesetAnswer{200, `{"id":1,"enforcement":"active","current_user_can_bypass":"never"}`}
+	two := `[{"type":"pull_request","ruleset_id":1,"parameters":{"required_approving_review_count":1,"dismiss_stale_reviews_on_push":true,"require_last_push_approval":true}},` +
+		`{"type":"non_fast_forward","ruleset_id":2},{"type":"deletion","ruleset_id":2},{"type":"deletion","ruleset_id":2}]`
+	read := func(rules string, answers map[string]rulesetAnswer) (ProtectionFacts, error, []string) {
+		g, paths := repoServerAll(t, repoOK, 404, `{}`, 200, rules, answers)
+		p, err := g.BranchProtection(ctx)
+		return p, err, *paths
+	}
+	p, err, paths := read(two, map[string]rulesetAnswer{"1": never, "2": never})
+	n := 0
+	for _, x := range paths {
+		if strings.Contains(x, "/rulesets/") {
+			n++
+		}
+	}
+	if err != nil || p.SelfBypass != SelfBypassNever || !p.AnswersCheck5() || n != 2 {
+		t.Fatalf("both never: %+v %v, ruleset reads %d (want 2)", p, err, n)
+	}
+	for name, c := range map[string]struct {
+		answers map[string]rulesetAnswer
+		want    SelfBypass
+	}{
+		"one can bypass":       {map[string]rulesetAnswer{"1": never, "2": {200, `{"enforcement":"active","current_user_can_bypass":"always"}`}}, SelfBypassPossible},
+		"pull requests only":   {map[string]rulesetAnswer{"1": never, "2": {200, `{"enforcement":"active","current_user_can_bypass":"pull_requests_only"}`}}, SelfBypassPossible},
+		"exempt":               {map[string]rulesetAnswer{"1": never, "2": {200, `{"enforcement":"active","current_user_can_bypass":"exempt"}`}}, SelfBypassPossible},
+		"one not readable 403": {map[string]rulesetAnswer{"1": never, "2": {403, `{"message":"x"}`}}, SelfBypassUnknown},
+		"one not readable 404": {map[string]rulesetAnswer{"1": never}, SelfBypassUnknown},
+		"not active":           {map[string]rulesetAnswer{"1": never, "2": {200, `{"enforcement":"evaluate","current_user_can_bypass":"never"}`}}, SelfBypassUnknown},
+		"enforcement missing":  {map[string]rulesetAnswer{"1": never, "2": {200, `{"current_user_can_bypass":"never"}`}}, SelfBypassUnknown},
+		"bypass field missing": {map[string]rulesetAnswer{"1": never, "2": {200, `{"enforcement":"active"}`}}, SelfBypassUnknown},
+		"bypass odd value":     {map[string]rulesetAnswer{"1": never, "2": {200, `{"enforcement":"active","current_user_can_bypass":"sometimes"}`}}, SelfBypassUnknown},
+	} {
+		p, err, _ := read(two, c.answers)
+		if err != nil || !p.Readable || p.SelfBypass != c.want || p.AnswersCheck5() {
+			t.Errorf("%s: %+v %v", name, p, err)
+		}
+	}
+	// A rule with no ruleset id: not known.
+	noID := strings.Replace(rulesGood, `{"type":"deletion","ruleset_id":1}`, `{"type":"deletion"}`, 1)
+	if p, err, _ := read(noID, map[string]rulesetAnswer{"1": never}); err != nil || p.SelfBypass != SelfBypassUnknown || p.AnswersCheck5() {
+		t.Errorf("no ruleset id: %+v %v", p, err)
+	}
+	// A rate limit or a server error on a ruleset read is an error.
+	if p, err, _ := read(two, map[string]rulesetAnswer{"1": never, "2": {200, `<html>`}}); err == nil || p.Readable {
+		t.Errorf("ruleset read, not json: %+v %v", p, err)
+	}
+	for _, st := range []int{500, 502, 401} {
+		if p, err, _ := read(two, map[string]rulesetAnswer{"1": never, "2": {st, `{"message":"x"}`}}); err == nil || p.Readable {
+			t.Errorf("ruleset read %d: %+v %v", st, p, err)
+		}
+	}
+	g, _ := testGH(t, func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.Contains(r.URL.Path, "/protection"):
+			w.WriteHeader(404)
+		case strings.Contains(r.URL.Path, "/rules/branches"):
+			fmt.Fprint(w, rulesGood)
+		case strings.Contains(r.URL.Path, "/rulesets/"):
+			w.Header().Set("X-RateLimit-Remaining", "0")
+			w.WriteHeader(403)
+			fmt.Fprint(w, `{"message":"API rate limit exceeded"}`)
+		default:
+			fmt.Fprint(w, repoOK)
+		}
+	})
+	var rl *RateLimitError
+	if p, err := g.BranchProtection(ctx); !errors.As(err, &rl) || p.Readable {
+		t.Errorf("rate limit on a ruleset: %+v %v", p, err)
+	}
+	// Facts with no rules at all read no ruleset.
+	p, err, paths = read(`[]`, nil)
+	for _, x := range paths {
+		if strings.Contains(x, "/rulesets/") {
+			t.Errorf("a ruleset was read with no rule: %v", paths)
+		}
+	}
+	if err != nil || p.AnswersCheck5() {
+		t.Errorf("no rules: %+v %v", p, err)
 	}
 }

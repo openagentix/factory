@@ -88,16 +88,25 @@ func (f *Fake) IssueFacts(_ context.Context, number int) (IssueFacts, error) {
 			continue
 		}
 		le := e.label
-		if le.Actor == "" || le.ActorID <= 0 || !loginRE.MatchString(le.Actor) {
-			return IssueFacts{}, oddFacts("the actor of a label event has no login and numeric id")
+		ev := LabelEvent{ID: "event-" + itoa(le.ID), Added: le.Added, At: le.At}
+		if name, ok := f.labelNames[le.LabelID]; ok && f.labelIDs[asciiLower(name)] == le.LabelID {
+			ev.LabelID, ev.Label, ev.LabelKnown = le.LabelID, name, true
 		}
-		kind := f.kindOf(le.Actor)
-		login := le.Actor
-		if kind == AccountBot {
-			login = strings.TrimSuffix(login, "[bot]") // the host spells it so
+		if le.Actor != "" { // an event with no actor is a deleted user's
+			if le.ActorID <= 0 || !loginRE.MatchString(le.Actor) {
+				return IssueFacts{}, oddFacts("the actor of a label event has no numeric id or no valid login")
+			}
+			kind := f.kindOf(le.Actor)
+			login := le.Actor
+			if kind == AccountBot {
+				login = strings.TrimSuffix(login, "[bot]") // the host spells it so
+			}
+			ev.Actor, ev.ActorKind, ev.ActorKnown = Identity{Login: login, ID: le.ActorID}, kind, true
 		}
-		facts.LabelEvents = append(facts.LabelEvents, LabelEvent{ID: "event-" + itoa(le.ID), LabelID: le.LabelID, Label: f.labelNames[le.LabelID],
-			Added: le.Added, Actor: Identity{Login: login, ID: le.ActorID}, ActorKind: kind, At: le.At})
+		facts.LabelEvents = append(facts.LabelEvents, ev)
+	}
+	if facts.OldestEventAt.IsZero() {
+		facts.OldestEventAt = facts.Created // nothing happened since the creation
 	}
 	facts.TitleChangeKnown = !facts.EventsCut || titleSeen
 	if !facts.TitleChangeKnown {

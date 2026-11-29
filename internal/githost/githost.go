@@ -73,6 +73,24 @@ func (e *NoAcceptTokenError) Error() string {
 // Is makes errors.Is(err, ErrNoAcceptToken) match.
 func (e *NoAcceptTokenError) Is(target error) bool { return target == ErrNoAcceptToken }
 
+// PullRequestTakenError is returned by OpenPullRequest when an open pull
+// request for the same head and base exists and is not the factory's own
+// draft: it is by another account, or it is not a draft. Nothing was changed.
+// errors.Is(err, ErrRefused) is true for it, so a driver that tests for the
+// type can end the run with a fixed reason.
+type PullRequestTakenError struct {
+	Number int
+	Head   string
+	Base   string
+}
+
+func (e *PullRequestTakenError) Error() string {
+	return fmt.Sprintf("githost: refused by a factory rule: pull request %d for %q into %q is not the factory's own draft: it is not changed", e.Number, e.Head, e.Base)
+}
+
+// Is makes errors.Is(err, ErrRefused) match.
+func (e *PullRequestTakenError) Is(target error) bool { return target == ErrRefused }
+
 // TruncatedError is returned together with the items read so far when a list
 // hit a size cap. The caller decides what to do with the partial result.
 type TruncatedError struct {
@@ -431,8 +449,11 @@ type Proposer interface {
 	IssueFacts(ctx context.Context, number int) (IssueFacts, error)
 	// FixedLabelIDs reads the node ids of the factory's fixed labels as they
 	// are on the host now, keyed by the spelling in FixedLabels. A fixed label
-	// that is not on the host is an error. A caller records these ids at setup
-	// and matches label events by id, never by name (see LabelEvent).
+	// that is not on the host is an error. It looks the labels up BY NAME, so it
+	// is for setup only: the caller stores the ids once, and afterwards refuses
+	// to run when the stored id's current name differs from the fixed name. A
+	// caller records these ids at setup and matches label events by id, never by
+	// name (see LabelEvent).
 	FixedLabelIDs(ctx context.Context) (map[string]string, error)
 	// User reads a user by login: the login and the numeric id, and what kind
 	// of account it is. A user that is not there is ErrNotFound. An answer
@@ -472,6 +493,9 @@ type Proposer interface {
 	// CheckClaim says whether this run still holds its claim. The claim must
 	// be in the window; if it is not there, the error is ErrClaimMissing.
 	CheckClaim(ctx context.Context, number int, machineID, runID string, expiry time.Duration, trusted []Identity) (ClaimState, error)
+	// CreateSubIssues decides by label NAME (it adds fixed labels by name), so it
+	// is not for the real-repository path until it uses label ids.
+	//
 	// CreateSubIssues creates at most api.MaxIssuesPerRun issues as
 	// sub-issues of the goal, each with a machine-read dependency block.
 	// The result is in the order of the input. If it fails part way, the
@@ -504,6 +528,10 @@ type Proposer interface {
 	// repository between the two requests, with a new repository created at the
 	// old name, is not detected.
 	DefaultBranch(ctx context.Context) (DefaultBranchInfo, error)
+	// NOTE: LabelActor, and CreateSubIssues with its labels, decide by label
+	// NAME. A name can be changed by anyone who may edit labels, so they are not
+	// for the real-repository path until they use label ids.
+	//
 	// LabelActor tells who made the latest add of a label on an issue or pull
 	// request, from the host's events. The label must be in FixedLabels, and
 	// names are compared in ASCII letter case only. The answer is unknown

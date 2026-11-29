@@ -1,6 +1,7 @@
 package orchestrator
 
 import (
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -108,7 +109,7 @@ func TestHappyPathStartsOneRun(t *testing.T) {
 	s := ss[0]
 	want := StartWork{Ticket: 42, Goal: 40, Attempt: 1, Task: "implement", RunID: rid, Base: c40, BodyHash: h64,
 		ConcurrencyKey: "issue-42", MaxAttempts: 3, TriggerKind: "issueLabeled", TriggerRef: "#42"}
-	if s != want {
+	if !reflect.DeepEqual(s, want) {
 		t.Fatalf("start = %+v, want %+v", s, want)
 	}
 	if s.Key() != "start/"+rid {
@@ -279,7 +280,7 @@ func TestCap(t *testing.T) {
 }
 
 func TestOneRunAtATimePerMachine(t *testing.T) {
-	for _, ph := range []api.Phase{api.PhaseQueued, api.PhaseWorking, api.PhaseVerifying, api.PhasePublishing} {
+	for _, ph := range []api.Phase{api.PhaseWorking, api.PhaseVerifying, api.PhasePublishing} {
 		t.Run(string(ph), func(t *testing.T) {
 			s := good(goodTicket(43))
 			s.Runs = Ok(RunSet{Runs: []RunView{{ID: "r_x1", Task: "implement", Ticket: 42, Phase: ph, Key: "issue-42"}}})
@@ -319,7 +320,7 @@ func TestKeyBusy(t *testing.T) {
 		s := good()
 		s.Runs = Ok(RunSet{Runs: []RunView{{ID: "r_held", Task: "implement", Ticket: 42, Phase: api.PhaseHeld, HeldReason: api.HeldCap, Key: "issue-42"}}})
 		ss := starts(Plan(s))
-		if len(ss) != 1 || ss[0].RunID != "r_held" || !ss[0].FromHeld {
+		if len(ss) != 1 || ss[0].RunID != "r_held" || !ss[0].Reuse {
 			t.Fatalf("%+v", ss)
 		}
 	})

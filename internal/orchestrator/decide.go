@@ -88,7 +88,7 @@ func Plan(s Snapshot) Result {
 		}
 		// A hold is a stored row. It is written only when the run list is
 		// readable and the ticket number is one a person can mean.
-		canHold := s.Runs.Good() && t.Number >= 1 && count[t.Number] == 1
+		canHold := s.Runs.Good() && runsValid(s.Runs.V) && len(s.Runs.V.Damaged) == 0 && t.Number >= 1 && count[t.Number] == 1
 		reason := global
 		var extra Action
 		var start *StartWork
@@ -146,11 +146,11 @@ func inFlight(runs []RunView, ticket int) bool {
 	return false
 }
 
-// running is true for a phase in which a run is under way. A queued run
-// counts: it is about to work.
+// running is true for a phase in which a run is under way. A queued run is
+// not: it lost no work and holds nothing but its key (record 0003).
 func running(p api.Phase) bool {
 	switch p {
-	case api.PhaseQueued, api.PhaseWorking, api.PhaseVerifying, api.PhasePublishing:
+	case api.PhaseWorking, api.PhaseVerifying, api.PhasePublishing:
 		return true
 	}
 	return false
@@ -216,12 +216,6 @@ func recoverRuns(s Snapshot, r *Result) {
 					} else {
 						r.Actions = append(r.Actions, FailRun{RunID: run.ID, EndReason: api.EndNoProcess})
 					}
-				}
-			case api.PhaseQueued:
-				// A queued run is about to work. One with no handle was left
-				// behind: end it, so it stops holding the machine and the key.
-				if s.Live.Good() && !s.Live.V[run.ID] {
-					r.Actions = append(r.Actions, CancelRun{RunID: run.ID})
 				}
 			case api.PhaseVerifying, api.PhasePublishing:
 				if s.Live.Good() && !s.Live.V[run.ID] {
@@ -316,11 +310,22 @@ func ticketVerdict(s Snapshot, task TaskFacts, t Ticket, runs []RunView, damaged
 	if !countOK(t.Counts.Attempts) || !countOK(t.Counts.CutOffs) || !countOK(t.Counts.ClaimLost) || damaged[t.Number] {
 		return api.HeldReadFailed, nil, nil
 	}
-	if !t.Question.Good() {
+	if !t.Question.Good() || !questionValid(t.Question.V) || t.LatestRemoval < 0 || t.CountsResetFor < 0 {
 		return api.HeldReadFailed, nil, nil
 	}
 	q := t.Question.V
-	if q.Answers < 0 || (q.Open && (q.Comment < 1 || !api.ValidRunID(q.Run) || q.Attempt < 1)) {
+	if q.Open {
+		// The question must belong to the latest run that worked, and that
+		// run must have ended with the needs-human ending.
+		last, ok := lastWorked(runs, t.Number)
+		if !ok || last.ID != q.Run || last.Phase != api.PhaseNeedsHuman || last.Attempt != q.Attempt {
+			return api.HeldReadFailed, nil, nil
+		}
+	}
+	// A removal of the label whose counts are not reset yet: the driver
+	// resets them, and the next cycle decides on fresh counts. Until then the
+	// ticket waits, so a person's removal is never undone on old counts.
+	if t.LatestRemoval > t.CountsResetFor {
 		return api.HeldReadFailed, nil, nil
 	}
 	max := task.Task.Spec.Limits.MaxAttempts
@@ -328,8 +333,8 @@ func ticketVerdict(s Snapshot, task TaskFacts, t Ticket, runs []RunView, damaged
 		// A label put on by a person needs no comment. A ticket that ran out
 		// of tries and has the label, with no comment yet, still gets it.
 		if why, _ := exhausted(t, max); why != "" && !t.NeedsHumanComment {
-			if last := lastRun(runs, t.Number); last != "" {
-				return api.HeldNeedsHuman, mark(t, why, last, false, true), nil
+			if last, ok := lastWorked(runs, t.Number); ok {
+				return api.HeldNeedsHuman, mark(t, why, last.ID, false, true), nil
 			}
 		}
 		return api.HeldNeedsHuman, nil, nil
@@ -346,11 +351,12 @@ func ticketVerdict(s Snapshot, task TaskFacts, t Ticket, runs []RunView, damaged
 		return api.HeldGoalNotApproved, nil, nil
 	}
 	// Claim time checks (record 0003 "Labels", record 0001 "Tasks"): the
-	// dependencies and the acceptance manifest must be in staging. The records
-	// give no held code for "not yet", so it is read_failed (the stricter
-	// existing code).
-	if !t.DepsInStaging.Good() || !t.ManifestInStaging.Good() || !t.DepsInStaging.V || !t.ManifestInStaging.V {
+	// dependencies and the acceptance manifest must be in staging.
+	if !t.DepsInStaging.Good() || !t.ManifestInStaging.Good() {
 		return api.HeldReadFailed, nil, nil
+	}
+	if !t.DepsInStaging.V || !t.ManifestInStaging.V {
+		return api.HeldWaitingDependency, nil, nil
 	}
 	if !hashRE.MatchString(t.BodyHash) {
 		return api.HeldReadFailed, nil, nil
@@ -358,35 +364,49 @@ func ticketVerdict(s Snapshot, task TaskFacts, t Ticket, runs []RunView, damaged
 	if reason := levelVerdict(s.Levels[TaskImplement], task.Task); reason != "" {
 		return reason, nil, nil
 	}
-	// A question nobody answered: the label goes back and nothing starts.
-	if q.Open && q.Answers == 0 {
-		return api.HeldNeedsHuman, PutBackNeedsHuman{
-			Ticket: t.Number, Question: q.Comment, Removal: t.LatestRemoval, Run: q.Run, Attempt: q.Attempt,
-			PostComment: t.LatestRemoval > q.PutBackFor,
-		}, nil
-	}
 	if why, reason := exhausted(t, max); why != "" {
-		last := lastRun(runs, t.Number)
-		if last == "" {
+		last, ok := lastWorked(runs, t.Number)
+		if !ok {
 			return api.HeldReadFailed, nil, nil
 		}
 		// The label is not on (that case returned above). After a removal
 		// the comment is already there, so only the label goes back. The
 		// record says no more about this case.
-		return reason, mark(t, why, last, true, !t.NeedsHumanComment), nil
+		return reason, mark(t, why, last.ID, true, !t.NeedsHumanComment), nil
+	}
+	// A question nobody answered: the label goes back and nothing starts.
+	// Attempts are checked first, so no one is asked to answer when no try is left.
+	if q.Open && len(q.AnswerIDs) == 0 {
+		return api.HeldNeedsHuman, PutBackNeedsHuman{
+			Ticket: t.Number, Question: q.Comment, Removal: t.LatestRemoval, Run: q.Run, Attempt: q.Attempt,
+			PostComment: t.LatestRemoval > q.PutBackFor,
+		}, nil
 	}
 	key, ok := resolveKey(task.Task.Spec.ConcurrencyKey, t.Number)
 	if !ok {
 		return api.HeldReadFailed, nil, nil
 	}
-	own := ""
+	// A held or queued implement run of this ticket is reused. A queued run
+	// with a live handle is a start in progress.
+	own, rows, live := "", 0, false
 	for _, run := range runs {
-		if run.Ticket == t.Number && run.Phase == api.PhaseHeld {
-			if own != "" {
-				return api.HeldReadFailed, nil, nil // two held runs for one ticket
-			}
-			own = run.ID
+		if run.Ticket != t.Number || run.Task != TaskImplement || (run.Phase != api.PhaseHeld && run.Phase != api.PhaseQueued) {
+			continue
 		}
+		rows++
+		own = run.ID
+		if run.Phase == api.PhaseQueued {
+			if !s.Live.Good() {
+				return api.HeldReadFailed, nil, nil
+			}
+			live = s.Live.V[run.ID]
+		}
+	}
+	if rows > 1 {
+		return api.HeldReadFailed, nil, nil
+	}
+	if live {
+		return api.HeldKeyBusy, nil, nil
 	}
 	for _, run := range runs {
 		if run.Key == key && run.ID != own && !run.Phase.IsTerminal() {
@@ -436,10 +456,14 @@ func ticketVerdict(s Snapshot, task TaskFacts, t Ticket, runs []RunView, damaged
 	// the next one: with a limit of 3, counts 0, 1 and 2 start attempts 1, 2
 	// and 3, and a count of 3 or more holds (record 0001: one first try and
 	// two rework rounds).
+	var answers []int64
+	if q.Open {
+		answers = slices.Clone(q.AnswerIDs)
+	}
 	return "", nil, &StartWork{
 		Ticket: t.Number, Goal: t.Goal, Attempt: t.Counts.Attempts.V.N + 1, Task: TaskImplement,
-		RunID: id, FromHeld: own != "", Base: s.Default.V.Commit, BodyHash: t.BodyHash,
-		ConcurrencyKey: key, MaxAttempts: max, TriggerKind: "issueLabeled", TriggerRef: "#" + strconv.Itoa(t.Number),
+		RunID: id, Reuse: own != "", Base: s.Default.V.Commit, BodyHash: t.BodyHash,
+		AnswerIDs: answers, ConcurrencyKey: key, MaxAttempts: max, TriggerKind: "issueLabeled", TriggerRef: "#" + strconv.Itoa(t.Number),
 	}
 }
 
@@ -465,15 +489,42 @@ func exhausted(t Ticket, max int) (why, reason string) {
 	return "", ""
 }
 
-// lastRun is the highest run id of the ticket. Ids sort in time order.
-func lastRun(runs []RunView, ticket int) string {
-	last := ""
+// lastWorked is the implement run of the ticket with the highest id that
+// reached the work stage. Held and queued rows did not. Ids sort in time order.
+func lastWorked(runs []RunView, ticket int) (RunView, bool) {
+	var last RunView
+	found := false
 	for _, run := range runs {
-		if run.Ticket == ticket && run.ID > last {
-			last = run.ID
+		if run.Ticket != ticket || run.Task != TaskImplement || run.Phase == api.PhaseHeld || run.Phase == api.PhaseQueued {
+			continue
+		}
+		if !found || run.ID > last.ID {
+			last, found = run, true
 		}
 	}
-	return last
+	return last, found
+}
+
+// questionValid checks the question state for shape. The answer ids must be
+// comments after the question, in order, with no repeat, at most MaxAnswers.
+func questionValid(q QuestionState) bool {
+	if q.PutBackFor < 0 || len(q.AnswerIDs) > MaxAnswers {
+		return false
+	}
+	if !q.Open {
+		return len(q.AnswerIDs) == 0
+	}
+	if q.Comment < 1 || !api.ValidRunID(q.Run) || q.Attempt < 1 {
+		return false
+	}
+	prev := q.Comment
+	for _, id := range q.AnswerIDs {
+		if id <= prev {
+			return false
+		}
+		prev = id
+	}
+	return true
 }
 
 // levelVerdict returns a held reason, or "" when the level lets work start.

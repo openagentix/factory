@@ -458,9 +458,9 @@ func TestSelectAnswers(t *testing.T) {
 	}
 	got := SelectAnswers(10, "Keep the old endpoint?", c)
 	want := []Answer{
-		{"Keep the old endpoint?", "Yes, for one release."},
-		{"Keep the old endpoint?", "Web answer"},
-		{"Keep the old endpoint?", "marker in the middle <!-- oxf:run id=r_x -->\nstill an answer"},
+		{Question: "Keep the old endpoint?", Answer: "Yes, for one release.", ID: 11},
+		{Question: "Keep the old endpoint?", Answer: "Web answer", ID: 16},
+		{Question: "Keep the old endpoint?", Answer: "marker in the middle <!-- oxf:run id=r_x -->\nstill an answer", ID: 20},
 	}
 	if len(got) != len(want) {
 		t.Fatalf("got %+v", got)

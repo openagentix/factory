@@ -33,7 +33,11 @@ type Criterion struct {
 }
 
 // Answer is a question and the answer that counts for it.
-type Answer struct{ Question, Answer string }
+type Answer struct {
+	Question, Answer string
+	// ID is the id of the comment the answer came from.
+	ID int64
+}
 
 // ReviewPoint is one point of a review of the earlier attempt.
 type ReviewPoint struct{ Severity, Text, File string }
@@ -333,7 +337,7 @@ func SelectAnswers(questionID int64, question string, cands []AnswerCandidate) [
 		if text == "" {
 			continue
 		}
-		out = append(out, Answer{Question: q, Answer: clip(text, MaxAnswerBytes)})
+		out = append(out, Answer{Question: q, Answer: clip(text, MaxAnswerBytes), ID: c.ID})
 	}
 	if len(out) > MaxAnswers {
 		out = out[len(out)-MaxAnswers:]

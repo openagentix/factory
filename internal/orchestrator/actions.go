@@ -31,9 +31,13 @@ type StartWork struct {
 	Attempt int
 	Task    string
 	RunID   string
-	// FromHeld is true when RunID is the id of the ticket's held run, which
-	// the driver moves to working. Otherwise the run is new.
-	FromHeld bool
+	// Reuse is true when RunID is the id of the ticket's held or queued run.
+	// The driver moves that row to working and takes everything but the id
+	// from this action, never from the old row. Otherwise the run is new.
+	Reuse bool
+	// AnswerIDs are the comment ids of the answers the start was decided on,
+	// in order. The driver builds trigger.json from exactly these.
+	AnswerIDs []int64
 	// Base is the full id of the default branch commit the work is built on.
 	Base           string
 	BodyHash       string
@@ -149,13 +153,6 @@ func (a PutBackNeedsHuman) Key() string {
 	return "put_back/" + strconv.Itoa(a.Ticket) + "/" + strconv.FormatInt(a.Removal, 10) + "/" + parts(true, true, a.PostComment)
 }
 func (a PutBackNeedsHuman) Kind() string { return "put_back_needs_human" }
-
-// CancelRun ends a queued run that has no live handle. It uses no attempt and
-// frees the concurrency key.
-type CancelRun struct{ RunID string }
-
-func (a CancelRun) Key() string  { return "cancel/" + a.RunID }
-func (a CancelRun) Kind() string { return "cancel_run" }
 
 // Refusal names a task or trigger kind that this build does not serve.
 type Refusal struct {

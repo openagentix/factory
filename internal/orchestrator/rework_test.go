@@ -3,6 +3,7 @@ package orchestrator
 import (
 	"math/rand"
 	"reflect"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -19,15 +20,30 @@ func actionsOf[T Action](r Result) []T {
 	return out
 }
 
+// questionRun is the run that asked the question.
+var questionRun = RunView{ID: rid, Task: "implement", Ticket: 42, Attempt: 2, Phase: api.PhaseNeedsHuman, Key: "issue-42"}
+
+// withQuestion makes a snapshot for ticket 42 with a question state.
+func withQuestion(q QuestionState, removal int64, mut func(*Ticket), runs ...RunView) Snapshot {
+	tk := goodTicket(42)
+	tk.Question = Ok(q)
+	tk.LatestRemoval = removal
+	tk.CountsResetFor = removal
+	if mut != nil {
+		mut(&tk)
+	}
+	s := good(tk)
+	if runs == nil {
+		runs = []RunView{questionRun}
+	}
+	s.Runs = Ok(RunSet{Runs: runs})
+	return s
+}
+
 // 1. A question that was never answered.
 func TestUnansweredQuestionPutsTheLabelBack(t *testing.T) {
-	q := QuestionState{Open: true, Comment: 900, Run: rid, Attempt: 2, Answers: 0}
-	mk := func(q QuestionState, removal int64) Snapshot {
-		tk := goodTicket(42)
-		tk.Question = Ok(q)
-		tk.LatestRemoval = removal
-		return good(tk)
-	}
+	q := QuestionState{Open: true, Comment: 900, Run: rid, Attempt: 2}
+	mk := func(q QuestionState, removal int64) Snapshot { return withQuestion(q, removal, nil) }
 	t.Run("label removed, no answer, first time", func(t *testing.T) {
 		r := Plan(mk(q, 50))
 		if len(starts(r)) != 0 || heldReason(r, 42) != api.HeldNeedsHuman {
@@ -64,40 +80,148 @@ func TestUnansweredQuestionPutsTheLabelBack(t *testing.T) {
 		}
 	})
 	t.Run("label is on: nothing to put back", func(t *testing.T) {
-		tk := goodTicket(42)
-		tk.Question = Ok(q)
-		tk.NeedsHuman = true
-		r := Plan(good(tk))
+		r := Plan(withQuestion(q, 50, func(t *Ticket) { t.NeedsHuman = true }))
 		if len(actionsOf[PutBackNeedsHuman](r)) != 0 || heldReason(r, 42) != api.HeldNeedsHuman {
 			t.Fatalf("%+v", r)
 		}
 	})
-	t.Run("an answer counts: the ticket starts", func(t *testing.T) {
+	t.Run("an answer counts: the ticket starts with its id", func(t *testing.T) {
 		q2 := q
-		q2.Answers = 1
+		q2.AnswerIDs = []int64{901, 905}
 		r := Plan(mk(q2, 50))
-		if len(starts(r)) != 1 || len(actionsOf[PutBackNeedsHuman](r)) != 0 {
+		ss := starts(r)
+		if len(ss) != 1 || len(actionsOf[PutBackNeedsHuman](r)) != 0 || !reflect.DeepEqual(ss[0].AnswerIDs, []int64{901, 905}) {
 			t.Fatalf("%+v", r)
+		}
+		q2.AnswerIDs[0] = 7 // the start must not share the snapshot's slice
+		if ss[0].AnswerIDs[0] != 901 {
+			t.Fatal("the start shares the snapshot's slice")
 		}
 	})
 	t.Run("no open question", func(t *testing.T) {
-		if len(starts(Plan(mk(QuestionState{}, 50)))) != 1 {
-			t.Fatal("want a start")
+		r := Plan(withQuestion(QuestionState{}, 50, nil, RunView{ID: "r_old", Task: "implement", Ticket: 42, Attempt: 1, Phase: api.PhaseFailed, EndReason: "check_failed"}))
+		if ss := starts(r); len(ss) != 1 || ss[0].AnswerIDs != nil {
+			t.Fatalf("%+v", r)
 		}
 	})
-	for name, st := range map[string]Read[QuestionState]{
-		"unreadable":       Failed[QuestionState]("graphql"),
-		"missing":          {},
-		"negative answers": Ok(QuestionState{Open: true, Comment: 9, Run: rid, Attempt: 1, Answers: -1}),
-		"no comment id":    Ok(QuestionState{Open: true, Run: rid, Attempt: 1}),
-		"bad run":          Ok(QuestionState{Open: true, Comment: 9, Run: "a.b", Attempt: 1}),
-		"no attempt":       Ok(QuestionState{Open: true, Comment: 9, Run: rid}),
+	bad := map[string]Read[QuestionState]{
+		"unreadable":           Failed[QuestionState]("graphql"),
+		"missing":              {},
+		"answer id zero":       Ok(QuestionState{Open: true, Comment: 900, Run: rid, Attempt: 2, AnswerIDs: []int64{0}}),
+		"answer before ask":    Ok(QuestionState{Open: true, Comment: 900, Run: rid, Attempt: 2, AnswerIDs: []int64{899}}),
+		"answers not in order": Ok(QuestionState{Open: true, Comment: 900, Run: rid, Attempt: 2, AnswerIDs: []int64{902, 901}}),
+		"answer twice":         Ok(QuestionState{Open: true, Comment: 900, Run: rid, Attempt: 2, AnswerIDs: []int64{901, 901}}),
+		"too many answers":     Ok(QuestionState{Open: true, Comment: 900, Run: rid, Attempt: 2, AnswerIDs: manyIDs(MaxAnswers + 1)}),
+		"answers, not open":    Ok(QuestionState{AnswerIDs: []int64{901}}),
+		"no comment id":        Ok(QuestionState{Open: true, Run: rid, Attempt: 2}),
+		"bad run":              Ok(QuestionState{Open: true, Comment: 9, Run: "a.b", Attempt: 2}),
+		"no attempt":           Ok(QuestionState{Open: true, Comment: 9, Run: rid}),
+		"negative put back":    Ok(QuestionState{Open: true, Comment: 900, Run: rid, Attempt: 2, PutBackFor: -1}),
+		"another run":          Ok(QuestionState{Open: true, Comment: 900, Run: "r_other", Attempt: 2}),
+		"another attempt":      Ok(QuestionState{Open: true, Comment: 900, Run: rid, Attempt: 1}),
+	}
+	for name, st := range bad {
+		t.Run(name, func(t *testing.T) {
+			s := withQuestion(QuestionState{}, 0, func(tk *Ticket) { tk.Question = st })
+			s.Runs = Ok(RunSet{Runs: []RunView{questionRun}})
+			r := Plan(s)
+			if len(starts(r)) != 0 || heldReason(r, 42) != api.HeldReadFailed || len(actionsOf[PutBackNeedsHuman](r)) != 0 {
+				t.Fatalf("%+v", r)
+			}
+		})
+	}
+	t.Run("the run did not end with the needs-human ending", func(t *testing.T) {
+		run := questionRun
+		run.Phase = api.PhaseFailed
+		run.EndReason = "check_failed"
+		r := Plan(withQuestion(q, 50, nil, run))
+		if len(starts(r)) != 0 || len(actionsOf[PutBackNeedsHuman](r)) != 0 || heldReason(r, 42) != api.HeldReadFailed {
+			t.Fatalf("%+v", r)
+		}
+	})
+	t.Run("a later run exists", func(t *testing.T) {
+		later := RunView{ID: "r_zzzz", Task: "implement", Ticket: 42, Attempt: 3, Phase: api.PhaseFailed, EndReason: "check_failed"}
+		r := Plan(withQuestion(q, 50, nil, questionRun, later))
+		if len(starts(r)) != 0 || len(actionsOf[PutBackNeedsHuman](r)) != 0 || heldReason(r, 42) != api.HeldReadFailed {
+			t.Fatalf("%+v", r)
+		}
+	})
+	t.Run("a held row is not a run that worked", func(t *testing.T) {
+		held := RunView{ID: "r_zzzz", Task: "implement", Ticket: 42, Phase: api.PhaseHeld, HeldReason: api.HeldNeedsHuman}
+		r := Plan(withQuestion(q, 50, nil, questionRun, held))
+		if len(actionsOf[PutBackNeedsHuman](r)) != 1 {
+			t.Fatalf("%+v", r)
+		}
+	})
+	t.Run("no attempt left: the attempts path, not the put-back", func(t *testing.T) {
+		r := Plan(withQuestion(q, 50, func(tk *Ticket) {
+			tk.Counts.Attempts = Ok(Count{N: 3})
+		}))
+		if len(actionsOf[PutBackNeedsHuman](r)) != 0 {
+			t.Fatalf("put back with no attempt left: %+v", r.Actions)
+		}
+		m := actionsOf[MarkNeedsHuman](r)
+		if len(m) != 1 || m[0].Why != WhyAttempts || !m[0].AddLabel {
+			t.Fatalf("%+v", r.Actions)
+		}
+	})
+}
+
+func manyIDs(n int) []int64 {
+	var out []int64
+	for i := 0; i < n; i++ {
+		out = append(out, int64(1000+i))
+	}
+	return out
+}
+
+// 2 and 7. A removal whose counts were not reset yet, and bad ids.
+func TestRemovalNotResetYet(t *testing.T) {
+	counts := func(tk *Ticket) {
+		tk.Counts = TicketCounts{Attempts: Ok(Count{}), CutOffs: Ok(Count{N: 3}), ClaimLost: Ok(Count{N: 3})}
+	}
+	last := RunView{ID: "r_last", Task: "implement", Ticket: 42, Attempt: 1, Phase: api.PhaseFailed, EndReason: "cut_off"}
+	mk := func(removal, reset int64, mut func(*Ticket)) Snapshot {
+		return withQuestion(QuestionState{}, 0, func(tk *Ticket) {
+			counts(tk)
+			tk.LatestRemoval, tk.CountsResetFor = removal, reset
+			if mut != nil {
+				mut(tk)
+			}
+		}, last)
+	}
+	t.Run("removal newer than the reset", func(t *testing.T) {
+		r := Plan(mk(50, 40, nil))
+		if len(starts(r)) != 0 || len(actionsOf[MarkNeedsHuman](r)) != 0 || heldReason(r, 42) != api.HeldReadFailed {
+			t.Fatalf("%+v", r)
+		}
+	})
+	t.Run("removal newer than the reset, counts fine", func(t *testing.T) {
+		r := Plan(mk(50, 40, func(tk *Ticket) { tk.Counts.CutOffs, tk.Counts.ClaimLost = Ok(Count{}), Ok(Count{}) }))
+		if len(starts(r)) != 0 || heldReason(r, 42) != api.HeldReadFailed {
+			t.Fatalf("%+v", r)
+		}
+	})
+	t.Run("reset caught up: the limit applies", func(t *testing.T) {
+		r := Plan(mk(50, 50, nil))
+		m := actionsOf[MarkNeedsHuman](r)
+		if len(m) != 1 || m[0].Why != WhyCutOffs || heldReason(r, 42) != api.HeldTooManyCutOffs {
+			t.Fatalf("%+v", r)
+		}
+	})
+	t.Run("label on and removal not reset", func(t *testing.T) {
+		r := Plan(mk(50, 40, func(tk *Ticket) { tk.NeedsHuman = true }))
+		if len(starts(r)) != 0 || len(actionsOf[MarkNeedsHuman](r)) != 0 {
+			t.Fatalf("%+v", r)
+		}
+	})
+	for name, mut := range map[string]func(*Ticket){
+		"negative removal": func(tk *Ticket) { tk.LatestRemoval, tk.CountsResetFor = -1, -1 },
+		"negative reset":   func(tk *Ticket) { tk.CountsResetFor = -1 },
 	} {
 		t.Run(name, func(t *testing.T) {
-			tk := goodTicket(42)
-			tk.Question = st
-			r := Plan(good(tk))
-			if len(starts(r)) != 0 || heldReason(r, 42) != api.HeldReadFailed {
+			r := Plan(mk(0, 0, mut))
+			if len(starts(r)) != 0 || heldReason(r, 42) != api.HeldReadFailed || len(actionsOf[MarkNeedsHuman](r)) != 0 {
 				t.Fatalf("%+v", r)
 			}
 		})
@@ -123,6 +247,25 @@ func TestDependenciesAndManifest(t *testing.T) {
 	for name, mut := range map[string]func(*Ticket){
 		"dependencies not met":    func(t *Ticket) { t.DepsInStaging = Ok(false) },
 		"manifest not in staging": func(t *Ticket) { t.ManifestInStaging = Ok(false) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			tk := goodTicket(42)
+			mut(&tk)
+			r := Plan(good(tk))
+			if len(starts(r)) != 0 || heldReason(r, 42) != api.HeldWaitingDependency {
+				t.Fatalf("%+v", r)
+			}
+		})
+	}
+	t.Run("one unreadable and one not met is unreadable", func(t *testing.T) {
+		tk := goodTicket(42)
+		tk.DepsInStaging = Ok(false)
+		tk.ManifestInStaging = Failed[bool]("x")
+		if r := Plan(good(tk)); heldReason(r, 42) != api.HeldReadFailed {
+			t.Fatalf("%+v", r)
+		}
+	})
+	for name, mut := range map[string]func(*Ticket){
 		"dependencies unreadable": func(t *Ticket) { t.DepsInStaging = Failed[bool]("x") },
 		"manifest unreadable":     func(t *Ticket) { t.ManifestInStaging = Failed[bool]("x") },
 		"dependencies missing":    func(t *Ticket) { t.DepsInStaging = Read[bool]{} },
@@ -194,7 +337,7 @@ func TestInvalidRunViewsDamageTheSnapshot(t *testing.T) {
 			}
 			for _, a := range r.Actions {
 				switch a.(type) {
-				case ResumeRun, FailRun, CutOffRun, CancelRun, ReleaseClaim:
+				case ResumeRun, FailRun, CutOffRun, ReleaseClaim:
 					t.Fatalf("acted on a damaged run list: %v", a.Key())
 				}
 			}
@@ -243,11 +386,11 @@ func TestMarkNeedsHumanKey(t *testing.T) {
 		t.Fatalf("%+v %s", commentOnly, commentOnly.Key())
 	}
 	// A person removed the label. The comment is already there: label only.
-	back := exhaust(func(t *Ticket) { t.NeedsHumanComment = true; t.LatestRemoval = 77 })
+	back := exhaust(func(t *Ticket) { t.NeedsHumanComment = true; t.LatestRemoval = 77; t.CountsResetFor = 77 })
 	if !back.AddLabel || back.PostComment || back.Key() != "needs_human/42/77/attempts/label" {
 		t.Fatalf("%+v %s", back, back.Key())
 	}
-	again := exhaust(func(t *Ticket) { t.NeedsHumanComment = true; t.LatestRemoval = 90 })
+	again := exhaust(func(t *Ticket) { t.NeedsHumanComment = true; t.LatestRemoval = 90; t.CountsResetFor = 90 })
 	if again.Key() == back.Key() {
 		t.Fatal("a later removal must be a new key")
 	}
@@ -297,36 +440,88 @@ func TestLimitBelowOneNeverPostsUsedAllAttempts(t *testing.T) {
 	}
 }
 
-// 9. A stranded queued run.
-func TestQueuedRunWithoutHandleIsCancelled(t *testing.T) {
-	q := RunView{ID: "r_q", Task: "implement", Ticket: 5, Phase: api.PhaseQueued, Key: "issue-5"}
-	if !api.CanTransition(api.PhaseQueued, api.PhaseCancelled) {
-		t.Fatal("queued cannot go to cancelled")
+// Queued runs lost no work (record 0003): Plan never cancels one and a queued
+// run never makes the machine busy.
+func TestQueuedRuns(t *testing.T) {
+	queued := func(id, task string, ticket int) RunView {
+		return RunView{ID: id, Task: task, Ticket: ticket, Phase: api.PhaseQueued, Key: "issue-" + strconv.Itoa(ticket)}
+	}
+	noCancel := func(t *testing.T, r Result) {
+		t.Helper()
+		for _, a := range r.Actions {
+			if a.Kind() == "cancel_run" {
+				t.Fatalf("a queued run was cancelled: %v", a.Key())
+			}
+		}
+	}
+	snap := func(live Read[map[string]bool], runs ...RunView) Snapshot {
+		s := good()
+		s.Runs = Ok(RunSet{Runs: runs})
+		s.Live = live
+		return s
 	}
 	for _, start := range []bool{true, false} {
-		s := good()
-		s.Start = start
-		s.Runs = Ok(RunSet{Runs: []RunView{q}})
-		s.Live = Ok(map[string]bool{})
+		t.Run("no handle: the row is reused", func(t *testing.T) {
+			s := snap(Ok(map[string]bool{}), queued("r_q", "implement", 42))
+			s.Start = start
+			r := Plan(s)
+			noCancel(t, r)
+			ss := starts(r)
+			if len(ss) != 1 || ss[0].RunID != "r_q" || !ss[0].Reuse || ss[0].Base != c40 || ss[0].BodyHash != h64 || ss[0].Attempt != 1 {
+				t.Fatalf("%+v", r)
+			}
+		})
+	}
+	t.Run("a stale row is not trusted", func(t *testing.T) {
+		old := queued("r_q", "implement", 42)
+		old.Attempt = 9
+		r := Plan(snap(Ok(map[string]bool{}), old))
+		if ss := starts(r); len(ss) != 1 || ss[0].Attempt != 1 || ss[0].Base != c40 {
+			t.Fatalf("%+v", r)
+		}
+	})
+	t.Run("with a handle: no second start", func(t *testing.T) {
+		r := Plan(snap(Ok(map[string]bool{"r_q": true}), queued("r_q", "implement", 42)))
+		noCancel(t, r)
+		if len(starts(r)) != 0 || heldReason(r, 42) != api.HeldKeyBusy {
+			t.Fatalf("%+v", r)
+		}
+	})
+	t.Run("handles unknown", func(t *testing.T) {
+		r := Plan(snap(Failed[map[string]bool]("x"), queued("r_q", "implement", 42)))
+		noCancel(t, r)
+		if len(starts(r)) != 0 || heldReason(r, 42) != api.HeldReadFailed {
+			t.Fatalf("%+v", r)
+		}
+	})
+	t.Run("never busy", func(t *testing.T) {
+		s := snap(Ok(map[string]bool{"r_q": true}), queued("r_q", "implement", 7))
+		s.Tickets = Ok([]Ticket{goodTicket(43)})
 		r := Plan(s)
-		c := actionsOf[CancelRun](r)
-		if len(c) != 1 || c[0].RunID != "r_q" || c[0].Key() != "cancel/r_q" {
-			t.Fatalf("start=%v: %+v", start, r.Actions)
+		noCancel(t, r)
+		if len(starts(r)) != 1 {
+			t.Fatalf("%+v", r)
 		}
-		if len(starts(r)) != 0 {
-			t.Fatal("must not start in the same cycle")
+	})
+	t.Run("other tasks are ignored", func(t *testing.T) {
+		other := queued("r_q", "review", 42)
+		other.Key = "review-42"
+		r := Plan(snap(Ok(map[string]bool{}), other))
+		noCancel(t, r)
+		ss := starts(r)
+		if len(ss) != 1 || ss[0].Reuse || ss[0].RunID != rid {
+			t.Fatalf("%+v", r)
 		}
-	}
-	s := good()
-	s.Runs = Ok(RunSet{Runs: []RunView{q}})
-	s.Live = Ok(map[string]bool{"r_q": true})
-	if len(actionsOf[CancelRun](Plan(s))) != 0 {
-		t.Fatal("a queued run with a live handle must be left alone")
-	}
-	s.Live = Failed[map[string]bool]("x")
-	if len(actionsOf[CancelRun](Plan(s))) != 0 {
-		t.Fatal("live unknown: no action")
-	}
+	})
+	t.Run("two reusable rows", func(t *testing.T) {
+		held := RunView{ID: "r_h", Task: "implement", Ticket: 42, Phase: api.PhaseHeld, HeldReason: api.HeldCap}
+		for _, rows := range [][]RunView{{queued("r_q", "implement", 42), held}, {queued("r_q1", "implement", 42), queued("r_q2", "implement", 42)}} {
+			r := Plan(snap(Ok(map[string]bool{}), rows...))
+			if len(starts(r)) != 0 || heldReason(r, 42) != api.HeldReadFailed {
+				t.Fatalf("%+v", r)
+			}
+		}
+	})
 }
 
 // 12. Whole results are the same for every order of the same facts.
@@ -424,5 +619,20 @@ func TestEveryReasonIsAStoredReason(t *testing.T) {
 	}
 	if api.ValidHeldReason("bogus") || api.ValidHeldReason("") {
 		t.Error("the check itself accepts nonsense")
+	}
+}
+
+// 5. A hold is written only for a readable, valid, undamaged run list.
+func TestNoHoldWithDamagedRunList(t *testing.T) {
+	for name, rs := range map[string]RunSet{
+		"damaged ids":  {Damaged: []string{"r_bad"}},
+		"invalid view": {Runs: []RunView{{ID: "r_a", Task: "implement", Ticket: 1}}},
+	} {
+		s := good()
+		s.Runs = Ok(rs)
+		r := Plan(s)
+		if len(actionsOf[Hold](r)) != 0 || heldReason(r, 42) != api.HeldReadFailed {
+			t.Fatalf("%s: %+v", name, r)
+		}
 	}
 }

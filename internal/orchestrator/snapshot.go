@@ -195,6 +195,9 @@ type Ticket struct {
 	// ManifestInStaging says that the acceptance manifest of the goal is in
 	// staging (with or without a check for every criterion).
 	ManifestInStaging Read[bool]
+	// CountsResetFor is the id of the latest removal that the cut-off and
+	// lost claim counts were reset for. 0 means none.
+	CountsResetFor int64
 	// LatestRemoval is the host's id of the latest removal of
 	// factory:needs-human by a trusted person or the factory. 0 means none.
 	LatestRemoval int64
@@ -211,8 +214,9 @@ type QuestionState struct {
 	Comment int64
 	Run     string
 	Attempt int
-	// Answers is how many answers count (see SelectAnswers).
-	Answers int
+	// AnswerIDs are the comment ids of the answers that count (see
+	// SelectAnswers), in order, at most MaxAnswers. None means no answer.
+	AnswerIDs []int64
 	// PutBackFor is the id of the latest label removal that already has a
 	// "No answer was found" comment. 0 means none.
 	PutBackFor int64

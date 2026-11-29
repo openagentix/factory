@@ -167,7 +167,9 @@ type Ticket struct {
 	Goal int
 	// Open is true while the issue is open.
 	Open bool
-	// Ready is true while the ready label is on the issue.
+	// Ready is the effective state of the ready label by the rule of record
+	// 0003, not whether the label is on the issue: an add or a removal by
+	// anyone who is not a trusted person or the factory changes nothing.
 	Ready bool
 	// BodyHash is the SHA-256 of the ticket text as the caller read it, in
 	// lower case hex. The caller says what it covers. The driver compares it

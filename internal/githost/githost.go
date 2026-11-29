@@ -339,9 +339,10 @@ type LabelActorInfo struct {
 }
 
 // PRSpec asks for a pull request. A pull request from an agent branch goes
-// into the staging branch and is a draft. The staging pull request, from the
-// staging branch into the default branch, is not a draft, because the accept
-// action must be able to merge it.
+// into the staging branch or into the default branch (the first version on a
+// real repository, record 0003) and is always a draft. The staging pull
+// request, from the staging branch into the default branch, is not a draft,
+// because the accept action must be able to merge it.
 type PRSpec struct {
 	Head, Base, Title, Body string
 }
@@ -480,7 +481,8 @@ type Proposer interface {
 	LabelActor(ctx context.Context, number int, label string) (LabelActorInfo, error)
 	// ListAgentPullRequests lists the pull requests that the factory's own
 	// user opened from a branch under BranchPrefix of this repository into
-	// the staging branch, in the given state, oldest number first. The state
+	// the staging branch or into the default branch (PullRequest.Base says
+	// which), in the given state, oldest number first. The state
 	// is PROpen, PRClosed (closed and not merged) or PRMerged; any other value
 	// is refused. A label is not needed and not trusted.
 	//

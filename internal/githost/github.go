@@ -1177,52 +1177,74 @@ func (g *GitHub) ListAgentPullRequests(ctx context.Context, state PRState) ([]Pu
 	if err != nil {
 		return nil, err
 	}
+	def, err := g.defaultBranch(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if err := checkStagingPush(def); err != nil {
+		return nil, err
+	}
 	var out []PullRequest
 	seen := map[int]bool{}
-	readErr := g.getAll(ctx, g.path("/pulls"), url.Values{"state": {q}, "base": {StagingBranch}, "sort": {"created"}, "direction": {"asc"}},
-		func(raw json.RawMessage) error {
-			var p ghPR
-			if err := json.Unmarshal(raw, &p); err != nil {
-				return errors.New("githost: bad pull request JSON")
-			}
-			// The filters above are a request, not a promise. Check every item.
-			if p.Number <= 0 || seen[p.Number] || !isFactoryLogin(p.User.Login, factory) || !isAgentBranch(p.Head.Ref) ||
-				p.Base.Ref != StagingBranch {
-				return nil
-			}
-			// A null head repository is a deleted fork. The head repository of
-			// one of our own pull requests is this repository, which exists
-			// while we read it, so it is never null. Skipping cannot hide one.
-			if p.Head.Repo == nil {
-				return nil
-			}
-			// Decide by the name, never by the fork flag alone. The flag says
-			// "a fork of some other repository": a repository that is itself a
-			// fork has it on every pull request of its own.
-			if !g.sameRepo(p.Head.Repo.FullName) {
-				if p.Head.Repo.Fork {
-					return nil // a real fork, with another name
+	var firstTrunc *TruncatedError
+	// Two queries, one per base, so a busy repository is not read whole. The
+	// agent branch of the factory may go into the staging branch or into the
+	// default branch (record 0003).
+	for _, base := range []string{StagingBranch, def} {
+		readErr := g.getAll(ctx, g.path("/pulls"), url.Values{"state": {q}, "base": {base}, "sort": {"created"}, "direction": {"asc"}},
+			func(raw json.RawMessage) error {
+				var p ghPR
+				if err := json.Unmarshal(raw, &p); err != nil {
+					return errors.New("githost: bad pull request JSON")
 				}
-				// Not a fork and another name: the repository moved (the host
-				// answered the old path with a redirect, or the name changed).
-				// Skipping it would count zero. Fail the whole call.
-				return movedError("pull request "+strconv.Itoa(p.Number), p.Head.Repo.FullName)
-			}
-			v := p.view()
-			if v.State != state {
+				// The filters above are a request, not a promise. Check every item.
+				if p.Number <= 0 || seen[p.Number] || !isFactoryLogin(p.User.Login, factory) || !isAgentBranch(p.Head.Ref) ||
+					p.Base.Ref != base {
+					return nil
+				}
+				// A null head repository is a deleted fork. The head repository of
+				// one of our own pull requests is this repository, which exists
+				// while we read it, so it is never null. Skipping cannot hide one.
+				if p.Head.Repo == nil {
+					return nil
+				}
+				// Decide by the name, never by the fork flag alone. The flag says
+				// "a fork of some other repository": a repository that is itself a
+				// fork has it on every pull request of its own.
+				if !g.sameRepo(p.Head.Repo.FullName) {
+					if p.Head.Repo.Fork {
+						return nil // a real fork, with another name
+					}
+					// Not a fork and another name: the repository moved (the host
+					// answered the old path with a redirect, or the name changed).
+					// Skipping it would count zero. Fail the whole call.
+					return movedError("pull request "+strconv.Itoa(p.Number), p.Head.Repo.FullName)
+				}
+				v := p.view()
+				if v.State != state {
+					return nil
+				}
+				seen[p.Number] = true
+				v.Title, v.Body = clip(v.Title, maxListTitle), clip(v.Body, maxListBody)
+				out = append(out, v)
 				return nil
+			})
+		var trunc *TruncatedError
+		switch {
+		case readErr == nil:
+		case errors.As(readErr, &trunc):
+			if firstTrunc == nil {
+				firstTrunc = trunc
 			}
-			seen[p.Number] = true
-			v.Title, v.Body = clip(v.Title, maxListTitle), clip(v.Body, maxListBody)
-			out = append(out, v)
-			return nil
-		})
-	var trunc *TruncatedError
-	if readErr != nil && !errors.As(readErr, &trunc) {
-		return nil, readErr
+		default:
+			return nil, readErr
+		}
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Number < out[j].Number })
-	return out, readErr
+	if firstTrunc != nil {
+		return out, &TruncatedError{Read: len(out), Reason: firstTrunc.Reason}
+	}
+	return out, nil
 }
 
 // realSleep waits d, or until ctx ends.

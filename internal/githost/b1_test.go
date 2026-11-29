@@ -263,6 +263,18 @@ func prJSON(n int, user, head, base, repo string, fork bool, state, mergedAt str
 		`"head":{"ref":%q,"sha":%q,"repo":%s},"base":{"ref":%q},"merged_at":%s}`, n, state, n, user, head, sha1h, r, base, m)
 }
 
+// withRepoRoot answers the read of the repository itself (the default branch
+// is main) and gives every other request to h.
+func withRepoRoot(h http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/repos/demo/demo" {
+			fmt.Fprint(w, `{"default_branch":"main","full_name":"demo/demo"}`)
+			return
+		}
+		h(w, r)
+	}
+}
+
 func TestListAgentPullRequestsDropsWhatIsNotTheFactorys_GitHub(t *testing.T) {
 	ctx := context.Background()
 	const here = "demo/demo"
@@ -271,7 +283,8 @@ func TestListAgentPullRequestsDropsWhatIsNotTheFactorys_GitHub(t *testing.T) {
 		prJSON(3, "FACTORY-BOT", "factory/r3", StagingBranch, here, false, "open", ""), // the host folds case in logins
 		prJSON(4, "mallory", "factory/r4", StagingBranch, here, false, "open", ""),     // someone else's
 		prJSON(5, "factory-bot", "feature/x", StagingBranch, here, false, "open", ""),  // not an agent branch
-		prJSON(6, "factory-bot", "factory/r6", "main", here, false, "open", ""),        // not into staging
+		prJSON(6, "factory-bot", "factory/r6", "main", here, false, "open", ""),        // into the default branch: counts
+		prJSON(18, "factory-bot", "factory/r18", "develop", here, false, "open", ""),   // into another base
 		prJSON(7, "factory-bot", "factory/r7", StagingBranch, "evil/demo", true, "open", ""),
 		prJSON(8, "factory-bot", "factory/r8", StagingBranch, "", false, "open", ""), // head repository deleted
 		prJSON(11, "factory-bot", "factory/", StagingBranch, here, false, "open", ""),
@@ -284,15 +297,15 @@ func TestListAgentPullRequestsDropsWhatIsNotTheFactorys_GitHub(t *testing.T) {
 		prJSON(17, "factory-bot", "factory/r17", StagingBranch, here, false, "closed", ""),
 	}
 	var gotQuery string
-	g, _ := testGH(t, func(w http.ResponseWriter, r *http.Request) {
+	g, _ := testGH(t, withRepoRoot(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/repos/demo/demo/pulls" {
 			w.WriteHeader(404)
 			return
 		}
-		gotQuery = r.URL.RawQuery
+		gotQuery += r.URL.RawQuery + "\n"
 		// The host ignores the filters, as a broken or hostile one might.
 		fmt.Fprint(w, "["+strings.Join(items, ",")+"]")
-	})
+	}))
 	nums := func(st PRState) []int {
 		t.Helper()
 		got, err := g.ListAgentPullRequests(ctx, st)
@@ -306,10 +319,10 @@ func TestListAgentPullRequestsDropsWhatIsNotTheFactorys_GitHub(t *testing.T) {
 		return n
 	}
 	// State "open" must not show closed items even if the host sends them.
-	if got, want := nums(PROpen), []int{3, 9}; !reflect.DeepEqual(got, want) {
+	if got, want := nums(PROpen), []int{3, 6, 9}; !reflect.DeepEqual(got, want) {
 		t.Errorf("open = %v, want %v", got, want)
 	}
-	for _, want := range []string{"state=open", "base=factory-staging"} {
+	for _, want := range []string{"state=open", "base=factory-staging", "base=main"} {
 		if !strings.Contains(gotQuery, want) {
 			t.Errorf("query %q has no %q", gotQuery, want)
 		}
@@ -334,7 +347,7 @@ func TestListAgentPullRequestsBoundsTextAndPages_GitHub(t *testing.T) {
 	ctx := context.Background()
 	var srvURL string
 	big := strings.Repeat("x", 300000)
-	g, srv := testGH(t, func(w http.ResponseWriter, r *http.Request) {
+	g, srv := testGH(t, withRepoRoot(func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get("Authorization") == "" {
 			t.Error("no token on a request")
 		}
@@ -348,7 +361,7 @@ func TestListAgentPullRequestsBoundsTextAndPages_GitHub(t *testing.T) {
 			return
 		}
 		fmt.Fprint(w, "["+item(2)+"]")
-	})
+	}))
 	srvURL = srv.URL
 	got, err := g.ListAgentPullRequests(ctx, PROpen)
 	if err != nil || len(got) != 2 {
@@ -1002,9 +1015,9 @@ func TestOwnPullRequestsCountWhateverTheForkFlagSays_GitHub(t *testing.T) {
 		prJSON(5, "factory-bot", "factory/r5", StagingBranch, "", true, "open", ""),            // head repository deleted: skipped
 		prJSON(6, "factory-bot", "factory/r6", StagingBranch, "other/demo", false, "open", ""), // not a fork, another name: moved
 	}
-	g, _ := testGH(t, func(w http.ResponseWriter, r *http.Request) {
+	g, _ := testGH(t, withRepoRoot(func(w http.ResponseWriter, r *http.Request) {
 		fmt.Fprint(w, "["+strings.Join(items[:5], ",")+"]")
-	})
+	}))
 	got, err := g.ListAgentPullRequests(ctx, PROpen)
 	var nums []int
 	for _, p := range got {
@@ -1013,9 +1026,9 @@ func TestOwnPullRequestsCountWhateverTheForkFlagSays_GitHub(t *testing.T) {
 	if err != nil || !reflect.DeepEqual(nums, []int{1, 2, 3}) {
 		t.Fatalf("got %v %v, want 1 2 3", nums, err)
 	}
-	g, _ = testGH(t, func(w http.ResponseWriter, r *http.Request) {
+	g, _ = testGH(t, withRepoRoot(func(w http.ResponseWriter, r *http.Request) {
 		fmt.Fprint(w, "["+strings.Join(items, ",")+"]")
-	})
+	}))
 	if got, err := g.ListAgentPullRequests(ctx, PROpen); !errors.Is(err, ErrRepositoryMoved) || len(got) != 0 {
 		t.Fatalf("not a fork, other name: %v %v", got, err)
 	}
@@ -1085,5 +1098,32 @@ func TestBaseURLWithAPathPrefix_GitHub(t *testing.T) {
 	g2 := newGitHubClient(t, srv2.URL+"/api/v3", "github.com", newTestClock().Now, false)
 	if got, err := g2.LabelActor(ctx, 7, LabelReady); !errors.Is(err, ErrRepositoryMoved) || got.Known {
 		t.Errorf("no prefix in repository_url: %+v %v", got, err)
+	}
+}
+
+// A cut list of either base is a cut list: the count is unknown.
+func TestListAgentPullRequestsCutOfTheDefaultBaseIsTruncated_GitHub(t *testing.T) {
+	var srvURL string
+	g, srv := testGH(t, withRepoRoot(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("base") == "main" && r.URL.Query().Get("page") == "" {
+			w.Header().Set("Link", `<`+srvURL+`/repos/demo/demo/pulls?page=2&base=main>; rel="next"`)
+			fmt.Fprint(w, "["+prJSON(2, "factory-bot", "factory/r2", "main", "demo/demo", false, "open", "")+"]")
+			return
+		}
+		if r.URL.Query().Get("base") == StagingBranch {
+			fmt.Fprint(w, "["+prJSON(1, "factory-bot", "factory/r1", StagingBranch, "demo/demo", false, "open", "")+"]")
+			return
+		}
+		fmt.Fprint(w, "[]")
+	}))
+	srvURL = srv.URL
+	g.maxPages = 1
+	got, err := g.ListAgentPullRequests(context.Background(), PROpen)
+	var tr *TruncatedError
+	if !errors.As(err, &tr) {
+		t.Fatalf("err = %v, want *TruncatedError", err)
+	}
+	if len(got) != 2 {
+		t.Fatalf("the part read must come back: %+v", got)
 	}
 }

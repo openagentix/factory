@@ -110,21 +110,31 @@ func checkCommit(c string) error {
 	return nil
 }
 
-// checkPRBranches allows an agent branch into the staging branch, and the
-// staging branch into the default branch. Nothing else.
+// checkPRBranches allows three pull requests and nothing else:
+//   - an agent branch into the staging branch, as a draft;
+//   - an agent branch into the default branch, as a draft (the first version on
+//     a real repository, record 0003);
+//   - the staging branch into the default branch.
+//
+// The head of an agent pull request is never the default branch, and never a
+// name that is the default branch in another letter case. A default branch
+// that lies under the agent prefix gets no agent pull request into it.
 func checkPRBranches(head, base, defaultBranch string) error {
 	if checkStagingPush(defaultBranch) != nil {
 		// A pull request into the staging branch would be a pull request
 		// into the default branch, from a branch the gate never judged.
 		return refuse("the default branch is not known or is the staging branch")
 	}
+	agentHead := strings.HasPrefix(head, BranchPrefix) && !asciiEqualFold(head, defaultBranch)
 	switch {
-	case strings.HasPrefix(head, BranchPrefix) && !asciiEqualFold(head, defaultBranch) && base == StagingBranch:
+	case agentHead && base == StagingBranch:
+		return checkBranchName(head)
+	case agentHead && base == defaultBranch && !strings.HasPrefix(defaultBranch, BranchPrefix):
 		return checkBranchName(head)
 	case head == StagingBranch && base == defaultBranch && base != StagingBranch:
 		return nil
 	}
-	return refuse("a pull request must go from %q* into %q, or from %q into the default branch", BranchPrefix, StagingBranch, StagingBranch)
+	return refuse("a pull request must go from %q* into %q or the default branch, or from %q into the default branch", BranchPrefix, StagingBranch, StagingBranch)
 }
 
 func checkLabel(l string) error {

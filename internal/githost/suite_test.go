@@ -317,7 +317,8 @@ func runSuite(t *testing.T, mk func(t *testing.T) *world) {
 				t.Fatalf("an issue is not a pull request: %v", err)
 			}
 			for _, bad := range []PRSpec{
-				{Head: "factory/run-1", Base: w.defaultName, Title: "x"},
+				{Head: "factory/run-1", Base: "develop", Title: "x"},
+				{Head: "feature/x", Base: w.defaultName, Title: "x"},
 				{Head: "feature/x", Base: StagingBranch, Title: "x"},
 				{Head: w.defaultName, Base: StagingBranch, Title: "x"},
 			} {
@@ -512,7 +513,6 @@ func runSuite(t *testing.T, mk func(t *testing.T) *world) {
 			w.seedPR("stranger", "factory/evil", StagingBranch)
 			w.seedPR("writer", "factory/evil", StagingBranch)
 			w.seedPR("factory-bot", w.defaultName, StagingBranch) // not an agent branch
-			w.seedPR("factory-bot", "factory/evil", w.defaultName)
 			forked := w.seedPR("factory-bot", "factory/evil", StagingBranch)
 			w.forkPR(forked)
 			sp, err := w.host.OpenPullRequest(ctx, PRSpec{Head: StagingBranch, Base: w.defaultName, Title: "Staging"})
@@ -549,6 +549,57 @@ func runSuite(t *testing.T, mk func(t *testing.T) *world) {
 				if !reflect.DeepEqual(n, want) {
 					t.Errorf("state %s: %v, want %v", st, n, want)
 				}
+			}
+		}},
+		{"a draft pull request into the default branch", func(t *testing.T, w *world) {
+			must(t, w.host.PushBranch(ctx, w.repoDir, w.c2, "factory/run-1"))
+			pr, err := w.host.OpenPullRequest(ctx, PRSpec{Head: "factory/run-1", Base: w.defaultName, Title: "Into default", Body: "b"})
+			must(t, err)
+			if !pr.Draft || pr.Base != w.defaultName || pr.Head != "factory/run-1" || pr.State != PROpen {
+				t.Fatalf("pull request = %+v, want an open draft into the default branch", pr)
+			}
+			// Opening it again updates the same one.
+			again, err := w.host.OpenPullRequest(ctx, PRSpec{Head: "factory/run-1", Base: w.defaultName, Title: "Into default 2", Body: "b"})
+			must(t, err)
+			if again.Number != pr.Number || !again.Draft {
+				t.Fatalf("second open = %+v, want pull request %d, still a draft", again, pr.Number)
+			}
+			// One into staging as well. Both count, and each says its base.
+			must(t, w.host.PushStaging(ctx, w.repoDir, w.c1))
+			must(t, w.host.PushBranch(ctx, w.repoDir, w.c2, "factory/run-2"))
+			sg, err := w.host.OpenPullRequest(ctx, PRSpec{Head: "factory/run-2", Base: StagingBranch, Title: "Into staging"})
+			must(t, err)
+			got, err := w.host.ListAgentPullRequests(ctx, PROpen)
+			must(t, err)
+			bases := map[int]string{}
+			for _, p := range got {
+				bases[p.Number] = p.Base
+				if !p.Draft {
+					t.Errorf("listed pull request %d is not a draft", p.Number)
+				}
+			}
+			if len(got) != 2 || bases[pr.Number] != w.defaultName || bases[sg.Number] != StagingBranch {
+				t.Fatalf("listed %v, want %d into %s and %d into %s", bases, pr.Number, w.defaultName, sg.Number, StagingBranch)
+			}
+			// Never into any other base, never from the default branch or staging into the default as a factory branch.
+			for _, bad := range []PRSpec{
+				{Head: "factory/run-1", Base: "Main", Title: "x"},
+				{Head: w.defaultName, Base: w.defaultName, Title: "x"},
+				{Head: "factory/", Base: w.defaultName, Title: "x"},
+			} {
+				if _, err := w.host.OpenPullRequest(ctx, bad); !errors.Is(err, ErrRefused) {
+					t.Errorf("pull request %+v: %v", bad, err)
+				}
+			}
+			// A pull request by the factory's user into the default branch from a
+			// branch that is not under the prefix does not count.
+			must(t, w.host.PushBranch(ctx, w.repoDir, w.c2, "factory/other"))
+			w.seedPR("factory-bot", w.defaultName, w.defaultName) // not an agent branch
+			w.seedPR("stranger", "factory/other", w.defaultName)  // not the factory's user
+			got, err = w.host.ListAgentPullRequests(ctx, PROpen)
+			must(t, err)
+			if len(got) != 2 {
+				t.Fatalf("listed %d pull requests, want 2: %+v", len(got), got)
 			}
 		}},
 		{"commit status", func(t *testing.T, w *world) {

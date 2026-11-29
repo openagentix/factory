@@ -59,7 +59,7 @@ func TestCheckPRBranches(t *testing.T) {
 	}{
 		{"factory/r1", "factory-staging", false},
 		{"factory-staging", "main", false},
-		{"factory/r1", "main", true},
+		{"factory/r1", "main", false}, // the first version: a draft into the default branch
 		{"main", "factory-staging", true},
 		{"feature/x", "factory-staging", true},
 		{"factory-staging", "factory-staging", true},
@@ -69,6 +69,32 @@ func TestCheckPRBranches(t *testing.T) {
 		err := checkPRBranches(tc.head, tc.base, "main")
 		if (err != nil) != tc.wantErr {
 			t.Errorf("checkPRBranches(%q,%q) = %v, wantErr %v", tc.head, tc.base, err, tc.wantErr)
+		}
+	}
+}
+
+func TestCheckPRBranchesIntoTheDefaultBranch(t *testing.T) {
+	tests := []struct {
+		head, base, def string
+		wantErr         bool
+	}{
+		{"factory/r1", "main", "main", false},
+		{"factory/r1", "Main", "main", true},    // another branch on a host that is case sensitive
+		{"factory/r1", "develop", "main", true}, // never any other base
+		{"factory/r1", "main", "develop", true}, // base is not the default
+		{"main", "main", "main", true},
+		{"factory/main", "main", "factory/main", true},   // head is the default branch
+		{"factory/Main", "main", "factory/main", true},   // head shadows the default branch
+		{"factory/r1", "factory/x", "factory/x", true},   // a default branch under the agent prefix
+		{"factory/r1", "factory-staging", "main", false}, // the old rule stays
+		{"factory/r1", "main", "factory-staging", true},  // default is the staging branch
+		{"factory-staging", "main", "main", false},
+		{"factory/", "main", "main", true},
+	}
+	for _, tc := range tests {
+		err := checkPRBranches(tc.head, tc.base, tc.def)
+		if (err != nil) != tc.wantErr || (err != nil && !errors.Is(err, ErrRefused)) {
+			t.Errorf("checkPRBranches(%q,%q, default %q) = %v, wantErr %v", tc.head, tc.base, tc.def, err, tc.wantErr)
 		}
 	}
 }

@@ -1028,7 +1028,7 @@ func (f *Fake) ListAgentPullRequests(_ context.Context, state PRState) ([]PullRe
 	var out []PullRequest
 	for _, it := range f.items {
 		p := it.pr
-		if p == nil || p.state != state || !isFactoryLogin(it.Author, f.factoryLogin) || p.base != StagingBranch ||
+		if p == nil || p.state != state || !isFactoryLogin(it.Author, f.factoryLogin) || (p.base != StagingBranch && p.base != f.defaultBranch) ||
 			!isAgentBranch(p.head) {
 			continue
 		}

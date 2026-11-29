@@ -63,6 +63,8 @@ func fakeCommits() (string, string) {
 
 func TestFakeSuite(t *testing.T) { runSuite(t, newFakeWorld) }
 
+func TestFakeOpenPR(t *testing.T) { runOpenPRSuite(t, newFakeWorld) }
+
 func TestFakeFacts(t *testing.T) { runFactsSuite(t, newFakeWorld) }
 
 func TestFakeRepositoryFacts(t *testing.T) { runRepoFactsSuite(t, newFakeWorld) }

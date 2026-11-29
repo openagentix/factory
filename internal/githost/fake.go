@@ -790,8 +790,15 @@ func (f *Fake) OpenPullRequest(_ context.Context, spec PRSpec) (PullRequest, err
 	defer f.mu.Unlock()
 	draft := spec.Head != StagingBranch
 	var existing *fakeItem
+	self := Identity{Login: f.self(), ID: f.idFor(f.self())}
 	for _, it := range f.items {
 		if p := it.pr; p != nil && p.state == PROpen && p.head == spec.Head && p.base == spec.Base {
+			// Only the factory's own draft is taken over. Anything else is left
+			// as it is, and the call is refused.
+			own := isFactoryLogin(it.Author, self.Login) && f.idFor(it.Author) == self.ID
+			if !own || (strings.HasPrefix(spec.Head, BranchPrefix) && !p.draft) {
+				return PullRequest{}, refuse("the pull request is not the factory's own draft: it is not changed")
+			}
 			existing = it
 		}
 	}

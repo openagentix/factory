@@ -172,6 +172,8 @@ func newGitHubWorld(t *testing.T) *world {
 
 func TestGitHubSuite(t *testing.T) { runSuite(t, newGitHubWorld) }
 
+func TestGitHubOpenPR(t *testing.T) { runOpenPRSuite(t, newGitHubWorld) }
+
 func TestGitHubFacts(t *testing.T) { runFactsSuite(t, newGitHubWorld) }
 
 func TestGitHubRepositoryFacts(t *testing.T) { runRepoFactsSuite(t, newGitHubWorld) }

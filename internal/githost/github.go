@@ -830,6 +830,7 @@ type ghPR struct {
 	MergedAt *string `json:"merged_at"`
 	User     struct {
 		Login string `json:"login"`
+		ID    int64  `json:"id"`
 	} `json:"user"`
 	Title    string `json:"title"`
 	Body     string `json:"body"`
@@ -885,12 +886,37 @@ func (g *GitHub) checkHead(p ghPR, headRef, commit, def string) error {
 	return nil
 }
 
+// ownDraftCheck makes sure a pull request the host sent is exactly the one
+// asked for and is the factory's own: open, from this repository, with the
+// asked head and base, opened by the client's own account (login and numeric
+// id), and, for an agent branch, a draft. Filters in a request are not a
+// promise, so every item the host sends is checked.
+func (g *GitHub) ownDraftCheck(p ghPR, spec PRSpec, self Identity) error {
+	switch {
+	case p.Number <= 0 || p.State != "open":
+		return refuse("the host sent a pull request that is not an open one")
+	case p.Head.Ref != spec.Head || p.Base.Ref != spec.Base:
+		return refuse("the host sent a pull request with another head or base than asked for")
+	case p.Head.Repo == nil || !g.sameRepo(p.Head.Repo.FullName):
+		return refuse("the pull request does not come from this repository")
+	case p.User.ID <= 0 || p.User.ID != self.ID || !asciiEqualFold(p.User.Login, self.Login):
+		return refuse("the pull request is not the factory's own: it is not changed")
+	case strings.HasPrefix(spec.Head, BranchPrefix) && !p.Draft:
+		return refuse("the pull request is not a draft: it is not changed")
+	}
+	return nil
+}
+
 func (g *GitHub) OpenPullRequest(ctx context.Context, spec PRSpec) (PullRequest, error) {
 	def, err := g.defaultBranch(ctx)
 	if err != nil {
 		return PullRequest{}, err
 	}
 	if err := checkPRBranches(spec.Head, spec.Base, def); err != nil {
+		return PullRequest{}, err
+	}
+	self, err := g.Self(ctx)
+	if err != nil {
 		return PullRequest{}, err
 	}
 	title, body := safeTitle(spec.Title), safeBody(spec.Body)
@@ -907,6 +933,11 @@ func (g *GitHub) OpenPullRequest(ctx context.Context, spec PRSpec) (PullRequest,
 	if err != nil {
 		return PullRequest{}, err
 	}
+	for _, p := range found {
+		if err := g.ownDraftCheck(p, spec, self); err != nil {
+			return PullRequest{}, err
+		}
+	}
 	var out ghPR
 	if len(found) > 0 {
 		_, err = g.call(ctx, g.propose, http.MethodPatch, g.base.String()+g.path("/pulls/"+strconv.Itoa(found[0].Number)),
@@ -916,6 +947,11 @@ func (g *GitHub) OpenPullRequest(ctx context.Context, spec PRSpec) (PullRequest,
 			map[string]any{"title": title, "body": body, "head": spec.Head, "base": spec.Base, "draft": spec.Head != StagingBranch}, &out)
 	}
 	if err != nil {
+		return PullRequest{}, err
+	}
+	// The answer is checked as well. A pull request that was just made and is
+	// not what was asked for is reported, not passed on as success.
+	if err := g.ownDraftCheck(out, spec, self); err != nil {
 		return PullRequest{}, err
 	}
 	return out.view(), nil

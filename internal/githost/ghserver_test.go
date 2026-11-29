@@ -475,7 +475,7 @@ func (s *ghServer) prJSON(it *srvItem) map[string]any {
 	m := map[string]any{
 		"number": it.number, "state": state, "title": it.title, "body": it.body, "draft": it.draft, "merged": it.merged,
 		"html_url": "https://example.invalid/pull/" + strconv.Itoa(it.number),
-		"user":     map[string]any{"login": it.login},
+		"user":     map[string]any{"login": it.login, "id": srvUserID(it.login)},
 		"head": map[string]any{"ref": it.head, "sha": s.git.head(it.head),
 			"repo": map[string]any{"full_name": it.headRepo, "fork": it.headRepo != "demo/demo" || s.isFork}},
 		"base": map[string]any{"ref": it.base},

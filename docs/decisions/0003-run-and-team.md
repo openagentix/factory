@@ -212,6 +212,19 @@ How we will know it works, as of the latest version you can try:
 
 Three states only: Working, Not working yet, Could not confirm. Plain words, never pull request, merge, diff, review, branch or commit. The factory finds the comment by its stored id.
 
+### The first version on a real repository
+
+Decided by the owner on 2026-11-29. The planner, the `acceptance` task, the review, the machine gate and the holding area are not wired to a real repository yet. Until they are, `oxf run --repo` does one thing: a ready ticket leads to one `implement` run, and that run ends in a draft pull request into `factory-staging` with the evidence, or in a comment with a fixed reason. These interim rules apply. Each one ends when the part it stands in for is built.
+
+- **A person may write the ticket.** **(owner)** A ticket is an open sub-issue of an approved goal. Its author must be a trusted person (Part 2), and so must the person who added `factory:ready`. The factory reads no dependency block from such a ticket, so a ticket written by a person has no dependencies. Why: the planner is not built, and this gets a first real run sooner. The cost: a trusted person can start work on a ticket that does not match the goal's lines.
+- **No checks for the acceptance lines yet.** **(owner)** A goal has no acceptance manifest. Every line is "could not confirm". The factory says so in its comment on the goal when it records the approved lines, and in the evidence. Building goes ahead. This is the rule of 0001 for when the `acceptance` attempts are used up, applied from the start.
+- **The work is built on the default branch.** Nothing is in the holding area, so the staging state a worker gets is the commit of the default branch that the cycle fetched.
+- **No review and no gate result.** The evidence shows the gate as `pending`. The pull request stays a draft. Nothing is combined or accepted by the factory. A person reads the pull request and merges it by hand if they want it.
+- **The factory never removes `factory:needs-human`.** Only a trusted person does. So a removal always comes from a person, and it resets the cut-off count as described under Labels.
+- **A run that ends while still working posts nothing.** A cut-off run and a run that ended with `no_process` have no publish steps. A run that ends with `claim_lost` or `goal_not_approved` also posts nothing, as Publish steps says. When a limit is reached, the label and its one comment come in the next cycle.
+- **Public repositories.** **(owner)** They are allowed. Locking a conversation is not built, so the factory cannot keep the promise under Locked conversations. On a public repository `oxf run` starts only when `spec.lockTickets` is `false`, and it says at start that anyone can comment on a ticket and that only comments by trusted persons count. With `lockTickets` on, it refuses to start on a public repository and says why. The cost: people without write access can flood a ticket's comments. The list of comments the factory reads can then be cut short, and a cut list holds the ticket.
+- **By hand, before the first run:** the machine settings, the propose token in the credential store, `.factory/factory.yaml` and `.factory/tasks/implement.yaml` on the default branch, `oxf init`, protection on the default branch, and a `factory-staging` branch made from the default branch. `oxf run` checks what it can and refuses to start when the branch or the configuration is missing.
+
 ## Part 2. A team
 
 ### Trusted logins
@@ -340,3 +353,5 @@ On 2026-11-29 the run record rules of the store were written down, and the Limit
 On 2026-11-29 the Limits gained the configuration loader, the harness set and the evidence facts.
 
 On 2026-11-29 the held reasons gained `machine_busy` and `waiting_dependency`, and the Limits gained the decisions of the run engine.
+
+On 2026-11-29 the owner decided the interim rules for the first version on a real repository: a person may write the ticket, building goes ahead with every acceptance line as could not confirm, and public repositories are allowed with `lockTickets` off.

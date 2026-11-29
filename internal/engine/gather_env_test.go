@@ -28,6 +28,10 @@ spec:
     - { login: factory-bot, id: 9001 }
 `
 
+// taskWorker is the harness the test task names. A test that needs the stub
+// sets it before newEnv and puts it back.
+var taskWorker = "claude-code"
+
 func taskYAML(throttle bool) string {
 	th := ""
 	if throttle {
@@ -39,7 +43,7 @@ metadata: { name: implement }
 spec:
   trigger:
     issueLabeled: { label: "factory:ready" }
-` + th + `  worker: { harness: claude-code }
+` + th + `  worker: { harness: ` + taskWorker + ` }
   prompt: prompts/implement.md
   outputs: { comment: true }
   autonomy: { ceiling: 2 }
@@ -144,6 +148,11 @@ func newEnv(t *testing.T, throttle bool) *env {
 	s := newStore(t)
 	ids := storeLabels(t, s, h)
 	set, err := harness.Adapters([]settings.Harness{{Name: "claude-code", Path: "/a/claude"}}, false, "")
+	demo := false
+	if taskWorker == "stub" {
+		set, err = harness.Adapters(nil, true, "/a/stub")
+		demo = true
+	}
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -153,7 +162,7 @@ func newEnv(t *testing.T, throttle bool) *env {
 	e.fetcher = fakeFetcher{fetched: fakeFetched{name: "main", commit: c2, dir: srcDir, closed: &closed}}
 	e.src = Sources{
 		Repository: "demo/demo", Store: s, Host: h, Mirror: mirror, Fetcher: e.fetcher,
-		Harnesses: set, MachineID: "alice-laptop",
+		Harnesses: set, MachineID: "alice-laptop", Demo: demo,
 		RunIDs: func() (string, error) {
 			n++
 			return "r_0000000000000000000000000" + string(rune('A'+n)), nil

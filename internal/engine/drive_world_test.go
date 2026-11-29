@@ -35,6 +35,15 @@ type driveWorld struct {
 	version func(ctx context.Context, program string) (string, error)
 	// environ is the factory's environment given to the driver.
 	environ []string
+	// host is what the driver talks to. Nil means the fake host.
+	host DriveHost
+	// harnesses, programs, runner, demo and stubScript replace the defaults
+	// of driver() when set.
+	harnesses  *harness.Set
+	programs   map[string]string
+	runner     runner.Runner
+	demo       bool
+	stubScript func(string) (string, error)
 }
 
 type logSink struct {
@@ -56,8 +65,14 @@ func (l *logSink) all() string {
 
 type crashed struct{ step string }
 
-func newDriveWorld(t *testing.T) *driveWorld {
+func newDriveWorld(t *testing.T) *driveWorld { return newDriveWorldFor(t, "claude-code") }
+
+// newDriveWorldFor makes a world whose task names this harness.
+func newDriveWorldFor(t *testing.T, worker string) *driveWorld {
 	t.Helper()
+	old := taskWorker
+	taskWorker = worker
+	defer func() { taskWorker = old }()
 	tw := newTicketWorld(t)
 	f, err := redact.New(driveToken)
 	if err != nil {
@@ -117,7 +132,7 @@ func (w *driveWorld) driver(crashStep string) *Driver {
 	cfg := DriverConfig{
 		Repository: "demo/demo", Store: w.e.s, Host: w.e.h, Repo: w.e.mirror, Fetcher: w.e.fetcher,
 		Harnesses: w.e.src.Harnesses, Programs: map[string]string{"claude-code": "/a/claude"},
-		MachineID: "alice-laptop", Runner: w.fake, DataDir: w.data,
+		MachineID: "alice-laptop", Runner: w.fake, DataDir: w.data, Demo: w.demo, StubScript: w.stubScript,
 		Author: repo.Author{Name: "Factory Bot", Email: "factory@example.invalid"},
 		Filter: w.filter, Log: w.logs.add, Tickets: w.e.src.Tickets, RunIDs: w.e.src.RunIDs,
 		Environ: w.environ, TempRoot: w.temp, ReadVersion: w.version,
@@ -128,6 +143,18 @@ func (w *driveWorld) driver(crashStep string) *Driver {
 				once.Do(func() { panic(crashed{step}) })
 			}
 		}
+	}
+	if w.host != nil {
+		cfg.Host = w.host
+	}
+	if w.harnesses != nil {
+		cfg.Harnesses = w.harnesses
+	}
+	if w.programs != nil {
+		cfg.Programs = w.programs
+	}
+	if w.runner != nil {
+		cfg.Runner = w.runner
 	}
 	d, err := NewDriver(cfg)
 	if err != nil {
@@ -236,4 +263,43 @@ func (w *driveWorld) driverWithHook(hook func(step string)) *Driver {
 	d := w.driver("")
 	d.cfg.Crash = hook
 	return d
+}
+
+// movingHost is a fake host whose default branch head can be moved.
+type movingHost struct {
+	*githost.Fake
+	mu    sync.Mutex
+	moved string
+}
+
+func (h *movingHost) DefaultBranch(ctx context.Context) (githost.DefaultBranchInfo, error) {
+	info, err := h.Fake.DefaultBranch(ctx)
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if err == nil && h.moved != "" {
+		info.Commit = h.moved
+	}
+	return info, err
+}
+
+func (h *movingHost) move(commit string) {
+	h.mu.Lock()
+	h.moved = commit
+	h.mu.Unlock()
+}
+
+// claimIndex is the index of the first claim comment of a ticket.
+func (w *driveWorld) claimIndex(n int) int {
+	w.t.Helper()
+	cs, err := w.e.h.ListComments(context.Background(), n, time.Time{})
+	if err != nil {
+		w.t.Fatal(err)
+	}
+	for i, c := range cs {
+		if c.Claim != nil {
+			return i
+		}
+	}
+	w.t.Fatal("no claim comment")
+	return -1
 }

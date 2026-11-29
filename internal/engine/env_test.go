@@ -59,13 +59,19 @@ func newHost(t *testing.T) *githost.Fake {
 	return h
 }
 
+// storePaths remembers where each test store lives, so a test can read the
+// bytes of the database file.
+var storePaths sync.Map
+
 func newStore(t *testing.T) store.Store {
 	t.Helper()
-	s, err := sqlite.Open(context.Background(), filepath.Join(t.TempDir(), "oxf.db"))
+	path := filepath.Join(t.TempDir(), "oxf.db")
+	s, err := sqlite.Open(context.Background(), path)
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { s.Close() })
+	storePaths.Store(s, path)
 	return s
 }
 

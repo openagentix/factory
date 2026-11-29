@@ -12,6 +12,8 @@ const (
 	SlotPR      = "pr"
 	SlotComment = "comment"
 	SlotLabel   = "label"
+	// SlotNoAnswer is the slot of the "No answer was found" comment.
+	SlotNoAnswer = "noanswer"
 )
 
 // PassPlan is the plan of a run whose verify passed: push the branch, open
@@ -36,11 +38,14 @@ func QuestionPlan() []store.PlannedStep {
 // FailPlanInput says how a failed run ended and where its ticket stands. The
 // counts are the ones the store had before this run ended.
 type FailPlanInput struct {
-	EndReason      string
-	AttemptsBefore int
+	EndReason    string
+	AttemptsUsed int
 	// MaxAttempts is the limit of the task. A limit below 1 is unknown and
 	// reads as already reached.
-	MaxAttempts     int
+	MaxAttempts int
+	// CutOffsBefore and ClaimLostBefore are the store's counts before this
+	// ending is recorded. The run counts in them only after it has ended, so
+	// the plan adds it (+1).
 	CutOffsBefore   int
 	ClaimLostBefore int
 }
@@ -58,7 +63,7 @@ func FailPlan(in FailPlanInput) []store.PlannedStep {
 		atLimit = in.ClaimLostBefore+1 >= MaxCutOffs
 	default:
 		if api.EndReasonUsesAttempt(in.EndReason) {
-			atLimit = in.AttemptsBefore+1 >= in.MaxAttempts
+			atLimit = in.AttemptsUsed >= in.MaxAttempts
 		}
 	}
 	if atLimit {

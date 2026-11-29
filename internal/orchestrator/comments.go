@@ -165,3 +165,13 @@ func QuestionComment(run string, attempt int, slot string, questions []string) (
 	parts = append(parts[:2], block, parts[2])
 	return strings.Join(parts, "\n\n"), nil
 }
+
+// NoAnswerComment is the comment that goes with the label put back on a
+// ticket whose question has no answer (record 0003).
+func NoAnswerComment(run string, attempt int, slot string) (string, error) {
+	p, err := commentParts("No answer was found, so the ticket stays stopped.\n\nAnswer the question in a comment on this ticket, then remove the label `factory:needs-human` again.", run, attempt, slot)
+	if err != nil {
+		return "", err
+	}
+	return strings.Join(p, "\n\n"), nil
+}

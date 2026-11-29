@@ -106,12 +106,56 @@ type MarkNeedsHuman struct {
 	// AddLabel and PostComment say which parts are missing.
 	AddLabel    bool
 	PostComment bool
+	// Removal is the id of the latest removal of the label, or 0.
+	Removal int64
 }
 
+// Key is made of what the action does and of the latest removal of the
+// label. A removal by a person makes the next put-back a new decision.
 func (a MarkNeedsHuman) Key() string {
-	return "needs_human/" + strconv.Itoa(a.Ticket) + "/" + a.Run + "/" + a.Why
+	return "needs_human/" + strconv.Itoa(a.Ticket) + "/" + strconv.FormatInt(a.Removal, 10) + "/" + a.Why + "/" + parts(true, a.AddLabel, a.PostComment)
+}
+
+// parts names what an action does: label, comment or label+comment.
+func parts(_ bool, label, comment bool) string {
+	switch {
+	case label && comment:
+		return "label+comment"
+	case label:
+		return "label"
+	case comment:
+		return "comment"
+	}
+	return "nothing"
 }
 func (a MarkNeedsHuman) Kind() string { return "mark_needs_human" }
+
+// PutBackNeedsHuman puts the label factory:needs-human back on a ticket whose
+// question has no answer, and posts the fixed comment "No answer was found"
+// once for each removal of the label.
+type PutBackNeedsHuman struct {
+	Ticket int
+	// Question is the id of the question comment.
+	Question int64
+	// Removal is the id of the removal this answers.
+	Removal int64
+	// Run and Attempt come from the question, for the comment marker.
+	Run         string
+	Attempt     int
+	PostComment bool
+}
+
+func (a PutBackNeedsHuman) Key() string {
+	return "put_back/" + strconv.Itoa(a.Ticket) + "/" + strconv.FormatInt(a.Removal, 10) + "/" + parts(true, true, a.PostComment)
+}
+func (a PutBackNeedsHuman) Kind() string { return "put_back_needs_human" }
+
+// CancelRun ends a queued run that has no live handle. It uses no attempt and
+// frees the concurrency key.
+type CancelRun struct{ RunID string }
+
+func (a CancelRun) Key() string  { return "cancel/" + a.RunID }
+func (a CancelRun) Kind() string { return "cancel_run" }
 
 // Refusal names a task or trigger kind that this build does not serve.
 type Refusal struct {

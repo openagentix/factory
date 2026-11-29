@@ -230,17 +230,21 @@ func TestPublishPlans(t *testing.T) {
 		in   FailPlanInput
 		want string
 	}{
-		{FailPlanInput{EndReason: "check_failed", AttemptsBefore: 0, MaxAttempts: 3}, "comment:comment"},
-		{FailPlanInput{EndReason: "check_failed", AttemptsBefore: 1, MaxAttempts: 3}, "comment:comment"},
-		{FailPlanInput{EndReason: "check_failed", AttemptsBefore: 2, MaxAttempts: 3}, "comment:comment,label:label"},
-		{FailPlanInput{EndReason: "no_process", AttemptsBefore: 2, MaxAttempts: 3}, "comment:comment,label:label"},
-		{FailPlanInput{EndReason: "claim_lost", AttemptsBefore: 2, MaxAttempts: 3}, "comment:comment"},
+		// AttemptsUsed is the store's count, with this run in it.
+		{FailPlanInput{EndReason: "check_failed", AttemptsUsed: 1, MaxAttempts: 3}, "comment:comment"},
+		{FailPlanInput{EndReason: "check_failed", AttemptsUsed: 2, MaxAttempts: 3}, "comment:comment"},
+		{FailPlanInput{EndReason: "check_failed", AttemptsUsed: 3, MaxAttempts: 3}, "comment:comment,label:label"},
+		{FailPlanInput{EndReason: "check_failed", AttemptsUsed: 4, MaxAttempts: 3}, "comment:comment,label:label"},
+		{FailPlanInput{EndReason: "no_process", AttemptsUsed: 3, MaxAttempts: 3}, "comment:comment,label:label"},
+		{FailPlanInput{EndReason: "no_process", AttemptsUsed: 2, MaxAttempts: 3}, "comment:comment"},
+		{FailPlanInput{EndReason: "claim_lost", AttemptsUsed: 9, MaxAttempts: 3}, "comment:comment"},
 		{FailPlanInput{EndReason: "claim_lost", ClaimLostBefore: 2, MaxAttempts: 3}, "comment:comment,label:label"},
 		{FailPlanInput{EndReason: "cut_off", CutOffsBefore: 2, MaxAttempts: 3}, "comment:comment,label:label"},
 		{FailPlanInput{EndReason: "cut_off", CutOffsBefore: 1, MaxAttempts: 3}, "comment:comment"},
-		{FailPlanInput{EndReason: "goal_not_approved", AttemptsBefore: 9, MaxAttempts: 3}, "comment:comment"},
-		{FailPlanInput{EndReason: "check_failed", AttemptsBefore: 0, MaxAttempts: 0}, "comment:comment,label:label"}, // unknown limit: label (stricter)
-		{FailPlanInput{EndReason: "made_up", AttemptsBefore: 0, MaxAttempts: 3}, "comment:comment"},
+		{FailPlanInput{EndReason: "goal_not_approved", AttemptsUsed: 9, MaxAttempts: 3}, "comment:comment"},
+		{FailPlanInput{EndReason: "check_failed", AttemptsUsed: 1, MaxAttempts: 0}, "comment:comment,label:label"}, // unknown limit: label (stricter)
+		{FailPlanInput{EndReason: "made_up", AttemptsUsed: 1, MaxAttempts: 3}, "comment:comment"},
+		{FailPlanInput{EndReason: "made_up", AttemptsUsed: 3, MaxAttempts: 3}, "comment:comment,label:label"},
 	}
 	for _, c := range cases {
 		if got := steps(FailPlan(c.in)); got != c.want {

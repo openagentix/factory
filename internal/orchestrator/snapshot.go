@@ -188,4 +188,32 @@ type Ticket struct {
 	// this ticket is already posted.
 	NeedsHumanComment bool
 	Counts            TicketCounts
+	// Question is the state of the question the agent asked, if any.
+	Question Read[QuestionState]
+	// DepsInStaging says that every ticket this one depends on is in staging.
+	DepsInStaging Read[bool]
+	// ManifestInStaging says that the acceptance manifest of the goal is in
+	// staging (with or without a check for every criterion).
+	ManifestInStaging Read[bool]
+	// LatestRemoval is the host's id of the latest removal of
+	// factory:needs-human by a trusted person or the factory. 0 means none.
+	LatestRemoval int64
+}
+
+// QuestionState is the state of the question of a run that ended with one
+// (record 0003, "When an agent ends with a question").
+type QuestionState struct {
+	// Open is true when a question comment exists and the ticket has not
+	// started again since.
+	Open bool
+	// Comment is the id of the question comment. Run and Attempt come from
+	// its run marker and the run record.
+	Comment int64
+	Run     string
+	Attempt int
+	// Answers is how many answers count (see SelectAnswers).
+	Answers int
+	// PutBackFor is the id of the latest label removal that already has a
+	// "No answer was found" comment. 0 means none.
+	PutBackFor int64
 }

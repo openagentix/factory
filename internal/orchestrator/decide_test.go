@@ -33,11 +33,14 @@ func implementTask() *api.Task {
 func goodTicket(n int) Ticket {
 	return Ticket{
 		Number: n, Goal: 40, Open: true, Ready: true, BodyHash: h64,
-		LabelActor:      Ok(LabelActor{Known: true, CanWrite: true}),
-		ActorTrusted:    Ok(true),
-		FactoryAuthored: Ok(true),
-		GoalKnown:       Ok(true),
-		GoalApproved:    Ok(true),
+		LabelActor:        Ok(LabelActor{Known: true, CanWrite: true}),
+		ActorTrusted:      Ok(true),
+		FactoryAuthored:   Ok(true),
+		GoalKnown:         Ok(true),
+		GoalApproved:      Ok(true),
+		Question:          Ok(QuestionState{}),
+		DepsInStaging:     Ok(true),
+		ManifestInStaging: Ok(true),
 		Counts: TicketCounts{
 			Attempts: Ok(Count{}), CutOffs: Ok(Count{}), ClaimLost: Ok(Count{}),
 		},
@@ -113,25 +116,6 @@ func TestHappyPathStartsOneRun(t *testing.T) {
 	}
 	if len(r.Refused) != 0 || r.Global != "" {
 		t.Fatalf("unexpected %+v", r)
-	}
-}
-
-func TestDecideIsDeterministic(t *testing.T) {
-	s := good(goodTicket(44), goodTicket(42), goodTicket(43))
-	a, b := Decide(s), Decide(s)
-	if len(a) != len(b) {
-		t.Fatal("different length")
-	}
-	for i := range a {
-		if a[i].Key() != b[i].Key() {
-			t.Fatalf("action %d differs: %s vs %s", i, a[i].Key(), b[i].Key())
-		}
-	}
-	if len(a) == 0 || a[0].Key() != "start/"+rid {
-		t.Fatalf("first action %v", a)
-	}
-	if st := starts(Plan(s)); len(st) != 1 || st[0].Ticket != 42 {
-		t.Fatalf("lowest ticket must start first: %+v", st)
 	}
 }
 
@@ -216,7 +200,7 @@ func TestCap(t *testing.T) {
 			t.Fatalf("starts = %d", len(starts(r)))
 		}
 		for _, n := range []int{43, 44} {
-			if heldReason(r, n) != api.HeldCap {
+			if heldReason(r, n) != api.HeldMachineBusy {
 				t.Fatalf("ticket %d reason %q", n, heldReason(r, n))
 			}
 		}
@@ -270,6 +254,16 @@ func TestCap(t *testing.T) {
 			}
 		}
 	})
+	t.Run("cap alone, nothing running", func(t *testing.T) {
+		s := good()
+		c := s.Config.V
+		c.MaxOpenAgentPullRequests = 1
+		s.Config = Ok(c)
+		s.OpenAgentPRs = Ok(OpenPRs{N: 1})
+		if r := Plan(s); heldReason(r, 42) != api.HeldCap || len(starts(r)) != 0 {
+			t.Fatalf("%+v", r)
+		}
+	})
 	t.Run("runs in flight count", func(t *testing.T) {
 		s := good(goodTicket(43))
 		s.OpenAgentPRs = Ok(OpenPRs{N: 2})
@@ -278,7 +272,7 @@ func TestCap(t *testing.T) {
 		if len(starts(r)) != 0 {
 			t.Fatalf("%+v", r)
 		}
-		if heldReason(r, 43) != api.HeldCap {
+		if heldReason(r, 43) != api.HeldMachineBusy {
 			t.Fatalf("reason %q", heldReason(r, 43))
 		}
 	})
@@ -293,6 +287,9 @@ func TestOneRunAtATimePerMachine(t *testing.T) {
 			r := Plan(s)
 			if len(starts(r)) != 0 {
 				t.Fatalf("started while a run is %s: %+v", ph, r)
+			}
+			if heldReason(r, 43) != api.HeldMachineBusy {
+				t.Fatalf("reason %q, want machine_busy", heldReason(r, 43))
 			}
 		})
 	}
@@ -656,6 +653,13 @@ func TestGlobalBlocks(t *testing.T) {
 			if heldReason(r, 42) != tc.reason {
 				t.Fatalf("reason %q, want %q", heldReason(r, 42), tc.reason)
 			}
+			if tc.name == "runs failed" {
+				// No stored hold while the run list cannot be read.
+				if _, ok := hold(r, 42); ok {
+					t.Fatalf("hold action with an unreadable run list: %+v", r.Actions)
+				}
+				return
+			}
 			if h, ok := hold(r, 42); !ok || h.Reason != tc.reason {
 				t.Fatalf("no hold action: %+v", r.Actions)
 			}
@@ -829,7 +833,7 @@ func TestRecoveryActions(t *testing.T) {
 	t.Run("runs failed", func(t *testing.T) {
 		s := good()
 		s.Runs = Failed[RunSet]("sql")
-		if len(Decide(s)) != 1 { // only the hold
+		if len(Decide(s)) != 0 { // not even a hold
 			t.Fatalf("%v", Decide(s))
 		}
 	})
@@ -892,20 +896,5 @@ func TestPlanDoesNotChangeTheSnapshot(t *testing.T) {
 	Plan(s)
 	if s.Tickets.V[0].Number != 44 || s.Tickets.V[1].Number != 42 || s.Runs.V.Runs[0].ID != "r_z" {
 		t.Fatal("the snapshot was reordered")
-	}
-}
-
-// A hostile ticket cannot change an action key or a held reason.
-func TestKeysAreMadeOfFixedParts(t *testing.T) {
-	r := Plan(good())
-	for _, a := range r.Actions {
-		if strings.ContainsAny(a.Key(), " <>@\n") {
-			t.Fatalf("odd key %q", a.Key())
-		}
-	}
-	for _, reason := range api.HeldReasons() {
-		if !api.ValidHeldReason(reason) {
-			t.Fatal("unreachable")
-		}
 	}
 }

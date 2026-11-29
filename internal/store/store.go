@@ -157,6 +157,148 @@ type Store interface {
 	// changes attempts. It returns how many runs stopped counting.
 	ResetCounts(ctx context.Context, ticket int) (int, error)
 
+	// NoteRemoval gives a number to a removal of factory:needs-human on a
+	// ticket. The host's label event ids are opaque and have no order, so every
+	// comparison of removals uses these numbers instead. The first removal of a
+	// ticket gets 1, the next 2, and so on, only growing. The same event id for
+	// the same ticket returns the number it already has (the time is not
+	// changed). A new event whose time is before the latest noted time of the
+	// ticket fails with ErrRemovalOutOfOrder (an equal time is allowed). The
+	// number is above every number the registry, the count resets and the
+	// ticket actions hold for the ticket, so a hand-deleted row cannot make a
+	// number come back. An event id noted for another ticket fails with
+	// ErrRemovalConflict. A bad ticket, event id or time fails with
+	// ErrBadRemoval. THE CALLER MUST NOTE REMOVALS IN THE ORDER THE HOST LISTS
+	// THEM, oldest first, because the order of the calls is the order of the
+	// numbers.
+	NoteRemoval(ctx context.Context, ticket int, eventID string, at time.Time) (int64, error)
+	// GetRemoval returns the removal with that number, or ErrNotFound.
+	GetRemoval(ctx context.Context, ticket int, seq int64) (Removal, error)
+	// LatestRemoval returns the highest number given for the ticket, or 0 for
+	// none.
+	LatestRemoval(ctx context.Context, ticket int) (int64, error)
+	// ResetCountsFor does what ResetCounts does for the removal with that
+	// number, and records the number, in one transaction. A number that was
+	// never noted for the ticket fails with ErrUnknownRemoval. A number that
+	// is not above the latest one recorded changes nothing and returns
+	// ResetAlready. Otherwise it returns ResetNow with the runs that stopped
+	// counting. Attempts are never touched.
+	ResetCountsFor(ctx context.Context, ticket int, seq int64) (ResetResult, error)
+	// CountsResetFor returns the latest removal number that ResetCountsFor
+	// recorded for the ticket, or 0 when none. A reset by ResetCounts has no
+	// number and does not show here.
+	CountsResetFor(ctx context.Context, ticket int) (int64, error)
+	// CountStartedSince counts the runs of a task that started at or after
+	// since, by the host's time. The number is never lower than the truth. A
+	// run that shows it started (it reached a work phase or has a start time)
+	// but has no host start time is counted, whatever its local time. A damaged
+	// row with a start time column or a work phase is counted too, whatever its
+	// time, and so is a row that EndDamaged ended after it started. The local
+	// clock is never compared with since. A damaged row that EndDamaged has not
+	// ended is named in the second value, and the caller must not start work
+	// while that list is not empty.
+	CountStartedSince(ctx context.Context, task string, since time.Time) (int, []string, error)
+
+	// RecordGoal stores an approved goal: its number, 1 to 3 lines in order,
+	// the id of the label event that approved it and the host time of that
+	// event. Only Number, Lines, EventID and EventAt are read. Each line must
+	// pass api.ValidGoalLine. The lines are never rewritten. The same goal
+	// again with the same lines changes nothing: the result says Created
+	// false and holds the stored Approved state, so a caller cannot take it
+	// for "approved now". The same goal with other lines fails with
+	// ErrGoalConflict. A bad call fails with ErrBadGoal. Neither error holds
+	// the text of a line. An event id that is stored as a refusal fails with
+	// ErrGoalConflict.
+	RecordGoal(ctx context.Context, g Goal) (RecordResult, error)
+	// GetGoal returns the goal by number, or ErrNotFound. It never returns an
+	// empty goal without an error. A goal row that does not read fine, or whose
+	// approved value is not 0 or 1, is an ErrDamaged error. The read check of
+	// the lines is looser than the write check, so old rows still read.
+	GetGoal(ctx context.Context, number int) (Goal, error)
+	// UnapproveGoal marks a stored goal as not approved. The lines stay. It is
+	// logged when the flag changes. An unknown goal fails with ErrNotFound.
+	UnapproveGoal(ctx context.Context, number int) error
+	// ReapproveGoal approves a stored goal again after it was not approved. The
+	// lines must equal the recorded ones exactly, or the call fails with
+	// ErrGoalConflict. The new label event is added to the goal's events. The
+	// same event id again is a no-op, and changes nothing even if the goal was
+	// not approved since, and the result says Changed false with the stored
+	// Approved state. A new event whose time is before the latest approving
+	// event of the goal fails with ErrGoalOutOfOrder. An equal time is allowed.
+	// An event id that is a refusal, or an approval of another goal, fails with
+	// ErrGoalConflict.
+	ReapproveGoal(ctx context.Context, number int, lines []string, eventID string, at time.Time) (ApproveResult, error)
+	// SetGoalEcho records the id of the echo comment of a goal, once. The id
+	// must be above 0. The same id again is a no-op. Another id fails with
+	// ErrGoalConflict.
+	SetGoalEcho(ctx context.Context, number int, comment int64) error
+	// RecordGoalRefusal records that an add of the approval label was
+	// refused, keyed by the label event id. A second record of the same event
+	// with the same goal and reason returns false and changes nothing. Another
+	// goal or reason for the event fails with ErrGoalConflict. So does an
+	// event id that approved a goal: one label event is not both. The goal
+	// need not be stored.
+	RecordGoalRefusal(ctx context.Context, r GoalRefusal) (bool, error)
+	// SetGoalRefusalComment records the id of the fixed comment for a refusal,
+	// once, as SetGoalEcho does. An unknown event fails with ErrNotFound.
+	SetGoalRefusalComment(ctx context.Context, eventID string, comment int64) error
+	// GetGoalRefusal returns the refusal of a label event, or ErrNotFound.
+	GetGoalRefusal(ctx context.Context, eventID string) (GoalRefusal, error)
+
+	// PlanTicketAction stores a factory action on a ticket, planned. The
+	// removal is a number from NoteRemoval for this ticket. It may be 0 only
+	// for a kind that is not tied to a removal (see KindNeedsRemoval). The same
+	// key with the same ticket, kind and removal is a no-op, done or not.
+	// Another ticket, kind or removal fails with ErrActionConflict. A bad call,
+	// or a removal number that was not noted for the ticket, fails with
+	// ErrBadAction.
+	PlanTicketAction(ctx context.Context, p TicketActionPlan) error
+	// MarkTicketActionDone records the host reference of a planned action: a
+	// comment id or a label name. An empty or bad reference fails with
+	// ErrBadAction. The same reference again is a no-op. Another one fails
+	// with ErrActionConflict. An unknown key fails with ErrNotFound.
+	MarkTicketActionDone(ctx context.Context, key, hostRef string) error
+	// GetTicketAction returns the action by key, or ErrNotFound.
+	GetTicketAction(ctx context.Context, key string) (TicketAction, error)
+	// ListTicketActions returns the actions of a ticket, oldest first. A
+	// ticket with none gives an empty list.
+	ListTicketActions(ctx context.Context, ticket int) ([]TicketAction, error)
+	// TicketActionDone reports whether an action of the kind for the removal
+	// is done on the ticket. For the needs-human comment: kind
+	// ActionNeedsHumanComment and the removal the comment answered.
+	TicketActionDone(ctx context.Context, ticket int, kind string, removal int64) (bool, error)
+	// LatestDoneRemoval returns the highest removal number among the done
+	// actions of the kind on the ticket. found is false when there is none, so
+	// "none" is never mistaken for a number.
+	LatestDoneRemoval(ctx context.Context, ticket int, kind string) (seq int64, found bool, err error)
+
+	// GetPaused returns the pause flag of this machine. set is false when no
+	// flag was ever written. Then paused is false, but that is NOT a reading
+	// of "not paused": a caller must treat an unset flag as a failed read and
+	// hold. The flag is written once at init. A stored value that is not 0 or
+	// 1 is an ErrDamaged error.
+	GetPaused(ctx context.Context) (paused, set bool, err error)
+	// SetPaused writes the flag. A write that changes the value, or the first
+	// write, is logged. The same value again is a no-op.
+	SetPaused(ctx context.Context, paused bool) error
+	// PauseLog lists the logged changes, oldest first.
+	PauseLog(ctx context.Context) ([]PauseChange, error)
+
+	// SetFixedLabelIDs stores the host id of each fixed factory label, once,
+	// at setup. The caller gives the label names. The store checks the shape
+	// only: at least one name, every name and id valid and non-empty, and no
+	// two names with the same id (ErrBadLabelIDs). The same map again is a
+	// no-op. Other ids fail with ErrLabelIDsConflict.
+	SetFixedLabelIDs(ctx context.Context, ids map[string]string) error
+	// ReplaceFixedLabelIDs stores new ids on purpose, and logs the change.
+	ReplaceFixedLabelIDs(ctx context.Context, ids map[string]string) error
+	// GetFixedLabelIDs returns all the stored ids, extra names included. The
+	// caller gives the names it expects. ErrNotFound means none are stored. A
+	// stored set that lacks an expected name fails with ErrLabelNamesMissing,
+	// which is not damage: a later version may add a label. No part of the map
+	// is returned with an error.
+	GetFixedLabelIDs(ctx context.Context, names []string) (map[string]string, error)
+
 	// FailInterrupted cuts off every run that a previous process left in the
 	// working phase: it ends failed with the end reason cut_off. Runs in
 	// verifying and publishing are not changed. They are returned in Resume

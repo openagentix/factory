@@ -41,11 +41,12 @@ func (s *Store) EndDamaged(ctx context.Context, id string) error {
 	}
 	now := formatTime(s.now())
 	// A run that was working, verifying or publishing did start, so worked
-	// becomes 1 and the attempt counts. Another phase leaves it as it was. The failed phase
+	// becomes 1 and the attempt counts. So does a row with a start time, even
+	// when its phase column was changed. Another row leaves worked as it was. The failed phase
 	// frees the key. no_process is the end reason that uses an attempt.
 	if _, err := tx.ExecContext(ctx,
 		`UPDATE runs SET phase = 'failed', end_reason = ?, cut_off = 0, finished_at = COALESCE(finished_at, ?),
-		 worked = CASE WHEN phase IN ('working', 'verifying', 'publishing') THEN 1 ELSE worked END WHERE id = ?`,
+		 worked = CASE WHEN phase IN ('working', 'verifying', 'publishing') OR started_at IS NOT NULL THEN 1 ELSE worked END WHERE id = ?`,
 		api.EndNoProcess, now, id); err != nil {
 		return fmt.Errorf("store: end damaged run %q: %w", id, err)
 	}

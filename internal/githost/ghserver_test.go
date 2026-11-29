@@ -518,6 +518,9 @@ func (s *ghServer) listIssues(w http.ResponseWriter, r *http.Request, _ string) 
 	want := r.URL.Query().Get("labels")
 	var out []any
 	for _, it := range s.sorted() {
+		if st := r.URL.Query().Get("state"); st != "" && st != "all" && it.state != st {
+			continue
+		}
 		if want == "" || contains("\n"+strings.Join(it.labels, "\n")+"\n", "\n"+want+"\n") {
 			out = append(out, s.issueJSON(it))
 		}

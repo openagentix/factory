@@ -414,6 +414,17 @@ type Proposer interface {
 	// If a size cap is hit, the issues read so far come back together with a
 	// *TruncatedError.
 	ListIssues(ctx context.Context, label string) ([]Issue, error)
+	// ListOpenIssues is ListIssues for open issues only. The host filters by
+	// state, so closed issues are not downloaded. The same rules otherwise.
+	ListOpenIssues(ctx context.Context, label string) ([]Issue, error)
+	// WritePermission says whether the user with this login has write,
+	// maintain or admin permission on the repository, by the host's
+	// repository permission read (never the author association). The
+	// factory's own user counts. A login that is not valid, or a user the host
+	// does not know, is false with no error. An answer the host does not give
+	// is an error, never false. This is NOT the trusted list: a caller that
+	// acts on a person must also check the list by id.
+	WritePermission(ctx context.Context, login string) (bool, error)
 	// GetIssue reads one ticket.
 	GetIssue(ctx context.Context, number int) (Issue, error)
 	// ListComments lists the comments of a ticket from users with write

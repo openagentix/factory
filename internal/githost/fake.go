@@ -495,7 +495,29 @@ func (f *Fake) Parent(number int) int {
 	return f.parents[number]
 }
 
-func (f *Fake) ListIssues(_ context.Context, label string) ([]Issue, error) {
+func (f *Fake) ListIssues(ctx context.Context, label string) ([]Issue, error) {
+	return f.listIssues(ctx, label, false)
+}
+
+func (f *Fake) ListOpenIssues(ctx context.Context, label string) ([]Issue, error) {
+	return f.listIssues(ctx, label, true)
+}
+
+// WritePermission says whether a login may write. It makes the same rule as
+// the list of issues: admin, maintain and write, and the factory's own user.
+func (f *Fake) WritePermission(_ context.Context, login string) (bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if fail, _ := f.takeFailure("WritePermission"); fail {
+		return false, errFakeFailure
+	}
+	if !loginRE.MatchString(login) {
+		return false, nil
+	}
+	return f.writer(login), nil
+}
+
+func (f *Fake) listIssues(_ context.Context, label string, openOnly bool) ([]Issue, error) {
 	if err := checkLabel(label); err != nil {
 		return nil, err
 	}
@@ -503,7 +525,7 @@ func (f *Fake) ListIssues(_ context.Context, label string) ([]Issue, error) {
 	defer f.mu.Unlock()
 	var out []Issue
 	for _, it := range f.items {
-		if it.pr == nil && f.writer(it.Author) && it.HasLabel(label) {
+		if it.pr == nil && f.writer(it.Author) && it.HasLabel(label) && (!openOnly || it.State == "open") {
 			out = append(out, f.snapshot(it))
 		}
 	}

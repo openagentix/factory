@@ -102,6 +102,41 @@ func runSuite(t *testing.T, mk func(t *testing.T) *world) {
 				t.Fatalf("label outside the fixed list: %v", err)
 			}
 		}},
+		{"list open issues only", func(t *testing.T, w *world) {
+			closed := w.seedIssue("done ticket", "repo-owner", "OWNER", LabelReady)
+			w.closeIssue(closed)
+			all, err := w.host.ListIssues(ctx, LabelReady)
+			must(t, err)
+			open, err := w.host.ListOpenIssues(ctx, LabelReady)
+			must(t, err)
+			var allN, openN []int
+			for _, i := range all {
+				allN = append(allN, i.Number)
+			}
+			for _, i := range open {
+				openN = append(openN, i.Number)
+				if i.State != "open" {
+					t.Fatalf("issue %d is %s", i.Number, i.State)
+				}
+			}
+			if len(allN) != len(openN)+1 || !contains2(allN, closed) || contains2(openN, closed) {
+				t.Fatalf("all %v open %v closed %d", allN, openN, closed)
+			}
+			if _, err := w.host.ListOpenIssues(ctx, "bug"); !errors.Is(err, ErrRefused) {
+				t.Fatalf("label outside the fixed list: %v", err)
+			}
+		}},
+		{"write permission", func(t *testing.T, w *world) {
+			for login, perm := range map[string]string{"pw-admin": "admin", "pw-maint": "maintain", "pw-write": "write", "pw-triage": "triage", "pw-read": "read"} {
+				w.setPerm(login, perm)
+			}
+			for login, want := range map[string]bool{"pw-admin": true, "pw-maint": true, "pw-write": true, "pw-triage": false, "pw-read": false, "pw-nobody": false, "bad login!": false} {
+				got, err := w.host.WritePermission(ctx, login)
+				if err != nil || got != want {
+					t.Errorf("%s: %v %v, want %v", login, got, err, want)
+				}
+			}
+		}},
 		{"read a ticket", func(t *testing.T, w *world) {
 			is, err := w.host.GetIssue(ctx, 2)
 			if err != nil {
@@ -881,11 +916,13 @@ func runSuite(t *testing.T, mk func(t *testing.T) *world) {
 			start := w.branchHead(w.defaultName)
 			d := w.defaultName
 			calls := map[string]func() error{
-				"ListIssues":   func() error { _, err := w.noAccept.ListIssues(ctx, LabelReady); return err },
-				"GetIssue":     func() error { _, err := w.noAccept.GetIssue(ctx, 1); return err },
-				"ListComments": func() error { _, err := w.noAccept.ListComments(ctx, 1, time.Time{}); return err },
-				"PostComment":  func() error { _, err := w.noAccept.PostComment(ctx, 1, "r", "x"); return err },
-				"PostAnswer":   func() error { _, err := w.noAccept.PostAnswer(ctx, 1, "x"); return err },
+				"ListIssues":      func() error { _, err := w.noAccept.ListIssues(ctx, LabelReady); return err },
+				"ListOpenIssues":  func() error { _, err := w.noAccept.ListOpenIssues(ctx, LabelReady); return err },
+				"WritePermission": func() error { _, err := w.noAccept.WritePermission(ctx, "repo-owner"); return err },
+				"GetIssue":        func() error { _, err := w.noAccept.GetIssue(ctx, 1); return err },
+				"ListComments":    func() error { _, err := w.noAccept.ListComments(ctx, 1, time.Time{}); return err },
+				"PostComment":     func() error { _, err := w.noAccept.PostComment(ctx, 1, "r", "x"); return err },
+				"PostAnswer":      func() error { _, err := w.noAccept.PostAnswer(ctx, 1, "x"); return err },
 				"PostConsequenceAnswer": func() error {
 					_, err := w.noAccept.PostConsequenceAnswer(ctx, 1, ConsequenceMarker{Run: "r", Attempt: 1, Commit: strings.Repeat("a", 40), Yes: true})
 					return err
@@ -977,4 +1014,13 @@ func must(t *testing.T, err error) {
 	if err != nil {
 		t.Fatal(err)
 	}
+}
+
+func contains2(l []int, n int) bool {
+	for _, x := range l {
+		if x == n {
+			return true
+		}
+	}
+	return false
 }

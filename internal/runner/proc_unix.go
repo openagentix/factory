@@ -7,6 +7,9 @@ import (
 	"syscall"
 )
 
+// setsGroup is true where the agent leads a process group of its own.
+const setsGroup = true
+
 // setGroup puts the process in a new process group of its own.
 func setGroup(cmd *exec.Cmd) { cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true} }
 

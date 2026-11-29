@@ -8,6 +8,7 @@ There is no release yet. While the version is 0.x, minor releases can change int
 
 ### Changed
 
+- A line of a goal may hold printable characters only, with the plain space as the only space and no `-->`.
 - Decision record 0003 now has interim rules for the first version on a real repository: a person may write the ticket, building goes ahead while every acceptance line reads "could not confirm", the draft pull request goes into the default branch, and a public repository is allowed only with `lockTickets` off, with the trusted list as the access control. Design only: `oxf run --repo` is not built.
 - The evidence bundle takes the worker's name, version, model and usage from the factory, never from what the worker wrote about itself.
 - A task with no stored level now reads as off and not set. Before, it read as level 2.
@@ -29,6 +30,8 @@ There is no release yet. While the version is 0.x, minor releases can change int
 
 ### Added
 
+- The factory can gather the facts for a cycle: the host's time, the fetched default branch, the configuration from that commit, the levels, the pause flag, the runs and the count of its own open pull requests. A part that cannot be read is marked as failed, and nothing starts on it. The ticket checks are not built, so nothing can start yet.
+- The approval of a goal is built and not yet used: the factory records the lines a trusted person approved, repeats them in one comment, refuses lines it cannot read with one comment per approval, and notices when the approval ends.
 - The store now keeps what the first version on a real repository needs, and nothing uses it yet: an approved goal with its lines, which are never rewritten; each approval and each refused approval; the factory's own actions on a ticket, so a fixed comment is posted once; each removal of `factory:needs-human` by a person, numbered in order, and which one the counts were reset for; the pause flag; the ids of the factory's labels on the host; and how many runs of a task started since a given time.
 - The factory can read one issue with its label history in one request: the text, the author, the time of the last edit and of the last title change, the labels with their ids, who added or removed each label and when, and the parent issue. A reply that is cut or not complete is an error. Nothing uses this read yet.
 - Reads for the checks at start: who the token's user is and what it may do, whether the repository is public, and whether the default branch needs an approval of the latest push that the token's own user cannot give or go around.

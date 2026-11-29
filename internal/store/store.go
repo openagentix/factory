@@ -215,6 +215,11 @@ type Store interface {
 	// approved value is not 0 or 1, is an ErrDamaged error. The read check of
 	// the lines is looser than the write check, so old rows still read.
 	GetGoal(ctx context.Context, number int) (Goal, error)
+	// ListApprovedGoals returns the numbers of the goals the store holds as
+	// approved, in rising order, and nothing else. A row whose approved value
+	// is not 0 is listed, whatever it holds, so a damaged value is found by
+	// GetGoal and never skipped here. No goal gives an empty list.
+	ListApprovedGoals(ctx context.Context) ([]int, error)
 	// UnapproveGoal marks a stored goal as not approved. The lines stay. It is
 	// logged when the flag changes. An unknown goal fails with ErrNotFound.
 	UnapproveGoal(ctx context.Context, number int) error

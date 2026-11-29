@@ -521,11 +521,25 @@ func (g *GitHub) issueFrom(i ghIssue, writer func(string) bool) Issue {
 }
 
 func (g *GitHub) ListIssues(ctx context.Context, label string) ([]Issue, error) {
+	return g.listIssues(ctx, label, "all")
+}
+
+func (g *GitHub) ListOpenIssues(ctx context.Context, label string) ([]Issue, error) {
+	return g.listIssues(ctx, label, "open")
+}
+
+// WritePermission says whether the login may write, by the host's permission
+// read. It is isWriter, which caches the answer for the trust TTL.
+func (g *GitHub) WritePermission(ctx context.Context, login string) (bool, error) {
+	return g.isWriter(ctx, login)
+}
+
+func (g *GitHub) listIssues(ctx context.Context, label, state string) ([]Issue, error) {
 	if err := checkLabel(label); err != nil {
 		return nil, err
 	}
 	var all []ghIssue
-	readErr := g.getAll(ctx, g.path("/issues"), url.Values{"labels": {label}, "state": {"all"}}, func(raw json.RawMessage) error {
+	readErr := g.getAll(ctx, g.path("/issues"), url.Values{"labels": {label}, "state": {state}}, func(raw json.RawMessage) error {
 		var i ghIssue
 		if err := json.Unmarshal(raw, &i); err != nil {
 			return errors.New("githost: bad issue JSON")

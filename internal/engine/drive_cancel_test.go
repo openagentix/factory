@@ -130,8 +130,8 @@ func TestDriveNoVersionHoldsTheTicketBeforeAnyClaim(t *testing.T) {
 		if len(w.fake.Started()) != 0 {
 			t.Fatal("no start")
 		}
-		if c, rel := w.claims(n); c != 0 || rel != 0 {
-			t.Fatalf("a claim was posted: %d %d", c, rel)
+		if c, _ := w.claims(n); c != 0 {
+			t.Fatalf("a claim was posted: %d", c)
 		}
 	}
 	runs := w.runsOf(n)
@@ -163,13 +163,15 @@ func TestDriveVersionFromTheProgramOnly(t *testing.T) {
 // edit time, as a host that serves a changed body would.
 type alteringHost struct {
 	*githost.Fake
+	// only is the one issue that is altered: the ticket, never its goal.
+	only  int
 	on    bool
 	alter func(*githost.IssueFacts)
 }
 
 func (h *alteringHost) IssueFacts(ctx context.Context, n int) (githost.IssueFacts, error) {
 	f, err := h.Fake.IssueFacts(ctx, n)
-	if err == nil && h.on && h.alter != nil {
+	if err == nil && h.on && h.alter != nil && n == h.only {
 		h.alter(&f)
 	}
 	return f, err
@@ -198,6 +200,7 @@ func TestDriveHashDriftAndParentDriftCancelTheStart(t *testing.T) {
 			ah.alter = func(f *githost.IssueFacts) { tc.alter(w, f) }
 			w.host = ah
 			n := w.readyTicket()
+			ah.only = n
 			w.succeeds()
 			d := w.driverWithHook(func(step string) {
 				if step == "start.claim_stored" {

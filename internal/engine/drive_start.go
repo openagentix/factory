@@ -76,6 +76,14 @@ func (d *Driver) startWork(ctx context.Context, c *cycleState, a orchestrator.St
 		return
 	}
 
+	// The same cancel, three times in a row for the same facts: stop claiming.
+	if d.cancelLoop(a) {
+		c.failure("start_cancel_loop", a.Ticket)
+		rep.Outcome = OutcomeHeld
+		d.carryOutHold(ctx, c, orchestrator.Hold{Ticket: a.Ticket, Reason: api.HeldReadFailed})
+		return
+	}
+
 	// a. The row.
 	run, err := d.openRow(ctx, c, a, task)
 	if err != nil {
@@ -98,7 +106,7 @@ func (d *Driver) startWork(ctx context.Context, c *cycleState, a orchestrator.St
 	facts, why := d.recheck(ctx, c, a)
 	if why != "" {
 		d.logf("run %s cancelled before start: %s", a.RunID, why)
-		d.cancelBeforeStart(ctx, c, run, rep)
+		d.cancelBeforeStart(ctx, c, a, run, rep, why)
 		return
 	}
 	d.crash("start.rechecked")
@@ -107,7 +115,7 @@ func (d *Driver) startWork(ctx context.Context, c *cycleState, a orchestrator.St
 	in, why := d.buildInputs(ctx, c, a, task, tk, facts)
 	if why != "" {
 		d.logf("run %s cancelled before start: %s", a.RunID, why)
-		d.cancelBeforeStart(ctx, c, run, rep)
+		d.cancelBeforeStart(ctx, c, a, run, rep, why)
 		return
 	}
 	spec := runner.Spec{
@@ -120,15 +128,23 @@ func (d *Driver) startWork(ctx context.Context, c *cycleState, a orchestrator.St
 		Environ: minimalEnv(d.cfg.Environ),
 		Author:  d.cfg.Author, Message: "Run " + a.RunID + " for ticket " + itoa(a.Ticket),
 		RepoLimits: d.cfg.RepoLimits, Deadline: deadline,
-		Limits: runner.Limits{},
+		Limits: runner.Limits{}, KeepFailed: d.cfg.KeepFailed,
+		OnProcess: func(info runner.ProcInfo) error { return d.writeProc(a.RunID, info) },
 	}
 	if harnessName == api.HarnessStub && d.cfg.StubScript != nil {
 		sp, err := d.cfg.StubScript(a.RunID)
 		if err != nil {
-			d.cancelBeforeStart(ctx, c, run, rep)
+			d.cancelBeforeStart(ctx, c, a, run, rep, "stub_script")
 			return
 		}
 		spec.Harness.StubScript = sp
+	}
+
+	// A stop signal, or the end of the context, during the start: the run
+	// has not begun to work, so it is cancelled with no attempt.
+	if d.stopped.Load() || ctx.Err() != nil {
+		d.cancelBeforeStart(context.WithoutCancel(ctx), c, a, run, rep, "stopped")
+		return
 	}
 
 	// e. Working.
@@ -140,7 +156,7 @@ func (d *Driver) startWork(ctx context.Context, c *cycleState, a orchestrator.St
 	run.Trigger = api.TriggerRef{Kind: a.TriggerKind, Ref: a.TriggerRef}
 	if err := d.cfg.Store.UpdateRun(ctx, run); err != nil {
 		c.failure("start_working", a.Ticket)
-		d.cancelBeforeStart(ctx, c, run, rep)
+		d.cancelBeforeStart(ctx, c, a, run, rep, "store")
 		return
 	}
 	d.crash("start.working")
@@ -149,12 +165,21 @@ func (d *Driver) startWork(ctx context.Context, c *cycleState, a orchestrator.St
 	h, err := d.cfg.Runner.Start(ctx, spec)
 	if err != nil {
 		c.failure("start_runner", a.Ticket)
+		d.removeProc(a.RunID)
+		if ctx.Err() != nil {
+			// The context ended while the start was under way: a cut-off.
+			rep.Outcome = OutcomeCutOff
+			d.endAfterWork(context.WithoutCancel(ctx), c, a.RunID, api.EndCutOff)
+			return
+		}
 		rep.Outcome = OutcomeNoProcess
 		d.endAfterWork(ctx, c, a.RunID, api.EndNoProcess)
 		return
 	}
 	d.register(a.RunID, h)
 	defer d.unregister(a.RunID)
+	// The agent is gone once the run is over, one way or the other.
+	defer d.removeProc(a.RunID)
 	d.crash("start.runner_started")
 
 	// g. Wait.
@@ -173,6 +198,45 @@ func (d *Driver) startWork(ctx context.Context, c *cycleState, a orchestrator.St
 
 	// h. Record what the factory saw, set the ref, move to verifying.
 	d.recordWork(ctx, c, a, task, harnessName, version, out, rep)
+	if rep.Outcome == OutcomeVerifying {
+		d.mu.Lock()
+		delete(d.cancels, a.Ticket)
+		d.mu.Unlock()
+	}
+}
+
+// MaxConsecutiveCancels is how many starts of one ticket may be cancelled
+// before work, in a row, for the same reason and the same facts, before the
+// driver stops claiming it. The count is in memory: a restart clears it.
+const MaxConsecutiveCancels = 3
+
+// noteCancel counts a cancel. A different reason, text hash or base starts
+// the count again.
+func (d *Driver) noteCancel(a orchestrator.StartWork, reason string) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if e, ok := d.cancels[a.Ticket]; ok && e.reason == reason && e.hash == a.BodyHash && e.base == a.Base {
+		e.n++
+		return
+	}
+	d.cancels[a.Ticket] = &cancelRecord{reason: reason, hash: a.BodyHash, base: a.Base, n: 1}
+}
+
+// cancelLoop is true when the ticket was cancelled enough times in a row for
+// these very facts. When the text hash or the base differ, the count is
+// dropped and the ticket may start.
+func (d *Driver) cancelLoop(a orchestrator.StartWork) bool {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	e, ok := d.cancels[a.Ticket]
+	if !ok {
+		return false
+	}
+	if e.hash != a.BodyHash || e.base != a.Base {
+		delete(d.cancels, a.Ticket)
+		return false
+	}
+	return e.n >= MaxConsecutiveCancels
 }
 
 // openRow makes the queued row of the run, or takes the held or queued row
@@ -218,7 +282,7 @@ func (d *Driver) claimFor(ctx context.Context, c *cycleState, a orchestrator.Sta
 			return run, true
 		}
 		d.logf("run %s: the stored claim is not held any more", a.RunID)
-		d.cancelBeforeStart(ctx, c, run, rep)
+		d.cancelBeforeStart(ctx, c, a, run, rep, "stale_claim")
 		return run, false
 	}
 	// A reused row may have had a claim posted before a crash, with its id
@@ -268,8 +332,9 @@ func (d *Driver) claimFor(ctx context.Context, c *cycleState, a orchestrator.Sta
 
 // cancelBeforeStart ends a run that never began to work: cancelled, no
 // attempt, and its claim released. The row is ended first, then the release.
-func (d *Driver) cancelBeforeStart(ctx context.Context, c *cycleState, run *api.Run, rep *StartReport) {
+func (d *Driver) cancelBeforeStart(ctx context.Context, c *cycleState, a orchestrator.StartWork, run *api.Run, rep *StartReport, reason string) {
 	rep.Outcome = OutcomeCancelled
+	d.noteCancel(a, reason)
 	ended, err := d.endRow(ctx, run.ID, api.PhaseCancelled, "")
 	if err != nil {
 		c.failure("start_end_row", run.Ticket)

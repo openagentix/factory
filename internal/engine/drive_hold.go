@@ -186,3 +186,31 @@ func (d *Driver) readyTakenOffByPerson(ctx context.Context, c *cycleState, ticke
 }
 
 var _ = store.ErrNotFound
+
+// endQueuedNotReady ends queued rows that have no live handle when their
+// ticket is no longer ready, by the same rule as for held rows: the label is
+// off by a trusted person, checked by label id. The claim is released by
+// machine and run even when no claim id was stored, because a crash may have
+// left a claim whose id never reached the row.
+func (d *Driver) endQueuedNotReady(ctx context.Context, c *cycleState) {
+	if !c.ready() || c.labels.ID(githost.LabelReady) == "" || !c.g.Snapshot.Runs.Good() {
+		return
+	}
+	live := d.liveSet()
+	for _, r := range slices.Clone(c.g.Snapshot.Runs.V.Runs) {
+		if r.Phase != api.PhaseQueued || r.Task != api.TaskImplement || r.Ticket < 1 || live[r.ID] {
+			continue
+		}
+		if !d.readyTakenOffByPerson(ctx, c, r.Ticket) {
+			continue
+		}
+		ended, err := d.endRow(ctx, r.ID, api.PhaseCancelled, "")
+		if err != nil {
+			c.failure("end_queued", r.ID)
+			continue
+		}
+		c.rep.Ended = append(c.rep.Ended, EndedRun{Run: r.ID, Phase: api.PhaseCancelled, Reason: "ready_label_removed"})
+		d.logf("queued run %s cancelled: the ready label was removed", r.ID)
+		d.release(ctx, c, r.Ticket, r.ID, ended.Claim != nil && !ended.Claim.Released)
+	}
+}

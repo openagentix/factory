@@ -4,8 +4,10 @@ import (
 	"context"
 	"time"
 
+	"github.com/openagentix/factory/internal/api"
 	"github.com/openagentix/factory/internal/config"
 	"github.com/openagentix/factory/internal/githost"
+	"github.com/openagentix/factory/internal/store"
 )
 
 // Recover is called once at start, before the first cycle. It never starts
@@ -36,17 +38,20 @@ func (d *Driver) Recover(ctx context.Context) (RecoverReport, error) {
 	} else {
 		rep.SweptTempDirs = n
 	}
+	// An agent that outlived a crash is ended before its run is cut off.
+	d.reapProcesses(ctx, &rep)
 	in, err := d.cfg.Store.FailInterrupted(ctx)
 	if err != nil {
 		return rep, err
 	}
 	rep.CutOff, rep.Resume, rep.Damaged = in.CutOff, in.Resume, in.Damaged
 	d.mu.Lock()
-	d.recovered = true
+	d.recovered, d.firstCycle = true, true
 	d.mu.Unlock()
 	for _, id := range in.CutOff {
 		d.logf("run %s cut off by the restart", id)
 	}
+	d.cleanRunDirs(ctx, &rep)
 
 	c := d.recoverState(ctx)
 	unreleased, damaged, err := d.cfg.Store.ListUnreleasedClaims(ctx)
@@ -72,6 +77,24 @@ func (d *Driver) Recover(ctx context.Context) (RecoverReport, error) {
 		}
 		if !d.release(ctx, c, e.Ticket, e.Run, true) {
 			rep.Deferred++
+		}
+	}
+	// A queued or held row with no stored claim id may have had a claim posted
+	// before a crash. Release by machine and run, once. It is safe to repeat.
+	for _, phase := range []api.Phase{api.PhaseQueued, api.PhaseHeld} {
+		rows, _, err := d.cfg.Store.ListRuns(ctx, store.RunFilter{Phase: phase, Task: api.TaskImplement})
+		if err != nil {
+			return rep, err
+		}
+		for _, run := range rows {
+			if run.Claim != nil || run.Ticket < 1 {
+				continue
+			}
+			if d.release(ctx, c, run.Ticket, run.ID, false) {
+				rep.OrphanReleases++
+			} else {
+				rep.Deferred++
+			}
 		}
 	}
 	rep.Released = c.rep.Released

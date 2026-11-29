@@ -110,6 +110,7 @@ func TestDriveCycleIsOneAtATime(t *testing.T) {
 			<-gate
 		}
 	})
+	w.recover(d)
 	done := make(chan error, 1)
 	go func() {
 		_, err := d.Cycle(context.Background())
@@ -133,6 +134,7 @@ func TestDriveStopStartsNothingNew(t *testing.T) {
 	n := w.readyTicket()
 	w.succeeds()
 	d := w.driver("")
+	w.recover(d)
 	d.Stop()
 	if _, err := d.Cycle(context.Background()); err != ErrStopped {
 		t.Fatalf("got %v", err)

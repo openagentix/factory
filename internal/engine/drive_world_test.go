@@ -166,11 +166,23 @@ func (w *driveWorld) driver(crashStep string) *Driver {
 // cycle runs one cycle and fails the test on an error.
 func (w *driveWorld) cycle(d *Driver) CycleReport {
 	w.t.Helper()
+	w.recover(d)
 	rep, err := d.Cycle(context.Background())
 	if err != nil {
 		w.t.Fatalf("Cycle: %v", err)
 	}
 	return rep
+}
+
+// recover runs Recover once for a driver, as the command does at start.
+func (w *driveWorld) recover(d *Driver) {
+	w.t.Helper()
+	if d.isRecovered() {
+		return
+	}
+	if _, err := d.Recover(context.Background()); err != nil {
+		w.t.Fatalf("Recover: %v", err)
+	}
 }
 
 // crashCycle runs a cycle that is expected to panic with crashed at a step.
@@ -183,6 +195,7 @@ func (w *driveWorld) crashCycle(d *Driver, step string) {
 			w.t.Fatalf("expected a crash at %q, got %v", step, r)
 		}
 	}()
+	w.recover(d)
 	_, err := d.Cycle(context.Background())
 	w.t.Fatalf("the cycle ended with %v, wanted a crash at %q", err, step)
 }

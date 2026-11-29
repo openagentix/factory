@@ -256,6 +256,7 @@ func TestDriveHardStopCutsTheRunOff(t *testing.T) {
 			cancel()
 		}
 	})
+	w.recover(d)
 	_, err := d.Cycle(ctx)
 	if err != context.Canceled {
 		t.Fatalf("cycle error %v", err)
@@ -272,22 +273,20 @@ func TestDriveHardStopCutsTheRunOff(t *testing.T) {
 	}
 }
 
-// A working run with no live handle, in a process that did recover, ended with
+// A working run with no live handle, after the first cycle, ended with
 // no_process and used an attempt.
 func TestDriveWorkingRunWithNoProcessEndsAndUsesAnAttempt(t *testing.T) {
 	w := newDriveWorld(t)
-	n := w.readyTicket()
-	w.succeeds()
-	w.crashCycle(w.driver("start.runner_started"), "start.runner_started")
-	d2 := w.driver("")
-	d2.recovered = true // it ran Recover before, and the row appeared later
-	rep := w.cycle(d2)
-	if len(rep.Ended) < 1 || rep.Ended[0].Reason != api.EndNoProcess {
+	n := w.ticket("alice") // not ready: nothing starts
+	d := w.driver("")
+	w.cycle(d) // the first cycle after Recover
+	w.runOf(n, "r_0000000000000000000000nop1", api.PhaseWorking)
+	rep := w.cycle(d)
+	if len(rep.Ended) != 1 || rep.Ended[0].Reason != api.EndNoProcess {
 		t.Fatalf("report %+v", rep)
 	}
-	runs := w.runsOf(n)
-	if runs[0].Phase != api.PhaseFailed || runs[0].EndReason != api.EndNoProcess || !runs[0].Claim.Released {
-		t.Fatalf("runs %+v", runs)
+	if r := w.runsOf(n)[0]; r.Phase != api.PhaseFailed || r.EndReason != api.EndNoProcess {
+		t.Fatalf("run %+v", r)
 	}
 	if a, _, _ := w.e.s.CountAttempts(context.Background(), n); a != 1 {
 		t.Fatalf("attempts %d", a)

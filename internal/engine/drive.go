@@ -35,6 +35,8 @@ var _ DriveHost = githost.Proposer(nil)
 var (
 	// ErrBusy is returned by Cycle when another Cycle is running.
 	ErrBusy = errors.New("engine: a cycle is already running")
+	// ErrNotRecovered is returned by Cycle before Recover has succeeded.
+	ErrNotRecovered = errors.New("engine: Recover has not run yet")
 	// ErrStopped is returned by Cycle after Stop: nothing new starts.
 	ErrStopped = errors.New("engine: the driver was told to stop")
 )
@@ -88,6 +90,12 @@ type DriverConfig struct {
 	// StubScript gives the script file of the stub harness for a run. It is
 	// used only when the adapter is the stub, which exists only in demo mode.
 	StubScript func(runID string) (string, error)
+	// KeepFailed passes the runner's own keep-failed setting: the run
+	// directories of failed runs are kept, and Recover does not remove them.
+	KeepFailed bool
+	// ProcIdentity reads the identity fact of a process. Nil means
+	// runner.ProcessIdentity. Tests replace it.
+	ProcIdentity func(pid int) (string, error)
 	// Crash is called after each persist step with the name of the step. A
 	// test panics in it to simulate a crash. It is nil in production.
 	Crash func(step string)
@@ -107,6 +115,20 @@ type Driver struct {
 	lastHost  time.Time
 
 	stopped atomic.Bool
+
+	// cancels counts, for each ticket, the starts cancelled before work in a
+	// row for the same reason and the same facts.
+	cancels map[int]*cancelRecord
+	// firstCycle is true from a successful Recover until the first cycle.
+	firstCycle bool
+	// blocked holds the records of agents that may still run and whose
+	// identity could not be proved. New starts wait while any is left.
+	blocked map[string]procRecord
+}
+
+type cancelRecord struct {
+	reason, hash, base string
+	n                  int
 }
 
 // NewDriver checks the parts and makes a Driver. A missing part is an error:
@@ -129,7 +151,7 @@ func NewDriver(cfg DriverConfig) (*Driver, error) {
 	if cfg.RunIDs == nil {
 		cfg.RunIDs = api.NewRunID
 	}
-	d := &Driver{cfg: cfg, live: map[string]runner.Handle{}}
+	d := &Driver{cfg: cfg, live: map[string]runner.Handle{}, cancels: map[int]*cancelRecord{}}
 	d.src = Sources{
 		Repository: cfg.Repository, Store: cfg.Store, Host: cfg.Host, Mirror: cfg.Repo, Fetcher: cfg.Fetcher,
 		Harnesses: cfg.Harnesses, MachineID: cfg.MachineID, Demo: cfg.Demo, RunIDs: cfg.RunIDs,
@@ -201,6 +223,21 @@ type RecoverReport struct {
 	// Deferred counts claims that could not be released now. The cycle
 	// retries them.
 	Deferred int
+	// KilledGroups lists the runs whose agent group was ended.
+	KilledGroups []string
+	// Bystanders lists runs whose recorded process id now names another
+	// process. It was left alone.
+	Bystanders []string
+	// UnknownProcs lists runs whose agent may still run and whose identity
+	// could not be proved. Nothing was signalled. New starts are held with
+	// machine_busy until the process is gone or the person removes the
+	// record file procs/<run>.json in the data directory.
+	UnknownProcs []string
+	// RemovedRunDirs counts the run directories of ended runs that were removed.
+	RemovedRunDirs int
+	// OrphanReleases counts the queued and held rows with no stored claim id
+	// for which a release by machine and run was posted.
+	OrphanReleases int
 	// SweptTempDirs is how many leftover temporary directories were removed.
 	SweptTempDirs int
 }
@@ -246,5 +283,8 @@ func (d *Driver) Cycle(ctx context.Context) (CycleReport, error) {
 		return CycleReport{}, ErrBusy
 	}
 	defer d.busy.Unlock()
+	if !d.isRecovered() {
+		return CycleReport{}, ErrNotRecovered
+	}
 	return d.cycle(ctx)
 }

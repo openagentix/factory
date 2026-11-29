@@ -75,7 +75,7 @@ func (d *Driver) cycle(ctx context.Context) (CycleReport, error) {
 	if err := ctx.Err(); err != nil {
 		return rep, err
 	}
-	g := Gather(ctx, d.src, Input{Start: !d.isRecovered(), Live: orchestrator.Ok(d.liveSet())})
+	g := Gather(ctx, d.src, Input{Start: d.takeFirstCycle(), Live: orchestrator.Ok(d.liveSet())})
 	d.noteHost(g.Snapshot.Host)
 	res := orchestrator.Plan(g.Snapshot)
 	rep.Global, rep.Held, rep.Refused = res.Global, res.Held, res.Refused
@@ -141,14 +141,32 @@ func (d *Driver) cycle(ctx context.Context) (CycleReport, error) {
 	}
 	// 6. Held runs whose ticket lost the ready label.
 	d.endHeldWithoutLabel(ctx, c)
+	d.endQueuedNotReady(ctx, c)
 	// 7. One start.
 	if start != nil && !d.stopped.Load() && ctx.Err() == nil {
-		d.startWork(ctx, c, *start)
+		if d.stillBlocked() {
+			// An agent of an earlier process may still run and is not proved to
+			// be ours. Nothing starts beside it.
+			rep.Started = &StartReport{Run: start.RunID, Ticket: start.Ticket, Outcome: OutcomeHeld}
+			c.failure("agent_unknown", start.Ticket)
+			d.carryOutHold(ctx, c, orchestrator.Hold{Ticket: start.Ticket, Reason: api.HeldMachineBusy})
+		} else {
+			d.startWork(ctx, c, *start)
+		}
 	}
 	if err := ctx.Err(); err != nil {
 		return rep, err
 	}
 	return rep, nil
+}
+
+// takeFirstCycle is true once after a successful Recover.
+func (d *Driver) takeFirstCycle() bool {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	first := d.firstCycle
+	d.firstCycle = false
+	return first
 }
 
 func (d *Driver) isRecovered() bool {

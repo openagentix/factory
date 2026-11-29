@@ -170,21 +170,23 @@ func TestDriveRecoverReleasesClaimsAndStartsNothing(t *testing.T) {
 	}
 }
 
-// Without Recover, the first cycle cuts off a working run once, and Recover
-// after it finds nothing more to cut off: nothing is done twice.
+// The cut-off is done once, by Recover. The cycle after it does not do it
+// again.
 func TestDriveCutOffIsNotDoubled(t *testing.T) {
 	w := newDriveWorld(t)
 	n := w.readyTicket()
 	w.succeeds()
 	w.crashCycle(w.driver("start.runner_started"), "start.runner_started")
 	d2 := w.driver("")
-	rep := w.cycle(d2)
-	if len(rep.Ended) < 1 || rep.Ended[0].Reason != api.EndCutOff {
-		t.Fatalf("report %+v", rep)
-	}
 	rec, err := d2.Recover(context.Background())
-	if err != nil || len(rec.CutOff) != 0 {
+	if err != nil || len(rec.CutOff) != 1 {
 		t.Fatalf("recover %+v %v", rec, err)
+	}
+	rep := w.cycle(d2)
+	for _, e := range rep.Ended {
+		if e.Reason == api.EndCutOff {
+			t.Fatalf("cut off twice: %+v", rep.Ended)
+		}
 	}
 	if c, _, _ := w.e.s.CountCutOffs(context.Background(), n); c != 1 {
 		t.Fatalf("cut-offs %d", c)

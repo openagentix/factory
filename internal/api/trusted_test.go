@@ -58,7 +58,7 @@ func TestTrustedLogins(t *testing.T) {
 		{"underscore", loginsYAML("{ login: a_b, id: 5 }"), "spec.trustedLogins[0].login: "},
 		{"unicode letter", loginsYAML("{ login: \"éa\", id: 5 }"), "spec.trustedLogins[0].login: "},
 		{"newline", loginsYAML("{ login: \"a\\nb\", id: 5 }"), "spec.trustedLogins[0].login: "},
-		{"bot", loginsYAML("{ login: \"dependabot[bot]\", id: 5 }"), "spec.trustedLogins[0].login: "},
+		{"bot", loginsYAML("{ login: \"some-app[bot]\", id: 5 }"), "spec.trustedLogins[0].login: "},
 		{"ghost", loginsYAML("{ login: ghost, id: 5 }"), "spec.trustedLogins[0].login: "},
 		{"ghost upper", loginsYAML("{ login: GHOST, id: 5 }"), "spec.trustedLogins[0].login: "},
 		{"zero id", loginsYAML("{ login: a, id: 0 }"), "spec.trustedLogins[0].id: "},
@@ -171,5 +171,92 @@ func TestClaimExpiry(t *testing.T) {
 	// The default deadline is 30m and the default expiry is 2h.
 	if err := ValidateFactoryAndTasks(f, []*Task{task(DefaultDeadline)}); err != nil {
 		t.Errorf("defaults: %v", err)
+	}
+}
+
+func TestTrustedLoginIDMustBeAPlainInteger(t *testing.T) {
+	bad := []string{"1.5", "1.0", "0x10", "0o17", "010", "1_000", "+5", `"7"`, "5e1", ".inf", "null", "~", "true", "07", "99999999999999999999"}
+	for _, id := range bad {
+		if _, err := ParseFactory([]byte(factoryWith(loginsYAML("{ login: a, id: " + id + " }")))); err == nil {
+			t.Errorf("id %s must be refused", id)
+		}
+	}
+	for id, want := range map[string]int64{"7": 7, "1001": 1001, "9223372036854775807": 9223372036854775807} {
+		f, err := ParseFactory([]byte(factoryWith(loginsYAML("{ login: a, id: " + id + " }"))))
+		if err != nil || f.Spec.TrustedLogins[0].ID != want {
+			t.Errorf("id %s: %v %v", id, f, err)
+		}
+	}
+}
+
+func TestTrustedLoginTextIsKeptAsWritten(t *testing.T) {
+	for _, login := range []string{"0123", "1e3", "12345", "true", "007"} {
+		f, err := ParseFactory([]byte(factoryWith(loginsYAML("{ login: " + login + ", id: 5 }"))))
+		if err != nil {
+			t.Errorf("login %s: %v", login, err)
+			continue
+		}
+		if got := f.Spec.TrustedLogins[0].Login; got != login {
+			t.Errorf("login %s was read as %q", login, got)
+		}
+	}
+	for _, login := range []string{"null", "~", `""`} {
+		if _, err := ParseFactory([]byte(factoryWith(loginsYAML("{ login: " + login + ", id: 5 }")))); err == nil {
+			t.Errorf("login %s must be refused", login)
+		}
+	}
+}
+
+func TestLockTicketsAndClaimExpiryAreStrict(t *testing.T) {
+	for _, v := range []string{"no", "yes", "on", "off", "null", "~", `"true"`, "True", "FALSE", "1", "y", `""`} {
+		if _, err := ParseFactory([]byte(factoryWith(trustedBlock + "  lockTickets: " + v + "\n"))); err == nil {
+			t.Errorf("lockTickets %s must be refused", v)
+		}
+	}
+	for _, v := range []string{"null", "~", `""`, "2", "true"} {
+		if _, err := ParseFactory([]byte(factoryWith(trustedBlock + "  claimExpiry: " + v + "\n"))); err == nil {
+			t.Errorf("claimExpiry %s must be refused", v)
+		}
+	}
+	if _, err := ParseFactory([]byte(factoryWith(trustedBlock + "  claimExpiry: \"3h\"\n"))); err != nil {
+		t.Errorf("a quoted duration is a string: %v", err)
+	}
+}
+
+func TestTrustedLoginIDFromJSONIsAnInteger(t *testing.T) {
+	f, err := ParseFactory([]byte(factoryWith(trustedBlock)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	j, _ := json.Marshal(f)
+	if !strings.Contains(string(j), `"id":1001`) {
+		t.Fatalf("test setup: %s", j)
+	}
+	for _, id := range []string{"1001.0", "1.001e3", `"1001"`, "1e3", "01001", "1001.5", "null", "true"} {
+		var back Factory
+		bad := strings.Replace(string(j), `"id":1001`, `"id":`+id, 1)
+		if err := decodeJSONStrict([]byte(bad), &back); err == nil {
+			t.Errorf("id %s must be refused: %+v", id, back.Spec.TrustedLogins)
+		}
+	}
+	var back Factory
+	if err := decodeJSONStrict(j, &back); err != nil || back.Spec.TrustedLogins[0].ID != 1001 {
+		t.Errorf("plain integer: %v", err)
+	}
+	var tl Factory
+	if err := decodeJSONStrict([]byte(strings.Replace(string(j), `"login":"alice"`, `"login":12`, 1)), &tl); err == nil {
+		t.Error("a JSON login must be a string")
+	}
+}
+
+func TestFactoryRefusesAliasesInTheTrustedFields(t *testing.T) {
+	for name, y := range map[string]string{
+		"alias for spec lockTickets": noLoginsYAML + trustedBlock + "  lockTickets: &a no\n  claimExpiry: 3h\n",
+		"alias value":                noLoginsYAML + loginsYAML("{ login: a, id: &x 5 }"),
+		"merge key":                  noLoginsYAML + "  trustedLogins:\n    - <<: { login: a, id: 5 }\n",
+	} {
+		if _, err := ParseFactory([]byte(y)); err == nil {
+			t.Errorf("%s must be refused", name)
+		}
 	}
 }

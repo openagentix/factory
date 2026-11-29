@@ -1,12 +1,16 @@
 package api
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
+
+	"gopkg.in/yaml.v3"
 )
 
 // Defaults for optional factory fields.
@@ -99,6 +103,11 @@ func (f *Factory) FixedProtectedPaths() []string {
 func ParseFactory(data []byte) (*Factory, error) {
 	var f Factory
 	if err := decodeYAMLStrict(data, &f); err != nil {
+		return nil, err
+	}
+	// The decoder turns 1.5 and 0x10 into whole numbers and "no" into false.
+	// The fields below decide who is trusted, so the text must be exact.
+	if err := checkFactoryScalars(data); err != nil {
 		return nil, err
 	}
 	f.ApplyDefaults()
@@ -370,4 +379,117 @@ func ValidateFactoryAndTasks(f *Factory, tasks []*Task) error {
 		p.add("spec.claimExpiry", "must be more than the longest task deadline (%s) plus %s", longest, MinClaimMargin)
 	}
 	return p.err()
+}
+
+// plainInt is the one way an id may be written: decimal, no sign other than a
+// minus, no leading zero, no underscore, no point, no exponent.
+var plainInt = regexp.MustCompile(`\A(?:0|-?[1-9][0-9]*)\z`)
+
+// UnmarshalJSON reads a trusted login. The id must be a plain JSON integer:
+// not 1.0, not 1e3, not a string and not null. The login must be a string.
+func (l *TrustedLogin) UnmarshalJSON(data []byte) error {
+	var raw struct {
+		Login json.RawMessage `json:"login"`
+		ID    json.RawMessage `json:"id"`
+	}
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&raw); err != nil {
+		return fmt.Errorf("trusted login: %w", err)
+	}
+	var out TrustedLogin
+	if raw.Login != nil {
+		if err := json.Unmarshal(raw.Login, &out.Login); err != nil || string(bytes.TrimSpace(raw.Login)) == "null" {
+			return errors.New("trusted login: login must be a string")
+		}
+	}
+	if raw.ID != nil {
+		text := string(bytes.TrimSpace(raw.ID))
+		id, err := strconv.ParseInt(text, 10, 64)
+		if !plainInt.MatchString(text) || err != nil {
+			return errors.New("trusted login: id must be a plain whole number")
+		}
+		out.ID = id
+	}
+	*l = out
+	return nil
+}
+
+// checkFactoryScalars reads the text of the fields whose meaning must not
+// change in the decoder: trustedLogins (login and id), lockTickets and
+// claimExpiry. An absent field is fine. A field that is present must be
+// written the one plain way.
+func checkFactoryScalars(data []byte) error {
+	var doc yaml.Node
+	if err := yaml.Unmarshal(data, &doc); err != nil {
+		return fmt.Errorf("parse yaml: %w", err)
+	}
+	if doc.Kind != yaml.DocumentNode || len(doc.Content) != 1 {
+		return nil
+	}
+	var p problems
+	if hasAlias(&doc) {
+		p.add("spec", "anchors, aliases and merge keys are not allowed")
+		return p.err()
+	}
+	spec := mapValue(doc.Content[0], "spec")
+	if spec == nil {
+		return nil
+	}
+	if n := mapValue(spec, "lockTickets"); n != nil {
+		if n.Kind != yaml.ScalarNode || n.Tag != "!!bool" || (n.Value != "true" && n.Value != "false") {
+			p.add("spec.lockTickets", "must be true or false")
+		}
+	}
+	if n := mapValue(spec, "claimExpiry"); n != nil {
+		if n.Kind != yaml.ScalarNode || n.Tag != "!!str" || n.Value == "" {
+			p.add("spec.claimExpiry", "must be a duration written as text, such as 2h")
+		}
+	}
+	if list := mapValue(spec, "trustedLogins"); list != nil && list.Kind == yaml.SequenceNode {
+		for i, item := range list.Content {
+			field := fmt.Sprintf("spec.trustedLogins[%d]", i)
+			if n := mapValue(item, "id"); n != nil {
+				if n.Kind != yaml.ScalarNode || n.Tag != "!!int" || !plainInt.MatchString(n.Value) {
+					p.add(field+".id", "must be written as a plain decimal whole number")
+				}
+			}
+			if n := mapValue(item, "login"); n != nil {
+				// The text is kept as written, so 0123 and 1e3 are legal
+				// logins. A null is not a login.
+				if n.Kind != yaml.ScalarNode || n.Tag == "!!null" || n.Value == "" {
+					p.add(field+".login", "must be written as text")
+				}
+			}
+		}
+	}
+	return p.err()
+}
+
+// mapValue returns the value of a key in a mapping node, or nil. An alias is
+// followed no further: it reads as a value that is not plain.
+func mapValue(m *yaml.Node, key string) *yaml.Node {
+	if m == nil || m.Kind != yaml.MappingNode {
+		return nil
+	}
+	for i := 0; i+1 < len(m.Content); i += 2 {
+		if m.Content[i].Value == key {
+			return m.Content[i+1]
+		}
+	}
+	return nil
+}
+
+// hasAlias reports whether the tree holds an alias, an anchor or a merge key.
+// They would let a value be written in one place and read in another.
+func hasAlias(n *yaml.Node) bool {
+	if n.Kind == yaml.AliasNode || n.Anchor != "" || n.Tag == "!!merge" {
+		return true
+	}
+	for _, c := range n.Content {
+		if hasAlias(c) {
+			return true
+		}
+	}
+	return false
 }

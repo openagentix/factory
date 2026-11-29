@@ -121,10 +121,11 @@ func TestStoredApprovedGoalThatCannotBeReadIsUnknown(t *testing.T) {
 	if g.Goals.State(num) != GoalStateUnknown || !e.approved(num) {
 		t.Fatalf("%+v", g.Goals)
 	}
-	// A goal that is not approved and cannot be read is simply not approved.
+	// A goal that is not approved and cannot be read is unknown too: only a
+	// complete read of this cycle says "not approved".
 	other := e.h.SeedIssue("Goal 2", goodBody, "alice", "MEMBER")
 	e.h.SimulateLabelAs(other, githost.LabelGoal, e.id("alice"))
-	if g = e.gather(); g.Goals.State(other) != GoalStateNotApproved {
+	if g = e.gather(); g.Goals.State(other) != GoalStateUnknown {
 		t.Fatalf("%+v", g.Goals)
 	}
 }
@@ -303,4 +304,130 @@ type failingReader struct{ n *int }
 func (f failingReader) WritePermission(context.Context, string) (bool, error) {
 	*f.n++
 	return true, errBoom // a value with an error must never count as write
+}
+
+func TestStateIsUnknownWhenTheUnapproveWriteFails(t *testing.T) {
+	e := newEnv(t, false)
+	num := approvedGoal(t, e, "alice")
+	e.h.SimulateUnlabelAs(num, githost.LabelApproved, e.id("bob"))
+	e.src.Store = &storeFails{StateStore: e.s, unapprove: func() error { return errBoom }}
+	g := e.gather()
+	if !e.approved(num) {
+		t.Fatal("setup: the write should have failed")
+	}
+	if got := g.Goals.State(num); got != GoalStateUnknown {
+		t.Fatalf("state %d: %+v", got, g.Goals)
+	}
+	if len(g.Goals.Results) != 1 || g.Goals.Results[0].Err != GoalErrApply {
+		t.Fatalf("%+v", g.Goals)
+	}
+	// With the store back, the next cycle ends the approval.
+	e.src.Store = e.s
+	if g = e.gather(); g.Goals.State(num) != GoalStateNotApproved || e.approved(num) {
+		t.Fatalf("%+v", g.Goals)
+	}
+}
+
+func TestStateIsUnknownWhenARefusalCannotUnapprove(t *testing.T) {
+	e := newEnv(t, false)
+	num := approvedGoal(t, e, "alice")
+	e.h.SimulateUnlabelAs(num, githost.LabelApproved, e.id("alice"))
+	e.h.EditIssueBody(num, "## How we will know it works\nwords\n")
+	e.h.SimulateLabelAs(num, githost.LabelApproved, e.id("alice"))
+	e.src.Store = &storeFails{StateStore: e.s, unapprove: func() error { return errBoom }}
+	g := e.gather()
+	if len(g.Goals.Results) != 1 || g.Goals.Results[0].Kind != GoalRefuseUnreadable {
+		t.Fatalf("%+v", g.Goals)
+	}
+	if !e.approved(num) || g.Goals.State(num) != GoalStateUnknown {
+		t.Fatalf("approved %v: %+v", e.approved(num), g.Goals)
+	}
+}
+
+func TestStateIsUnknownUntilTheEchoIsStored(t *testing.T) {
+	e := newEnv(t, false)
+	ctx := context.Background()
+	if err := e.s.SetPaused(ctx, false); err != nil {
+		t.Fatal(err)
+	}
+	num := e.h.SeedIssue("Goal", goodBody, "alice", "MEMBER")
+	e.h.SimulateLabelAs(num, githost.LabelGoal, alice)
+	e.h.SimulateLabelAs(num, githost.LabelApproved, alice)
+	e.h.FailNext("PostComment", false)
+	g := e.gather()
+	if goal, err := e.s.GetGoal(ctx, num); err != nil || !goal.Approved || goal.EchoComment != 0 {
+		t.Fatalf("setup: %+v %v", goal, err)
+	}
+	if got := g.Goals.State(num); got != GoalStateUnknown {
+		t.Fatalf("approved before the person was shown the lines: %d %+v", got, g.Goals)
+	}
+	g = e.gather()
+	if got := g.Goals.State(num); got != GoalStateApproved {
+		t.Fatalf("state %d: %+v", got, g.Goals)
+	}
+}
+
+func TestStateIsUnknownWhenTheReadBackFails(t *testing.T) {
+	e := newEnv(t, false)
+	num := approvedGoal(t, e, "alice")
+	// The first read of the goal works, the read back does not.
+	e.src.Store = &storeFails{StateStore: e.s, getGoalFrom: 2}
+	if g := e.gather(); g.Goals.State(num) != GoalStateUnknown {
+		t.Fatalf("%+v", g.Goals)
+	}
+	// And after an un-approve whose read back fails.
+	e.h.SimulateUnlabelAs(num, githost.LabelApproved, e.id("bob"))
+	e.src.Store = &storeFails{StateStore: e.s, getGoalFrom: 2}
+	if g := e.gather(); g.Goals.State(num) != GoalStateUnknown {
+		t.Fatalf("%+v", g.Goals)
+	}
+}
+
+func TestStoredApprovedGoalsBeyondTheCapAreUnknownAndSaid(t *testing.T) {
+	old := approvedGoalCap
+	approvedGoalCap = 2
+	defer func() { approvedGoalCap = old }()
+	e := newEnv(t, false)
+	ctx := context.Background()
+	if err := e.s.SetPaused(ctx, false); err != nil {
+		t.Fatal(err)
+	}
+	var nums []int
+	for i := 0; i < 4; i++ {
+		n := e.h.SeedIssue("Goal", goodBody, "alice", "MEMBER")
+		e.h.SimulateLabelAs(n, githost.LabelGoal, alice)
+		e.h.SimulateLabelAs(n, githost.LabelApproved, alice)
+		nums = append(nums, n)
+	}
+	// Approve all four in the store without the cap.
+	approvedGoalCap = 100
+	e.gather()
+	approvedGoalCap = 2
+	// Take the goal label off the host so none is in the list: only the store pass reads them.
+	for _, n := range nums {
+		e.h.SimulateUnlabelAs(n, githost.LabelGoal, e.id("bob"))
+	}
+	g := e.gather()
+	if !g.Goals.CapHit || len(g.Goals.Unread) != 2 || g.Goals.Unread[0] != nums[2] || g.Goals.Unread[1] != nums[3] {
+		t.Fatalf("%+v", g.Goals)
+	}
+	for i, n := range nums {
+		want := GoalStateNotApproved // read: the goal label is off
+		if i >= 2 {
+			want = GoalStateUnknown
+		}
+		if got := g.Goals.State(n); got != want {
+			t.Errorf("goal %d: state %d, want %d", n, got, want)
+		}
+	}
+	for _, n := range nums[2:] {
+		if !e.approved(n) {
+			t.Errorf("goal %d was changed without being read", n)
+		}
+	}
+	// A cycle under the cap does not say so.
+	approvedGoalCap = 100
+	if g = e.gather(); g.Goals.CapHit || len(g.Goals.Unread) != 0 {
+		t.Fatalf("%+v", g.Goals)
+	}
 }

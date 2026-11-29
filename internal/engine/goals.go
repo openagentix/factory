@@ -38,6 +38,12 @@ const (
 	GoalStateApproved
 )
 
+// MaxApprovedGoalsPerCycle is the most goals held as approved that one cycle
+// reads by number. The rest are Unknown and named in the report.
+const MaxApprovedGoalsPerCycle = 200
+
+var approvedGoalCap = MaxApprovedGoalsPerCycle
+
 // GoalReport is what the goal step did in one cycle.
 type GoalReport struct {
 	// Ran is false when the step was skipped. Skip then says why.
@@ -52,6 +58,11 @@ type GoalReport struct {
 	// AllUnknown is true when the goals the store holds as approved could not be listed.
 	AllUnknown bool
 	States     map[int]GoalState
+	// CapHit is true when more goals were held as approved than the step reads
+	// in one cycle (MaxApprovedGoalsPerCycle). Unread lists the numbers that were
+	// not read, and their state is GoalStateUnknown.
+	CapHit bool
+	Unread []int
 }
 
 // State is the state of a goal this cycle. It is GoalStateUnknown when the step did
@@ -117,11 +128,24 @@ func RunGoalStep(ctx context.Context, h Host, st GoalStore, labels LabelIDs, tru
 		rep.AllUnknown = true
 		return rep
 	}
+	read := 0 // goals held as approved that were read this cycle, either pass
 	for _, n := range approved {
-		if n < 1 || seen[n] {
+		if n < 1 {
+			continue
+		}
+		if seen[n] {
+			read++
 			continue
 		}
 		seen[n] = true
+		if read >= approvedGoalCap {
+			// Said, not skipped: the goal is unknown and named in the report.
+			rep.CapHit = true
+			rep.Unread = append(rep.Unread, n)
+			rep.States[n] = GoalStateUnknown
+			continue
+		}
+		read++
 		rep.look(ctx, h, st, labels, trust, n)
 	}
 	return rep
@@ -140,16 +164,10 @@ func (rep *GoalReport) look(ctx context.Context, h Host, st GoalStore, labels La
 		finish(GoalStateUnknown)
 		return
 	}
-	// What a goal that cannot be read comes to: held when the store says
-	// approved, not approved otherwise.
-	unreadable := GoalStateNotApproved
-	if stored.Found && stored.Goal.Approved {
-		unreadable = GoalStateUnknown
-	}
 	facts, err := h.IssueFacts(ctx, number)
 	if err != nil || facts.Number != number {
 		res.Err = GoalErrFacts
-		finish(unreadable)
+		finish(GoalStateUnknown)
 		return
 	}
 	goalID, approvedID := labels.ID(githost.LabelGoal), labels.ID(githost.LabelApproved)
@@ -162,25 +180,38 @@ func (rep *GoalReport) look(ctx context.Context, h Host, st GoalStore, labels La
 	if applyErr != nil {
 		res.Err = GoalErrApply
 	}
-	switch out.Kind {
-	case GoalKindUnknown:
-		finish(GoalStateUnknown)
-	case GoalNotAGoal, GoalIdle:
-		finish(GoalStateNotApproved)
-	case GoalAlreadyApproved:
-		finish(GoalStateApproved) // a missing echo does not change the approval
-	default:
-		// The store holds the truth after a change. Read it again.
-		after := readStored(ctx, st, number)
-		switch {
-		case !after.Read || !after.Found:
-			finish(GoalStateUnknown)
-		case after.Goal.Approved:
-			finish(GoalStateApproved)
-		default:
-			finish(GoalStateNotApproved)
+	finish(goalState(out.Kind, applyErr, readStored(ctx, st, number)))
+}
+
+// goalState is the one rule for the state of a goal this cycle. The host read
+// was complete, or this is not reached.
+//
+// GoalStateApproved only when the plan said "approved" (already approved, an
+// approval, or an approval again), the apply had no error, and the store read
+// back says approved with the echo comment stored. So no ticket starts before
+// the person was shown the lines, and a failed write is never believed.
+//
+// GoalStateNotApproved only when the plan said not approved, un-approve or
+// refuse, the apply had no error, and the store read back says not approved.
+//
+// Everything else, every apply error and every failed read back included, is
+// GoalStateUnknown.
+func goalState(kind GoalKind, applyErr error, after StoredGoal) GoalState {
+	if applyErr != nil || !after.Read {
+		return GoalStateUnknown
+	}
+	approved := after.Found && after.Goal.Approved
+	switch kind {
+	case GoalAlreadyApproved, GoalApproveAndEcho, GoalReapprove:
+		if approved && after.Goal.EchoComment != 0 {
+			return GoalStateApproved
+		}
+	case GoalNotAGoal, GoalIdle, GoalUnapprove, GoalRefuseUnreadable, GoalRefuseChangedLines:
+		if !approved {
+			return GoalStateNotApproved
 		}
 	}
+	return GoalStateUnknown
 }
 
 // readPermissions reads the write permission of every listed actor of the

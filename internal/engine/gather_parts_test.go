@@ -23,6 +23,10 @@ type storeFails struct {
 	getPaused    func() (bool, bool, error)
 	since        *time.Time
 	listApproved func() ([]int, error)
+	unapprove    func() error
+	// getGoalFrom makes GetGoal fail from this call on (1 is the first). 0 is never.
+	getGoalFrom int
+	getGoalN    int
 }
 
 func (s *storeFails) ListRuns(ctx context.Context, f store.RunFilter) ([]*api.Run, []string, error) {
@@ -478,4 +482,21 @@ func (s *storeFails) ListApprovedGoals(ctx context.Context) ([]int, error) {
 		return s.listApproved()
 	}
 	return s.StateStore.ListApprovedGoals(ctx)
+}
+
+func (s *storeFails) UnapproveGoal(ctx context.Context, n int) error {
+	if s.unapprove != nil {
+		if err := s.unapprove(); err != nil {
+			return err
+		}
+	}
+	return s.StateStore.UnapproveGoal(ctx, n)
+}
+
+func (s *storeFails) GetGoal(ctx context.Context, n int) (store.Goal, error) {
+	s.getGoalN++
+	if s.getGoalFrom > 0 && s.getGoalN >= s.getGoalFrom {
+		return store.Goal{}, errBoom
+	}
+	return s.StateStore.GetGoal(ctx, n)
 }

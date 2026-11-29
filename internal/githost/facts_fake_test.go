@@ -68,15 +68,79 @@ func TestFakeOwnLabelCallsRecordTheFactoryID(t *testing.T) {
 func TestFakeRepositoryFactsFailAndDefaultToUnknown(t *testing.T) {
 	ctx := context.Background()
 	f := NewFake(DemoFixture(), newTestClock().Now)
+	f.SetAccess(Access{Push: true})
 	if p, err := f.BranchProtection(ctx); err != nil || p.Readable {
 		t.Fatalf("unset protection: %+v %v", p, err)
 	}
-	f.SetProtectionFacts(ProtectionFacts{Readable: true, ApprovalsRequired: 1})
+	f.SetProtectionFacts(ProtectionFacts{Readable: true, Source: ProtectionClassic, ApprovalsRequired: 1})
 	f.FailNext("BranchProtection", false)
 	if p, err := f.BranchProtection(ctx); err == nil || p.Readable {
 		t.Fatalf("planned failure: %+v %v", p, err)
 	}
 	if p, err := f.BranchProtection(ctx); err != nil || !p.Readable || p.Branch != f.DefaultBranchName() {
 		t.Fatalf("after: %+v %v", p, err)
+	}
+}
+
+func TestFakeRepositoryReadsHonourAMovedRepository(t *testing.T) {
+	ctx := context.Background()
+	f := NewFake(DemoFixture(), newTestClock().Now)
+	f.SetAccess(Access{Push: true})
+	f.SetVisibility(VisibilityPrivate)
+	f.SetUserID("alice", 1001)
+	f.SimulateRepositoryMoved()
+	if _, err := f.Access(ctx); !errors.Is(err, ErrRepositoryMoved) {
+		t.Errorf("Access: %v", err)
+	}
+	if _, err := f.CanPush(ctx); !errors.Is(err, ErrRepositoryMoved) {
+		t.Errorf("CanPush: %v", err)
+	}
+	if _, err := f.Visibility(ctx); !errors.Is(err, ErrRepositoryMoved) {
+		t.Errorf("Visibility: %v", err)
+	}
+	if _, err := f.BranchProtection(ctx); !errors.Is(err, ErrRepositoryMoved) {
+		t.Errorf("BranchProtection: %v", err)
+	}
+	if _, _, err := f.User(ctx, "alice"); !errors.Is(err, ErrRepositoryMoved) {
+		t.Errorf("User: %v", err)
+	}
+	if _, err := f.FixedLabelIDs(ctx); !errors.Is(err, ErrRepositoryMoved) {
+		t.Errorf("FixedLabelIDs: %v", err)
+	}
+}
+
+// The host does not send an issue whose author is gone as a facts read.
+func TestFakeIssueWithNoAuthorIsAnError(t *testing.T) {
+	f := NewFake(DemoFixture(), newTestClock().Now)
+	n := f.SeedIssue("T", "B", "", "NONE")
+	if got, err := f.IssueFacts(context.Background(), n); err == nil || got.Complete {
+		t.Fatalf("%+v %v", got, err)
+	}
+}
+
+// A window of events counts the events of every label and the title changes.
+func TestFakeWindowCountsEveryKindOfEvent(t *testing.T) {
+	ctx := context.Background()
+	f := NewFake(DemoFixture(), newTestClock().Now)
+	n := f.SeedIssue("T", "B", "repo-owner", "OWNER")
+	f.SetTimelineWindow(2)
+	f.SimulateLabelAs(n, "bug", Identity{"alice", 1001})
+	f.RenameIssue(n, "T2")
+	got, err := f.IssueFacts(ctx, n)
+	must(t, err)
+	if got.EventsCut || !got.TitleChangeKnown || len(got.LabelEvents) != 1 {
+		t.Fatalf("two events fit: %+v", got)
+	}
+	f.SimulateLabelAs(n, "other", Identity{"alice", 1001})
+	got, err = f.IssueFacts(ctx, n)
+	must(t, err)
+	if !got.EventsCut || len(got.LabelEvents) != 1 || !got.TitleChanged {
+		t.Fatalf("three events do not: %+v", got)
+	}
+	f.SimulateLabelAs(n, "third", Identity{"alice", 1001})
+	got, err = f.IssueFacts(ctx, n)
+	must(t, err)
+	if !got.EventsCut || got.TitleChanged || got.TitleChangeKnown {
+		t.Fatalf("the title change is out of the window: %+v", got)
 	}
 }

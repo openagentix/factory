@@ -106,7 +106,8 @@ func newGitHubWorld(t *testing.T) *world {
 				"type": map[AccountKind]string{AccountUser: "User", AccountBot: "Bot", AccountOrganization: "Organization"}[kind]}
 			srv.mu.Unlock()
 		},
-		setPush: func(can bool) { srv.mu.Lock(); srv.repoPush = &can; srv.mu.Unlock() },
+		setPush:   func(can bool) { srv.mu.Lock(); srv.repoAccess = &Access{Push: can}; srv.mu.Unlock() },
+		setAccess: func(a Access) { srv.mu.Lock(); srv.repoAccess = &a; srv.mu.Unlock() },
 		setVisibility: func(v Visibility) {
 			srv.mu.Lock()
 			srv.repoVisibility = v.String()
@@ -115,11 +116,15 @@ func newGitHubWorld(t *testing.T) *world {
 		setProtection: func(p ProtectionFacts) {
 			srv.mu.Lock()
 			defer srv.mu.Unlock()
-			if !p.Readable {
+			srv.protection, srv.protectionStatus, srv.rules = nil, 0, nil
+			switch {
+			case !p.Readable:
 				srv.protectionStatus = 403
-				return
+			case p.Source == ProtectionRulesets:
+				srv.protectionStatus, srv.rules = 404, rulesJSON(p)
+			default:
+				srv.protection = protectionJSON(p)
 			}
-			srv.protectionStatus, srv.protection = 0, protectionJSON(p)
 		},
 		renameLabel: func(o, n string) { srv.mu.Lock(); srv.renameLabel(o, n); srv.mu.Unlock() },
 		deleteLabel: func(name string) { srv.mu.Lock(); delete(srv.labelIDs, asciiLower(name)); srv.mu.Unlock() },

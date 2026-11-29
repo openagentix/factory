@@ -438,15 +438,20 @@ type Proposer interface {
 	// of account it is. A user that is not there is ErrNotFound. An answer
 	// for another login than the one asked is an error.
 	User(ctx context.Context, login string) (Identity, AccountKind, error)
+	// Access reads what the propose token's user may do in the repository:
+	// push, maintain and administer. An answer that leaves one out is an error.
+	Access(ctx context.Context) (Access, error)
 	// CanPush says whether the propose token's user may push to the repository,
 	// as the host says it. An answer that does not say is an error, never false.
 	CanPush(ctx context.Context) (bool, error)
 	// Visibility reads the repository's visibility. A repository whose
 	// visibility the host does not say is an error.
 	Visibility(ctx context.Context) (Visibility, error)
-	// BranchProtection reads the classic protection rules of the default branch
-	// as far as the propose token can read them. A 403 or 404 on the rules is
-	// not an error: it gives facts with Readable false.
+	// BranchProtection reads the rules of the default branch as far as the
+	// propose token can read them: first the classic protection rules, and when
+	// the token cannot read those (403, 404), the active rules of the branch.
+	// ProtectionFacts.Source says which answered. Rules that neither read can
+	// give are not an error: facts with Readable false.
 	BranchProtection(ctx context.Context) (ProtectionFacts, error)
 	// Claim claims a ticket for a run (record 0003, "Claims"). It posts the
 	// claim, reads, waits ClaimSettle, and reads again. A claim counts only

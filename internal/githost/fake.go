@@ -116,8 +116,8 @@ type fakeState struct {
 	userKinds     map[string]AccountKind
 	factsCut      map[int]string // issue number -> what the one response cuts short
 	visibility    Visibility
-	pushKnown     bool // the host says whether the user may push
-	canPush       bool
+	accessKnown   bool // the host says what the user may do
+	access        Access
 	protection    ProtectionFacts
 	userNames     map[string]string // lowercase login -> the spelling the host keeps
 	labelIDs      map[string]string // lowercase label name -> node id
@@ -1244,11 +1244,11 @@ func (f *Fake) SetVisibility(v Visibility) { f.mu.Lock(); f.visibility = v; f.mu
 
 // SetPushAccess sets whether the propose user may push. Before it is called
 // the host does not say, which CanPush reports as an error.
-func (f *Fake) SetPushAccess(can bool) {
-	f.mu.Lock()
-	f.pushKnown, f.canPush = true, can
-	f.mu.Unlock()
-}
+func (f *Fake) SetPushAccess(can bool) { f.SetAccess(Access{Push: can}) }
+
+// SetAccess sets what the propose user may do. Before it is called the host
+// does not say, which Access and CanPush report as an error.
+func (f *Fake) SetAccess(a Access) { f.mu.Lock(); f.accessKnown, f.access = true, a; f.mu.Unlock() }
 
 // SetProtectionFacts sets what the protection read gives. Set
 // ProtectionFacts{} (Readable false) for rules the token cannot read.

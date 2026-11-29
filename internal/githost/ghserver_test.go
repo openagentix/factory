@@ -62,7 +62,9 @@ type ghServer struct {
 	labelNames map[string]string // node id -> the name now
 	// repoVisibility and repoPush are what the repository read says.
 	repoVisibility string
-	repoPush       *bool
+	repoAccess     *Access
+	// rules is what the active rules read answers with; nil means 404.
+	rules []any
 	// protection is the body the protection read answers with, and
 	// protectionStatus its status (0 means 200).
 	protection       map[string]any
@@ -156,8 +158,8 @@ func newGHServer(t *testing.T, git gitFixture, clock *testClock, fx Fixture) *gh
 			m["visibility"] = s.repoVisibility
 			m["private"] = s.repoVisibility != "public"
 		}
-		if s.repoPush != nil {
-			m["permissions"] = map[string]any{"admin": false, "maintain": false, "push": *s.repoPush, "triage": *s.repoPush, "pull": true}
+		if s.repoAccess != nil {
+			m["permissions"] = map[string]any{"admin": s.repoAccess.Admin, "maintain": s.repoAccess.Maintain, "push": s.repoAccess.Push, "triage": s.repoAccess.Push, "pull": true}
 		}
 		writeJSON(w, 200, m)
 	})
@@ -185,6 +187,13 @@ func newGHServer(t *testing.T, git gitFixture, clock *testClock, fx Fixture) *gh
 			return
 		}
 		writeJSON(w, 200, s.protection)
+	})
+	h("GET "+R+"/rules/branches/{branch}", func(w http.ResponseWriter, r *http.Request, _ string) {
+		if s.rules == nil {
+			writeJSON(w, 404, map[string]any{"message": "Not Found"})
+			return
+		}
+		s.paginate(w, r, s.rules)
 	})
 	h("POST /graphql", s.graphql)
 	h("GET "+R+"/branches/{branch}", func(w http.ResponseWriter, r *http.Request, _ string) {

@@ -36,6 +36,7 @@ func newFakeWorld(t *testing.T) *world {
 			f.SetUserKind(id.Login, kind)
 		},
 		setPush:       f.SetPushAccess,
+		setAccess:     f.SetAccess,
 		setVisibility: f.SetVisibility,
 		setProtection: f.SetProtectionFacts,
 		seedPR: func(author, head, base string) int {

@@ -74,6 +74,7 @@ type world struct {
 	// setPush, setVisibility and setProtection set what the repository reads say.
 	// An unreadable protection is ProtectionFacts{} (Readable false).
 	setPush       func(can bool)
+	setAccess     func(a Access)
 	setVisibility func(v Visibility)
 	setProtection func(p ProtectionFacts)
 	// seedPR opens a pull request as any user. The branches must exist.
@@ -898,6 +899,7 @@ func runSuite(t *testing.T, mk func(t *testing.T) *world) {
 				"FixedLabelIDs":    func() error { _, err := w.noAccept.FixedLabelIDs(ctx); return err },
 				"IssueFacts":       func() error { _, err := w.noAccept.IssueFacts(ctx, 2); return err },
 				"User":             func() error { _, _, err := w.noAccept.User(ctx, "repo-owner"); return err },
+				"Access":           func() error { _, err := w.noAccept.Access(ctx); return err },
 				"CanPush":          func() error { _, err := w.noAccept.CanPush(ctx); return err },
 				"Visibility":       func() error { _, err := w.noAccept.Visibility(ctx); return err },
 				"BranchProtection": func() error { _, err := w.noAccept.BranchProtection(ctx); return err },

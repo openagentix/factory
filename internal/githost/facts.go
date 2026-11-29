@@ -193,14 +193,51 @@ func (v Visibility) String() string {
 // IsPublic is true only for a public repository.
 func (v Visibility) IsPublic() bool { return v == VisibilityPublic }
 
-// ProtectionFacts are the facts of the default branch's classic protection
-// rules, as far as the propose token can read them. When Readable is false
+// Access is what the host says the propose token's user may do in the
+// repository. All three are always read, or the read fails.
+type Access struct {
+	Push     bool
+	Maintain bool
+	// Admin is true when the user can change the repository's settings, the
+	// protection rules of its branches included.
+	Admin bool
+}
+
+// ProtectionSource says which read the protection facts come from.
+type ProtectionSource int
+
+const (
+	// ProtectionClassic is the branch protection read (needs rights over the
+	// repository's settings, which a read-only token usually lacks).
+	ProtectionClassic ProtectionSource = iota + 1
+	// ProtectionRulesets is the read of the active rules that apply to the
+	// branch, which any user with read access can make.
+	ProtectionRulesets
+)
+
+func (s ProtectionSource) String() string {
+	switch s {
+	case ProtectionClassic:
+		return "classic"
+	case ProtectionRulesets:
+		return "rulesets"
+	}
+	return "unknown"
+}
+
+// ProtectionFacts are the facts of the rules of the default branch, as far as
+// the propose token can read them, from one source. When Readable is false
 // every other field is empty and means nothing: not readable is never
 // "protected" and never "not protected".
 type ProtectionFacts struct {
 	Readable bool
+	// Source says which read answered. It is set when Readable is true.
+	Source ProtectionSource
 	// Branch is the default branch the facts are about.
 	Branch string
+	// TokenAdmin is true when the propose token's user is an administrator of
+	// the repository. Such a user could remove the rules.
+	TokenAdmin bool
 	// ApprovalsRequired is the number of approving reviews a pull request needs
 	// (0 when no review is required).
 	ApprovalsRequired int
@@ -209,21 +246,44 @@ type ProtectionFacts struct {
 	LastPushApproval bool
 	// DismissStale is true when a new push dismisses earlier approvals.
 	DismissStale bool
+	// ForcePushesBlocked and DeletionBlocked are true only when the source says
+	// so: force pushes to the branch, and its deletion, are not allowed. A
+	// value the source leaves out is false.
+	ForcePushesBlocked bool
+	DeletionBlocked    bool
 	// EnforceAdmins is true when administrators are held to the rules too.
+	// Only the classic source says; it is false for rulesets.
 	EnforceAdmins bool
-	// ReviewBypass is true when users, teams or apps may skip the pull request
-	// reviews.
+	// ReviewBypass is true when users, teams or apps are named as allowed to
+	// skip the pull request reviews. Only the classic source says.
 	ReviewBypass bool
+	// BypassUnknown is true when who may bypass the rules cannot be read. It is
+	// always true for rulesets: a user without rights over the settings cannot
+	// read the bypass actors of a ruleset. That is a limit the record names
+	// (the factory cannot see who else has a bypass). For the classic source it
+	// is true when the answer leaves the bypass allowances out.
+	BypassUnknown bool
 }
 
 // AnswersCheck5 says whether these facts show what check 5 of record 0003
-// asks for: an approving review is required, of the latest push, from someone
-// other than the author and the latest pusher; a new push removes earlier
-// approvals; and administrators and named bypassers cannot skip the rules.
-// Facts that are not readable never do. The factory cannot see rulesets or
-// every other way to bypass; that is a limit.
+// asks for. All of these must hold, and anything not read counts as not
+// holding: the token's user is not an administrator; an approving review is
+// required (1 or more), of the latest push, and a new push dismisses earlier
+// approvals; force pushes and deletion of the branch are blocked; and, for the
+// classic source only, administrators are held to the rules and no bypass is
+// named and the bypass is known. Rulesets cannot show their bypass actors, so
+// BypassUnknown does not fail them: that is the limit the record names.
 func (p ProtectionFacts) AnswersCheck5() bool {
-	return p.Readable && p.ApprovalsRequired >= 1 && p.LastPushApproval && p.DismissStale && p.EnforceAdmins && !p.ReviewBypass
+	if !p.Readable || p.TokenAdmin || p.ApprovalsRequired < 1 || !p.LastPushApproval || !p.DismissStale || !p.ForcePushesBlocked || !p.DeletionBlocked {
+		return false
+	}
+	switch p.Source {
+	case ProtectionClassic:
+		return p.EnforceAdmins && !p.ReviewBypass && !p.BypassUnknown
+	case ProtectionRulesets:
+		return true
+	}
+	return false
 }
 
 // GraphQLError is a failed GraphQL answer. The text is the host's, with every

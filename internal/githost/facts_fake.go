@@ -135,6 +135,9 @@ func (f *Fake) User(_ context.Context, login string) (Identity, AccountKind, err
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if f.moved {
+		return Identity{}, 0, ErrRepositoryMoved
+	}
 	k := asciiLower(login)
 	_, seen := f.userIDs[k]
 	_, hasPerm := f.permissions[k]
@@ -146,18 +149,33 @@ func (f *Fake) User(_ context.Context, login string) (Identity, AccountKind, err
 	return Identity{Login: f.userNames[k], ID: f.idFor(login)}, f.kindOf(login), nil
 }
 
-func (f *Fake) CanPush(context.Context) (bool, error) {
+func (f *Fake) Access(context.Context) (Access, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	if !f.pushKnown {
-		return false, errors.New("githost: the host did not say whether the token's user may push")
+	return f.accessLocked()
+}
+
+func (f *Fake) accessLocked() (Access, error) {
+	if f.moved {
+		return Access{}, ErrRepositoryMoved
 	}
-	return f.canPush, nil
+	if !f.accessKnown {
+		return Access{}, errors.New("githost: the host did not say what the token's user may do")
+	}
+	return f.access, nil
+}
+
+func (f *Fake) CanPush(ctx context.Context) (bool, error) {
+	a, err := f.Access(ctx)
+	return a.Push, err
 }
 
 func (f *Fake) Visibility(context.Context) (Visibility, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if f.moved {
+		return 0, ErrRepositoryMoved
+	}
 	if f.visibility == 0 {
 		return 0, errors.New("githost: the host did not say whether the repository is public")
 	}
@@ -167,6 +185,10 @@ func (f *Fake) Visibility(context.Context) (Visibility, error) {
 func (f *Fake) BranchProtection(context.Context) (ProtectionFacts, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	acc, err := f.accessLocked()
+	if err != nil {
+		return ProtectionFacts{}, err
+	}
 	if fail, _ := f.takeFailure("BranchProtection"); fail {
 		return ProtectionFacts{}, errFakeFailure
 	}
@@ -174,7 +196,10 @@ func (f *Fake) BranchProtection(context.Context) (ProtectionFacts, error) {
 		return ProtectionFacts{}, nil
 	}
 	p := f.protection
-	p.Branch = f.defaultBranch
+	p.Branch, p.TokenAdmin = f.defaultBranch, acc.Admin
+	if p.Source == ProtectionRulesets {
+		p.BypassUnknown = true // a user without rights over the settings cannot see them
+	}
 	return p, nil
 }
 

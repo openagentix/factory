@@ -13,6 +13,11 @@ import (
 // repoServer answers the repository read with repoBody and the protection read
 // with the given status and body, and everything else with 404.
 func repoServer(t *testing.T, repoBody string, protStatus int, protBody string) (*GitHub, *[]string) {
+	return repoServerRules(t, repoBody, protStatus, protBody, 404, `{"message":"Not Found"}`)
+}
+
+// repoServerRules is repoServer that also answers the read of the active rules.
+func repoServerRules(t *testing.T, repoBody string, protStatus int, protBody string, rulesStatus int, rulesBody string) (*GitHub, *[]string) {
 	t.Helper()
 	var paths []string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -25,6 +30,11 @@ func repoServer(t *testing.T, repoBody string, protStatus int, protBody string) 
 				w.WriteHeader(protStatus)
 			}
 			fmt.Fprint(w, protBody)
+		case "/repos/demo/demo/rules/branches/main":
+			if rulesStatus >= 400 {
+				w.WriteHeader(rulesStatus)
+			}
+			fmt.Fprint(w, rulesBody)
 		default:
 			w.WriteHeader(404)
 			fmt.Fprint(w, `{"message":"Not Found"}`)
@@ -34,7 +44,7 @@ func repoServer(t *testing.T, repoBody string, protStatus int, protBody string) 
 	return newGitHubClient(t, srv.URL, "github.com", newTestClock().Now, false), &paths
 }
 
-const repoOK = `{"default_branch":"main","full_name":"demo/demo","visibility":"private","private":true,"permissions":{"push":true}}`
+const repoOK = `{"default_branch":"main","full_name":"demo/demo","visibility":"private","private":true,"permissions":{"admin":false,"maintain":false,"push":true}}`
 
 func TestUserAnswersAreChecked_GitHub(t *testing.T) {
 	ctx := context.Background()
@@ -95,9 +105,11 @@ func TestRepositoryReadsAreChecked_GitHub(t *testing.T) {
 	}
 	for name, body := range map[string]string{
 		"no permissions":   `{"default_branch":"main","full_name":"demo/demo"}`,
-		"no push":          `{"default_branch":"main","full_name":"demo/demo","permissions":{"admin":true}}`,
-		"no name":          `{"default_branch":"main","permissions":{"push":true}}`,
-		"another name":     `{"default_branch":"main","full_name":"other/demo","permissions":{"push":true}}`,
+		"no push":          `{"default_branch":"main","full_name":"demo/demo","permissions":{"admin":true,"maintain":true}}`,
+		"no admin":         `{"default_branch":"main","full_name":"demo/demo","permissions":{"push":true,"maintain":false}}`,
+		"no maintain":      `{"default_branch":"main","full_name":"demo/demo","permissions":{"push":true,"admin":false}}`,
+		"no name":          `{"default_branch":"main","permissions":{"push":true,"admin":false,"maintain":false}}`,
+		"another name":     `{"default_branch":"main","full_name":"other/demo","permissions":{"push":true,"admin":false,"maintain":false}}`,
 		"not json":         `x`,
 		"permissions null": `{"default_branch":"main","full_name":"demo/demo","permissions":null}`,
 	} {
@@ -105,10 +117,10 @@ func TestRepositoryReadsAreChecked_GitHub(t *testing.T) {
 			t.Errorf("CanPush, %s: %v %v", name, can, err)
 		}
 	}
-	if _, err := push(`{"default_branch":"main","full_name":"other/demo","permissions":{"push":true}}`); !errors.Is(err, ErrRepositoryMoved) {
+	if _, err := push(`{"default_branch":"main","full_name":"other/demo","permissions":{"push":true,"admin":false,"maintain":false}}`); !errors.Is(err, ErrRepositoryMoved) {
 		t.Errorf("moved: %v", err)
 	}
-	if can, err := push(`{"default_branch":"main","full_name":"Demo/Demo","permissions":{"push":false}}`); err != nil || can {
+	if can, err := push(`{"default_branch":"main","full_name":"Demo/Demo","permissions":{"push":false,"admin":false,"maintain":false}}`); err != nil || can {
 		t.Errorf("push false: %v %v", can, err)
 	}
 	for name, body := range map[string]string{
@@ -144,9 +156,12 @@ func TestRepositoryReadsAreChecked_GitHub(t *testing.T) {
 	}
 }
 
+const classicGood = `{"required_pull_request_reviews":{"dismiss_stale_reviews":true,"required_approving_review_count":1,"require_last_push_approval":true,` +
+	`"bypass_pull_request_allowances":{"users":[],"teams":[],"apps":[]}},"enforce_admins":{"enabled":true},` +
+	`"allow_force_pushes":{"enabled":false},"allow_deletions":{"enabled":false}}`
+
 func TestProtectionReadIsNeverProtectedWhenItCannotBeRead_GitHub(t *testing.T) {
 	ctx := context.Background()
-	const good = `{"required_pull_request_reviews":{"dismiss_stale_reviews":true,"required_approving_review_count":1,"require_last_push_approval":true},"enforce_admins":{"enabled":true}}`
 	read := func(status int, body string) (ProtectionFacts, error) {
 		g, _ := repoServer(t, repoOK, status, body)
 		return g.BranchProtection(ctx)
@@ -161,13 +176,14 @@ func TestProtectionReadIsNeverProtectedWhenItCannotBeRead_GitHub(t *testing.T) {
 			t.Errorf("status %d: %+v %v", st, p, err)
 		}
 	}
-	if p, err := read(200, good); err != nil || !p.AnswersCheck5() || p.Branch != "main" || p.ApprovalsRequired != 1 {
+	p, err := read(200, classicGood)
+	if err != nil || !p.AnswersCheck5() || p.Source != ProtectionClassic || p.Branch != "main" || p.ApprovalsRequired != 1 || p.TokenAdmin {
 		t.Errorf("good: %+v %v", p, err)
 	}
 	for name, body := range map[string]string{
-		"no enforce_admins": `{"required_pull_request_reviews":{"dismiss_stale_reviews":true,"required_approving_review_count":1,"require_last_push_approval":true}}`,
-		"enabled missing":   `{"enforce_admins":{}}`,
-		"no count":          `{"required_pull_request_reviews":{"dismiss_stale_reviews":true,"require_last_push_approval":true},"enforce_admins":{"enabled":true}}`,
+		"no enforce_admins": strings.Replace(classicGood, `"enforce_admins":{"enabled":true},`, "", 1),
+		"enabled missing":   strings.Replace(classicGood, `"enforce_admins":{"enabled":true}`, `"enforce_admins":{}`, 1),
+		"no count":          strings.Replace(classicGood, `"required_approving_review_count":1,`, "", 1),
 		"not json":          `<html>`,
 		"empty":             ``,
 	} {
@@ -175,24 +191,38 @@ func TestProtectionReadIsNeverProtectedWhenItCannotBeRead_GitHub(t *testing.T) {
 			t.Errorf("%s: %+v %v", name, p, err)
 		}
 	}
-	// A field that is left out reads as the strict value.
-	p, err := read(200, `{"required_pull_request_reviews":{"required_approving_review_count":2},"enforce_admins":{"enabled":true}}`)
-	if err != nil || !p.Readable || p.DismissStale || p.LastPushApproval || p.ApprovalsRequired != 2 || p.AnswersCheck5() {
-		t.Errorf("fields left out: %+v %v", p, err)
+	// What is left out reads as the strict value, and the check fails.
+	weak := map[string]string{
+		"dismiss left out":      strings.Replace(classicGood, `"dismiss_stale_reviews":true,`, "", 1),
+		"last push left out":    strings.Replace(classicGood, `"require_last_push_approval":true,`, "", 1),
+		"force pushes left out": strings.Replace(classicGood, `"allow_force_pushes":{"enabled":false},`, "", 1),
+		"force pushes allowed":  strings.Replace(classicGood, `"allow_force_pushes":{"enabled":false}`, `"allow_force_pushes":{"enabled":true}`, 1),
+		"deletions left out":    strings.Replace(classicGood, `,"allow_deletions":{"enabled":false}`, "", 1),
+		"deletions allowed":     strings.Replace(classicGood, `"allow_deletions":{"enabled":false}`, `"allow_deletions":{"enabled":true}`, 1),
+		"bypass left out":       strings.Replace(classicGood, `,"bypass_pull_request_allowances":{"users":[],"teams":[],"apps":[]}`, "", 1),
+		"admins not enforced":   strings.Replace(classicGood, `"enforce_admins":{"enabled":true}`, `"enforce_admins":{"enabled":false}`, 1),
+		"user may bypass":       strings.Replace(classicGood, `"users":[]`, `"users":[{"login":"x"}]`, 1),
+		"team may bypass":       strings.Replace(classicGood, `"teams":[]`, `"teams":[{"slug":"x"}]`, 1),
+		"app may bypass":        strings.Replace(classicGood, `"apps":[]`, `"apps":[{"slug":"x"}]`, 1),
+		"no review rule":        `{"enforce_admins":{"enabled":true},"allow_force_pushes":{"enabled":false},"allow_deletions":{"enabled":false}}`,
 	}
-	p, err = read(200, `{"enforce_admins":{"enabled":true}}`)
-	if err != nil || !p.Readable || p.ApprovalsRequired != 0 || p.AnswersCheck5() {
-		t.Errorf("no review rule: %+v %v", p, err)
-	}
-	for _, by := range []string{`"users":[{"login":"x"}]`, `"teams":[{"slug":"x"}]`, `"apps":[{"slug":"x"}]`} {
-		p, err = read(200, `{"required_pull_request_reviews":{"dismiss_stale_reviews":true,"required_approving_review_count":1,"require_last_push_approval":true,"bypass_pull_request_allowances":{`+by+`}},"enforce_admins":{"enabled":true}}`)
-		if err != nil || !p.ReviewBypass || p.AnswersCheck5() {
-			t.Errorf("bypass %s: %+v %v", by, p, err)
+	for name, body := range weak {
+		p, err := read(200, body)
+		if err != nil || !p.Readable || p.AnswersCheck5() {
+			t.Errorf("%s: %+v %v", name, p, err)
 		}
+	}
+	p, _ = read(200, weak["bypass left out"])
+	if !p.BypassUnknown || p.ReviewBypass {
+		t.Errorf("bypass left out: %+v", p)
+	}
+	p, _ = read(200, weak["user may bypass"])
+	if !p.ReviewBypass || p.BypassUnknown {
+		t.Errorf("bypass named: %+v", p)
 	}
 	// A rate limit is an error and is never "not readable".
 	g, _ := testGH(t, func(w http.ResponseWriter, r *http.Request) {
-		if strings.HasSuffix(r.URL.Path, "/protection") {
+		if strings.Contains(r.URL.Path, "/protection") || strings.Contains(r.URL.Path, "/rules/") {
 			w.Header().Set("X-RateLimit-Remaining", "0")
 			w.WriteHeader(403)
 			fmt.Fprint(w, `{"message":"API rate limit exceeded"}`)
@@ -205,12 +235,97 @@ func TestProtectionReadIsNeverProtectedWhenItCannotBeRead_GitHub(t *testing.T) {
 		t.Errorf("rate limit: %+v %v", p, err)
 	}
 	// A repository that moved, and a default branch that is the staging branch.
-	g, _ = repoServer(t, `{"default_branch":"main","full_name":"other/demo"}`, 200, good)
+	g, _ = repoServer(t, `{"default_branch":"main","full_name":"other/demo","permissions":{"push":true,"admin":false,"maintain":false}}`, 200, classicGood)
 	if _, err := g.BranchProtection(ctx); !errors.Is(err, ErrRepositoryMoved) {
 		t.Errorf("moved: %v", err)
 	}
-	g, _ = repoServer(t, `{"default_branch":"factory-staging","full_name":"demo/demo"}`, 200, good)
+	g, _ = repoServer(t, `{"default_branch":"factory-staging","full_name":"demo/demo","permissions":{"push":true,"admin":false,"maintain":false}}`, 200, classicGood)
 	if _, err := g.BranchProtection(ctx); !errors.Is(err, ErrRefused) {
 		t.Errorf("staging as default: %v", err)
+	}
+	// An administrator token, and an answer with no permissions.
+	admin := `{"default_branch":"main","full_name":"demo/demo","permissions":{"push":true,"maintain":true,"admin":true}}`
+	g, _ = repoServer(t, admin, 200, classicGood)
+	if p, err := g.BranchProtection(ctx); err != nil || !p.TokenAdmin || p.AnswersCheck5() {
+		t.Errorf("admin: %+v %v", p, err)
+	}
+	g, _ = repoServer(t, `{"default_branch":"main","full_name":"demo/demo"}`, 200, classicGood)
+	if p, err := g.BranchProtection(ctx); err == nil || p.Readable {
+		t.Errorf("no permissions: %+v %v", p, err)
+	}
+}
+
+const rulesGood = `[{"type":"pull_request","parameters":{"required_approving_review_count":1,"dismiss_stale_reviews_on_push":true,"require_last_push_approval":true}},` +
+	`{"type":"non_fast_forward"},{"type":"deletion"},{"type":"creation"}]`
+
+func TestProtectionFromRulesetsWhenTheClassicReadIsNotAllowed_GitHub(t *testing.T) {
+	ctx := context.Background()
+	read := func(classic int, status int, body string) (ProtectionFacts, error) {
+		g, _ := repoServerRules(t, repoOK, classic, `{"message":"Not Found"}`, status, body)
+		return g.BranchProtection(ctx)
+	}
+	for _, classic := range []int{403, 404} {
+		p, err := read(classic, 200, rulesGood)
+		want := ProtectionFacts{Readable: true, Source: ProtectionRulesets, Branch: "main", ApprovalsRequired: 1, LastPushApproval: true, DismissStale: true,
+			ForcePushesBlocked: true, DeletionBlocked: true, BypassUnknown: true}
+		if err != nil || p != want || !p.AnswersCheck5() {
+			t.Errorf("classic %d: %+v %v", classic, p, err)
+		}
+	}
+	for name, body := range map[string]string{
+		"no rules":             `[]`,
+		"no pull request rule": `[{"type":"non_fast_forward"},{"type":"deletion"}]`,
+		"no force push rule":   `[{"type":"pull_request","parameters":{"required_approving_review_count":1,"dismiss_stale_reviews_on_push":true,"require_last_push_approval":true}},{"type":"deletion"}]`,
+		"no deletion rule":     `[{"type":"pull_request","parameters":{"required_approving_review_count":1,"dismiss_stale_reviews_on_push":true,"require_last_push_approval":true}},{"type":"non_fast_forward"}]`,
+		"zero approvals":       strings.Replace(rulesGood, `"required_approving_review_count":1`, `"required_approving_review_count":0`, 1),
+		"no count":             strings.Replace(rulesGood, `"required_approving_review_count":1,`, "", 1),
+		"stale kept":           strings.Replace(rulesGood, `"dismiss_stale_reviews_on_push":true`, `"dismiss_stale_reviews_on_push":false`, 1),
+		"stale left out":       strings.Replace(rulesGood, `"dismiss_stale_reviews_on_push":true,`, "", 1),
+		"last push left out":   strings.Replace(rulesGood, `,"require_last_push_approval":true`, "", 1),
+		"no parameters":        `[{"type":"pull_request"},{"type":"non_fast_forward"},{"type":"deletion"}]`,
+	} {
+		p, err := read(404, 200, body)
+		if err != nil || !p.Readable || p.Source != ProtectionRulesets || p.AnswersCheck5() {
+			t.Errorf("%s: %+v %v", name, p, err)
+		}
+	}
+	// Rules from several rulesets add up: the strictest of each counts.
+	p, err := read(404, 200, `[{"type":"pull_request","parameters":{"required_approving_review_count":1}},`+
+		`{"type":"pull_request","parameters":{"required_approving_review_count":2,"dismiss_stale_reviews_on_push":true,"require_last_push_approval":true}},{"type":"non_fast_forward"},{"type":"deletion"}]`)
+	if err != nil || p.ApprovalsRequired != 2 || !p.AnswersCheck5() {
+		t.Errorf("several: %+v %v", p, err)
+	}
+	// Rules the token cannot read, odd answers and errors.
+	for _, st := range []int{403, 404} {
+		if p, err := read(404, st, `{"message":"Not Found"}`); err != nil || p.Readable || p != (ProtectionFacts{}) {
+			t.Errorf("rules %d: %+v %v", st, p, err)
+		}
+	}
+	for _, st := range []int{401, 500} {
+		if p, err := read(404, st, `{"message":"x"}`); err == nil || p.Readable {
+			t.Errorf("rules %d: %+v %v", st, p, err)
+		}
+	}
+	for name, body := range map[string]string{"not json": `<html>`, "null": `null`, "an object": `{"type":"deletion"}`, "bad item": `["x"]`} {
+		if p, err := read(404, 200, body); err == nil || p.Readable {
+			t.Errorf("%s: %+v %v", name, p, err)
+		}
+	}
+	// A classic answer that is readable is used, and the rules are not read.
+	g, paths := repoServerRules(t, repoOK, 200, classicGood, 200, rulesGood)
+	if p, err := g.BranchProtection(ctx); err != nil || p.Source != ProtectionClassic {
+		t.Errorf("classic first: %+v %v", p, err)
+	}
+	for _, x := range *paths {
+		if strings.Contains(x, "/rules/") {
+			t.Errorf("the rules were read although the classic read worked: %v", *paths)
+		}
+	}
+	// A cut list of rules is an error, never a short answer.
+	g, _ = repoServerRules(t, repoOK, 404, `{}`, 200, rulesGood)
+	g.maxPages = 0
+	g.maxBytes = 10
+	if p, err := g.BranchProtection(ctx); err == nil || p.Readable {
+		t.Errorf("cut rules: %+v %v", p, err)
 	}
 }

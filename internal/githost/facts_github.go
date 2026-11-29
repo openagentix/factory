@@ -450,8 +450,19 @@ type repoFacts struct {
 	Visibility    *string `json:"visibility"`
 	Private       *bool   `json:"private"`
 	Permissions   *struct {
-		Push *bool `json:"push"`
+		Push     *bool `json:"push"`
+		Maintain *bool `json:"maintain"`
+		Admin    *bool `json:"admin"`
 	} `json:"permissions"`
+}
+
+// access reads the three permissions. One that is left out is an error.
+func (r repoFacts) access() (Access, error) {
+	p := r.Permissions
+	if p == nil || p.Push == nil || p.Maintain == nil || p.Admin == nil {
+		return Access{}, errors.New("githost: the host did not say what the token's user may do (push, maintain, admin)")
+	}
+	return Access{Push: *p.Push, Maintain: *p.Maintain, Admin: *p.Admin}, nil
 }
 
 func (g *GitHub) readRepo(ctx context.Context) (repoFacts, error) {
@@ -472,15 +483,17 @@ func (g *GitHub) readRepo(ctx context.Context) (repoFacts, error) {
 	return r, nil
 }
 
-func (g *GitHub) CanPush(ctx context.Context) (bool, error) {
+func (g *GitHub) Access(ctx context.Context) (Access, error) {
 	r, err := g.readRepo(ctx)
 	if err != nil {
-		return false, err
+		return Access{}, err
 	}
-	if r.Permissions == nil || r.Permissions.Push == nil {
-		return false, errors.New("githost: the host did not say whether the token's user may push")
-	}
-	return *r.Permissions.Push, nil
+	return r.access()
+}
+
+func (g *GitHub) CanPush(ctx context.Context) (bool, error) {
+	a, err := g.Access(ctx)
+	return a.Push, err
 }
 
 func (g *GitHub) Visibility(ctx context.Context) (Visibility, error) {
@@ -524,6 +537,10 @@ func (g *GitHub) BranchProtection(ctx context.Context) (ProtectionFacts, error) 
 	if err != nil {
 		return ProtectionFacts{}, err
 	}
+	acc, err := r.access()
+	if err != nil {
+		return ProtectionFacts{}, err
+	}
 	if r.DefaultBranch == "" {
 		return ProtectionFacts{}, errors.New("githost: the host did not name the default branch")
 	}
@@ -533,6 +550,33 @@ func (g *GitHub) BranchProtection(ctx context.Context) (ProtectionFacts, error) 
 	if err := checkBranchName(r.DefaultBranch); err != nil {
 		return ProtectionFacts{}, err
 	}
+	p, readable, err := g.classicProtection(ctx, r.DefaultBranch)
+	if err != nil {
+		return ProtectionFacts{}, err
+	}
+	if !readable {
+		// A user without rights over the settings cannot read the classic
+		// rules, but can read the active rules that apply to the branch.
+		p, readable, err = g.rulesetProtection(ctx, r.DefaultBranch)
+		if err != nil {
+			return ProtectionFacts{}, err
+		}
+		if !readable {
+			return ProtectionFacts{}, nil // never "protected"
+		}
+	}
+	p.TokenAdmin = acc.Admin
+	return p, nil
+}
+
+// unreadable says whether an error is the host's "no" to a read of rules: a
+// 403 that is not a rate limit, or a 404.
+func unreadable(err error) bool {
+	var ae *APIError
+	return errors.As(err, &ae) && (ae.Status == 403 || ae.Status == 404)
+}
+
+func (g *GitHub) classicProtection(ctx context.Context, branch string) (ProtectionFacts, bool, error) {
 	var b struct {
 		Reviews *struct {
 			Dismiss  *bool `json:"dismiss_stale_reviews"`
@@ -547,36 +591,85 @@ func (g *GitHub) BranchProtection(ctx context.Context) (ProtectionFacts, error) 
 		Admins *struct {
 			Enabled *bool `json:"enabled"`
 		} `json:"enforce_admins"`
+		ForcePushes *struct {
+			Enabled *bool `json:"enabled"`
+		} `json:"allow_force_pushes"`
+		Deletions *struct {
+			Enabled *bool `json:"enabled"`
+		} `json:"allow_deletions"`
 	}
 	_, status, _, err := g.doStatus(ctx, g.propose, http.MethodGet,
-		g.base.String()+g.path("/branches/"+url.PathEscape(r.DefaultBranch)+"/protection"), nil, &b, maxBody)
-	var ae *APIError
-	if errors.As(err, &ae) && (ae.Status == 403 || ae.Status == 404) {
-		return ProtectionFacts{}, nil // the token cannot read the rules: never "protected"
+		g.base.String()+g.path("/branches/"+url.PathEscape(branch)+"/protection"), nil, &b, maxBody)
+	if unreadable(err) {
+		return ProtectionFacts{}, false, nil
 	}
 	if err != nil {
-		return ProtectionFacts{}, err
+		return ProtectionFacts{}, false, err
 	}
 	if status != http.StatusOK {
-		return ProtectionFacts{}, errOddAnswer
+		return ProtectionFacts{}, false, errOddAnswer
 	}
 	if b.Admins == nil || b.Admins.Enabled == nil {
-		return ProtectionFacts{}, errors.New("githost: the protection answer does not say whether administrators are held to the rules")
+		return ProtectionFacts{}, false, errors.New("githost: the protection answer does not say whether administrators are held to the rules")
 	}
-	p := ProtectionFacts{Readable: true, Branch: r.DefaultBranch, EnforceAdmins: *b.Admins.Enabled}
+	p := ProtectionFacts{Readable: true, Source: ProtectionClassic, Branch: branch, EnforceAdmins: *b.Admins.Enabled, BypassUnknown: true}
+	// A value the answer leaves out reads as the strict one: not blocked.
+	p.ForcePushesBlocked = b.ForcePushes != nil && b.ForcePushes.Enabled != nil && !*b.ForcePushes.Enabled
+	p.DeletionBlocked = b.Deletions != nil && b.Deletions.Enabled != nil && !*b.Deletions.Enabled
 	if rv := b.Reviews; rv != nil {
 		if rv.Count == nil || *rv.Count < 0 {
-			return ProtectionFacts{}, errors.New("githost: the protection answer does not say how many approvals are required")
+			return ProtectionFacts{}, false, errors.New("githost: the protection answer does not say how many approvals are required")
 		}
 		p.ApprovalsRequired = *rv.Count
-		// A field the host leaves out reads as the strict value: false.
 		p.DismissStale = rv.Dismiss != nil && *rv.Dismiss
 		p.LastPushApproval = rv.LastPush != nil && *rv.LastPush
+		// A missing list of bypass allowances is not "no bypass": it is not known.
 		if rv.Bypass != nil {
+			p.BypassUnknown = false
 			p.ReviewBypass = len(rv.Bypass.Users)+len(rv.Bypass.Teams)+len(rv.Bypass.Apps) > 0
 		}
 	}
-	return p, nil
+	return p, true, nil
+}
+
+func (g *GitHub) rulesetProtection(ctx context.Context, branch string) (ProtectionFacts, bool, error) {
+	// The strictest of the rules counts: rules of several rulesets add up.
+	p := ProtectionFacts{Readable: true, Source: ProtectionRulesets, Branch: branch, BypassUnknown: true}
+	err := g.getAll(ctx, g.path("/rules/branches/"+url.PathEscape(branch)), nil, func(raw json.RawMessage) error {
+		var rule struct {
+			Type       string `json:"type"`
+			Parameters *struct {
+				Count    *int  `json:"required_approving_review_count"`
+				Dismiss  *bool `json:"dismiss_stale_reviews_on_push"`
+				LastPush *bool `json:"require_last_push_approval"`
+			} `json:"parameters"`
+		}
+		if err := json.Unmarshal(raw, &rule); err != nil {
+			return errors.New("githost: bad rule JSON")
+		}
+		switch rule.Type {
+		case "pull_request":
+			if pr := rule.Parameters; pr != nil {
+				if pr.Count != nil && *pr.Count > p.ApprovalsRequired {
+					p.ApprovalsRequired = *pr.Count
+				}
+				p.DismissStale = p.DismissStale || (pr.Dismiss != nil && *pr.Dismiss)
+				p.LastPushApproval = p.LastPushApproval || (pr.LastPush != nil && *pr.LastPush)
+			}
+		case "non_fast_forward":
+			p.ForcePushesBlocked = true
+		case "deletion":
+			p.DeletionBlocked = true
+		}
+		return nil
+	})
+	if unreadable(err) {
+		return ProtectionFacts{}, false, nil
+	}
+	if err != nil { // a cut list too: a short list of rules is never an answer
+		return ProtectionFacts{}, false, err
+	}
+	return p, true, nil
 }
 
 // fixedLabelsQuery asks for each fixed label by name, with variables only.

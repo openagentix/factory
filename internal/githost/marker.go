@@ -15,6 +15,7 @@ import (
 //	<!-- oxf:run id=RUN -->
 //	<!-- oxf:answer -->
 //	<!-- oxf:claim machine=MACHINE run=RUN -->
+//	<!-- oxf:release machine=MACHINE run=RUN -->
 //	<!-- oxf:consequence run=RUN attempt=N commit=COMMIT answer=yes -->
 //	<!-- oxf:deps {"criteria":[1],"dependsOn":[12]} -->
 
@@ -27,6 +28,7 @@ const (
 	markerRun
 	markerAnswer
 	markerClaim
+	markerRelease
 	markerConsequence
 )
 
@@ -57,6 +59,14 @@ func ClaimMarkerText(machineID, runID string) (string, error) {
 		return "", errBadID
 	}
 	return "<!-- oxf:claim machine=" + machineID + " run=" + runID + " -->", nil
+}
+
+// ReleaseMarkerText returns the marker line for the release of a claim.
+func ReleaseMarkerText(machineID, runID string) (string, error) {
+	if !idRE.MatchString(machineID) || !idRE.MatchString(runID) {
+		return "", errBadID
+	}
+	return "<!-- oxf:release machine=" + machineID + " run=" + runID + " -->", nil
 }
 
 // neutralise breaks every comment opener in text that is not ours, so it
@@ -116,12 +126,18 @@ func parseMarker(body string) (markerKind, string, *ClaimMarker) {
 		if _, ok := ParseConsequence(body); ok {
 			return markerConsequence, "", nil
 		}
-	case "claim":
-		if len(fields) == 3 {
-			m, ok1 := kv(fields[1], "machine")
-			r, ok2 := kv(fields[2], "run")
+	case "claim", "release":
+		// Exact form: single ASCII spaces, nothing else (record 0003).
+		parts := strings.Split(inner, " ")
+		if len(parts) == 3 && parts[0] == fields[0] {
+			m, ok1 := kv(parts[1], "machine")
+			r, ok2 := kv(parts[2], "run")
 			if ok1 && ok2 {
-				return markerClaim, r, &ClaimMarker{Machine: m, Run: r}
+				kind := markerClaim
+				if fields[0] == "release" {
+					kind = markerRelease
+				}
+				return kind, r, &ClaimMarker{Machine: m, Run: r}
 			}
 		}
 	}

@@ -202,8 +202,11 @@ func (k CommentKind) String() string {
 
 // Comment is one ticket comment. Body is untrusted text.
 type Comment struct {
-	ID          int64
-	Author      string
+	ID     int64
+	Author string
+	// AuthorID is the host's numeric id of the author. It is 0 when the host
+	// did not say, and 0 is never a valid id.
+	AuthorID    int64
 	Association string
 	Body        string
 	Created     time.Time
@@ -217,6 +220,8 @@ type Comment struct {
 	RunID string
 	// Claim is set when the comment is a claim marker.
 	Claim *ClaimMarker
+	// Release is set when the comment is a release marker.
+	Release *ClaimMarker
 	// Consequence is set when the comment is a consequence answer marker.
 	Consequence *ConsequenceMarker
 }
@@ -224,13 +229,59 @@ type Comment struct {
 // ClaimMarker is the content of a claim marker comment.
 type ClaimMarker struct{ Machine, Run string }
 
+// Identity is a user on the host: the login and the numeric id. Both must
+// match for a claim marker to count.
+type Identity struct {
+	Login string
+	ID    int64
+}
+
+// ClaimSettle is the wait between the two reads of Claim (record 0003).
+const ClaimSettle = 5 * time.Second
+
 // ClaimResult is the outcome of Claim.
 type ClaimResult struct {
-	// Won is true when this run's marker is the earliest live marker.
+	// Won is true only when two reads, a settle time apart, both name this
+	// run's own claim as the live claim with the lowest comment id.
 	Won bool
-	// Winner is the earliest live marker.
+	// Winner is the marker of the live claim with the lowest comment id in the
+	// second read.
 	Winner ClaimMarker
+	// Comment is the id of the claim comment this call posted. It is never 0
+	// when the call returns no error.
+	Comment int64
+	// WinnerComment is the id of the winning claim comment.
+	WinnerComment int64
 }
+
+// ClaimState is the answer of CheckClaim. The zero value is none of them and
+// is never returned without an error.
+type ClaimState int
+
+const (
+	// ClaimHeld means the run's own claim is live and has the lowest comment id.
+	ClaimHeld ClaimState = iota + 1
+	// ClaimLost means the claim is not the winner, was edited, or was released.
+	ClaimLost
+	// ClaimExpired means the claim is older than the claim expiry, by host time.
+	ClaimExpired
+)
+
+func (c ClaimState) String() string {
+	switch c {
+	case ClaimHeld:
+		return "held"
+	case ClaimLost:
+		return "lost"
+	case ClaimExpired:
+		return "expired"
+	}
+	return "unknown"
+}
+
+// ErrClaimMissing is returned when the run's own claim is not in what was
+// read. It is an error and never "free".
+var ErrClaimMissing = errors.New("githost: the claim of this run is not in the comments that were read")
 
 // PRState is the state of a pull request.
 type PRState string
@@ -351,8 +402,8 @@ type Proposer interface {
 	// comments created or edited at or after that time. If a size cap is hit,
 	// the comments read so far come back together with a *TruncatedError.
 	ListComments(ctx context.Context, number int, since time.Time) ([]Comment, error)
-	// PostComment posts a comment carrying a run marker.
-	PostComment(ctx context.Context, number int, runID, body string) error
+	// PostComment posts a comment carrying a run marker. It returns the host's id of the new comment, never 0 on success.
+	PostComment(ctx context.Context, number int, runID, body string) (int64, error)
 	// PostAnswer posts an answer a person typed in the web app, with an answer
 	// marker. It returns the host's id of the new comment.
 	PostAnswer(ctx context.Context, number int, body string) (int64, error)
@@ -362,8 +413,31 @@ type Proposer interface {
 	// AddLabel and RemoveLabel accept only labels from FixedLabels.
 	AddLabel(ctx context.Context, number int, label string) error
 	RemoveLabel(ctx context.Context, number int, label string) error
-	// Claim claims a ticket for a run. See ClaimResult.
-	Claim(ctx context.Context, number int, machineID, runID string, expiry time.Duration) (ClaimResult, error)
+	// HostTime is the host's time, from the Date header of a response. A
+	// missing or unreadable header is an error. The local clock is never used.
+	HostTime(ctx context.Context) (time.Time, error)
+	// Self reads the identity the propose token acts as, from the host's user
+	// read: the login and the numeric id.
+	Self(ctx context.Context) (Identity, error)
+	// Claim claims a ticket for a run (record 0003, "Claims"). It posts the
+	// claim, reads, waits ClaimSettle, and reads again. A claim counts only
+	// when it is the factory's own, unedited, not released and not older than
+	// expiry by host time. The lowest comment id wins. A loser releases its
+	// claim before it returns. A failed or truncated read, or an own claim
+	// that is not in the second read, is an error.
+	//
+	// On ANY error from Claim the caller must call Release for the same
+	// machine and run. A post that was written but whose answer was lost leaves
+	// a claim on the host and no comment id (Comment is 0). Release works by
+	// machine and run and is safe to repeat.
+	Claim(ctx context.Context, number int, machineID, runID string, expiry time.Duration, trusted []Identity) (ClaimResult, error)
+	// Release posts the release marker of a claim. It posts nothing when the
+	// factory's own release of this machine and run is already there. Only
+	// comments inside the claim window (expiry plus five minutes) are read.
+	Release(ctx context.Context, number int, machineID, runID string, expiry time.Duration, trusted []Identity) error
+	// CheckClaim says whether this run still holds its claim. The claim must
+	// be in the window; if it is not there, the error is ErrClaimMissing.
+	CheckClaim(ctx context.Context, number int, machineID, runID string, expiry time.Duration, trusted []Identity) (ClaimState, error)
 	// CreateSubIssues creates at most api.MaxIssuesPerRun issues as
 	// sub-issues of the goal, each with a machine-read dependency block.
 	// The result is in the order of the input. If it fails part way, the

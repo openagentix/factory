@@ -60,26 +60,36 @@ type GitHubConfig struct {
 	// and a *TruncatedError.
 	MaxListPages int
 	MaxListBytes int
+	// ClaimSettle is the wait between the two reads of Claim. Zero means
+	// ClaimSettle (5 seconds, record 0003); it is never shorter than that
+	// unless Sleep is replaced, which tests do.
+	ClaimSettle time.Duration
+	// Sleep waits for the claim settle time. Default: a real wait that stops
+	// when ctx ends. Tests replace it.
+	Sleep func(ctx context.Context, d time.Duration) error
 	// AllowLoopbackHTTP is for tests only. It allows http to a loopback address.
 	AllowLoopbackHTTP bool
 }
 
 // GitHub is the GitHub implementation of Host, over REST with net/http.
 type GitHub struct {
-	base     *url.URL
-	repo     Repo
-	propose  string
-	accept   string
-	clock    func() time.Time
-	hc       *http.Client
-	push     *pusher
-	ttl      time.Duration
-	maxPages int
-	maxBytes int
+	base       *url.URL
+	repo       Repo
+	propose    string
+	accept     string
+	clock      func() time.Time
+	hc         *http.Client
+	push       *pusher
+	ttl        time.Duration
+	maxPages   int
+	maxBytes   int
+	settleTime time.Duration
+	sleep      func(ctx context.Context, d time.Duration) error
 
-	mu    sync.Mutex
-	login string
-	perms map[string]permEntry
+	mu     sync.Mutex
+	login  string
+	selfID Identity
+	perms  map[string]permEntry
 }
 
 type permEntry struct {
@@ -121,6 +131,13 @@ func NewGitHub(cfg GitHubConfig) (*GitHub, error) {
 	}
 	if g.clock == nil {
 		g.clock = time.Now
+	}
+	g.settleTime, g.sleep = cfg.ClaimSettle, cfg.Sleep
+	if g.settleTime <= 0 {
+		g.settleTime = ClaimSettle
+	}
+	if g.sleep == nil {
+		g.sleep = realSleep
 	}
 	if g.ttl <= 0 {
 		g.ttl = defaultTrustTTL
@@ -167,17 +184,27 @@ var errTooLarge = errors.New("githost: answer larger than the size cap")
 
 // do is call with a size cap. It also returns how many bytes the answer had.
 func (g *GitHub) do(ctx context.Context, token, method, target string, body, out any, limit int) (http.Header, int, error) {
+	h, _, n, err := g.doStatus(ctx, token, method, target, body, out, limit)
+	return h, n, err
+}
+
+// errOddAnswer is returned by a read that needs a 200 with a body and got
+// something else, such as a 304 or an empty answer.
+var errOddAnswer = errors.New("githost: the host answered a read with a status other than 200 or with no body")
+
+// doStatus is do that also returns the status code.
+func (g *GitHub) doStatus(ctx context.Context, token, method, target string, body, out any, limit int) (http.Header, int, int, error) {
 	var rd io.Reader
 	if body != nil {
 		b, err := json.Marshal(body)
 		if err != nil {
-			return nil, 0, err
+			return nil, 0, 0, err
 		}
 		rd = bytes.NewReader(b)
 	}
 	req, err := http.NewRequestWithContext(ctx, method, target, rd)
 	if err != nil {
-		return nil, 0, errors.New(g.redact(err.Error()))
+		return nil, 0, 0, errors.New(g.redact(err.Error()))
 	}
 	req.Header.Set("Authorization", "Bearer "+token)
 	req.Header.Set("Accept", "application/vnd.github+json")
@@ -188,25 +215,25 @@ func (g *GitHub) do(ctx context.Context, token, method, target string, body, out
 	}
 	resp, err := g.hc.Do(req)
 	if err != nil {
-		return nil, 0, fmt.Errorf("githost: request failed: %s", g.redact(err.Error()))
+		return nil, 0, 0, fmt.Errorf("githost: request failed: %s", g.redact(err.Error()))
 	}
 	defer resp.Body.Close()
 	data, err := io.ReadAll(io.LimitReader(resp.Body, int64(limit)+1))
 	if err != nil {
-		return nil, 0, fmt.Errorf("githost: reading the answer failed: %s", g.redact(err.Error()))
+		return nil, 0, 0, fmt.Errorf("githost: reading the answer failed: %s", g.redact(err.Error()))
 	}
 	if len(data) > limit {
-		return nil, len(data), errTooLarge
+		return nil, 0, len(data), errTooLarge
 	}
 	if resp.StatusCode >= 400 {
-		return nil, len(data), g.errorFor(resp, data)
+		return nil, 0, len(data), g.errorFor(resp, data)
 	}
 	if out != nil && len(bytes.TrimSpace(data)) > 0 {
 		if err := json.Unmarshal(data, out); err != nil {
-			return nil, len(data), fmt.Errorf("githost: the host sent an answer that is not the expected JSON (status %d)", resp.StatusCode)
+			return nil, 0, len(data), fmt.Errorf("githost: the host sent an answer that is not the expected JSON (status %d)", resp.StatusCode)
 		}
 	}
-	return resp.Header, len(data), nil
+	return resp.Header, resp.StatusCode, len(data), nil
 }
 
 // errorFor turns a failed answer into a typed error. Nothing from the
@@ -267,6 +294,15 @@ func firstNonEmpty(a ...string) string {
 // at the page or byte cap and returns a *TruncatedError; what each callback
 // saw until then is valid.
 func (g *GitHub) getAll(ctx context.Context, path string, q url.Values, each func(raw json.RawMessage) error) error {
+	_, err := g.getAllDate(ctx, path, q, each, false)
+	return err
+}
+
+// getAllDate is getAll that can also return the host's time: the Date header
+// of the last page. With wantDate, a page with no usable Date header fails the
+// call (not with a *TruncatedError).
+func (g *GitHub) getAllDate(ctx context.Context, path string, q url.Values, each func(raw json.RawMessage) error, wantDate bool) (time.Time, error) {
+	var hostNow time.Time
 	if q == nil {
 		q = url.Values{}
 	}
@@ -275,20 +311,28 @@ func (g *GitHub) getAll(ctx context.Context, path string, q url.Values, each fun
 	used, count := 0, 0
 	for page := 0; next != ""; page++ {
 		if page >= g.maxPages {
-			return &TruncatedError{Read: count, Reason: "page limit reached"}
+			return hostNow, &TruncatedError{Read: count, Reason: "page limit reached"}
 		}
 		var items []json.RawMessage
-		hdr, n, err := g.do(ctx, g.propose, http.MethodGet, next, nil, &items, g.maxBytes-used)
+		hdr, status, n, err := g.doStatus(ctx, g.propose, http.MethodGet, next, nil, &items, g.maxBytes-used)
 		if errors.Is(err, errTooLarge) {
-			return &TruncatedError{Read: count, Reason: "size limit reached"}
+			return hostNow, &TruncatedError{Read: count, Reason: "size limit reached"}
 		}
 		if err != nil {
-			return err
+			return time.Time{}, err
+		}
+		if status != http.StatusOK || items == nil { // a 304, or an empty answer, is never an empty page
+			return time.Time{}, errOddAnswer
+		}
+		if wantDate {
+			if hostNow, err = hostDate(hdr); err != nil {
+				return time.Time{}, err
+			}
 		}
 		used += n
 		for _, it := range items {
 			if err := each(it); err != nil {
-				return err
+				return time.Time{}, err
 			}
 			count++
 		}
@@ -296,12 +340,12 @@ func (g *GitHub) getAll(ctx context.Context, path string, q url.Values, each fun
 		if l := nextLink(hdr.Values("Link")); l != "" {
 			u, err := url.Parse(l)
 			if err != nil || u.Scheme != g.base.Scheme || u.Host != g.base.Host {
-				return errors.New("githost: the host sent a page link to another address; refusing to follow it")
+				return time.Time{}, errors.New("githost: the host sent a page link to another address; refusing to follow it")
 			}
 			next = u.String()
 		}
 	}
-	return nil
+	return hostNow, nil
 }
 
 func nextLink(values []string) string {
@@ -512,16 +556,19 @@ func (g *GitHub) GetIssue(ctx context.Context, n int) (Issue, error) {
 }
 
 func (g *GitHub) ListComments(ctx context.Context, n int, since time.Time) ([]Comment, error) {
-	factory, err := g.factoryLogin(ctx)
-	if err != nil {
-		return nil, err
-	}
+	return g.listComments(ctx, n, since)
+}
+
+// readRaw reads the raw comments of a ticket, every author, and with wantDate
+// the host's time from the Date header of the last page (see getAllDate).
+// It makes no permission call.
+func (g *GitHub) readRaw(ctx context.Context, n int, since time.Time, wantDate bool) ([]rawComment, time.Time, error) {
 	q := url.Values{}
 	if !since.IsZero() {
 		q.Set("since", since.UTC().Format(time.RFC3339))
 	}
 	var raws []rawComment
-	readErr := g.getAll(ctx, g.path("/issues/"+strconv.Itoa(n)+"/comments"), q, func(raw json.RawMessage) error {
+	hostNow, readErr := g.getAllDate(ctx, g.path("/issues/"+strconv.Itoa(n)+"/comments"), q, func(raw json.RawMessage) error {
 		var c struct {
 			ID      int64  `json:"id"`
 			Body    string `json:"body"`
@@ -530,6 +577,7 @@ func (g *GitHub) ListComments(ctx context.Context, n int, since time.Time) ([]Co
 			Updated string `json:"updated_at"`
 			User    struct {
 				Login string `json:"login"`
+				ID    int64  `json:"id"`
 			} `json:"user"`
 		}
 		if err := json.Unmarshal(raw, &c); err != nil {
@@ -545,9 +593,22 @@ func (g *GitHub) ListComments(ctx context.Context, n int, since time.Time) ([]Co
 				return fmt.Errorf("githost: comment %d has an invalid edit time", c.ID)
 			}
 		}
-		raws = append(raws, rawComment{ID: c.ID, Author: c.User.Login, Assoc: c.Assoc, Body: c.Body, Created: created, Updated: updated})
+		id := c.User.ID
+		if id < 0 {
+			id = 0
+		}
+		raws = append(raws, rawComment{ID: c.ID, Author: c.User.Login, AuthorID: id, Assoc: c.Assoc, Body: c.Body, Created: created, Updated: updated})
 		return nil
-	})
+	}, wantDate)
+	return raws, hostNow, readErr
+}
+
+func (g *GitHub) listComments(ctx context.Context, n int, since time.Time) ([]Comment, error) {
+	factory, err := g.Self(ctx)
+	if err != nil {
+		return nil, err
+	}
+	raws, _, readErr := g.readRaw(ctx, n, since, false)
 	var trunc *TruncatedError
 	if readErr != nil && !errors.As(readErr, &trunc) {
 		return nil, readErr
@@ -583,12 +644,12 @@ func (g *GitHub) postRaw(ctx context.Context, n int, body string) (int64, error)
 	return out.ID, nil
 }
 
-func (g *GitHub) PostComment(ctx context.Context, n int, runID, body string) error {
+func (g *GitHub) PostComment(ctx context.Context, n int, runID, body string) (int64, error) {
 	m, err := RunMarker(runID)
 	if err != nil {
-		return err
+		return 0, err
 	}
-	return g.postComment(ctx, n, body, m)
+	return g.postRaw(ctx, n, withMarker(body, m))
 }
 
 func (g *GitHub) PostAnswer(ctx context.Context, n int, body string) (int64, error) {
@@ -621,23 +682,108 @@ func (g *GitHub) RemoveLabel(ctx context.Context, n int, label string) error {
 	return err
 }
 
-func (g *GitHub) Claim(ctx context.Context, n int, machineID, runID string, expiry time.Duration) (ClaimResult, error) {
-	if err := checkClaimArgs(machineID, runID, expiry); err != nil {
-		return ClaimResult{}, err
+// hostDate reads the host's time from the Date header of an answer. A missing
+// or unreadable header is an error, and so is a time before the year 2000,
+// which no real answer has.
+func hostDate(h http.Header) (time.Time, error) {
+	vals := h.Values("Date")
+	if len(vals) != 1 {
+		return time.Time{}, errors.New("githost: the host sent no single Date header; its time is not known")
 	}
-	if err := g.AddLabel(ctx, n, LabelClaimed); err != nil {
-		return ClaimResult{}, err
+	t, err := http.ParseTime(vals[0])
+	if err != nil || t.Year() < 2000 {
+		return time.Time{}, errors.New("githost: the host sent a Date header that cannot be read; its time is not known")
 	}
-	m, _ := ClaimMarkerText(machineID, runID)
-	if err := g.postComment(ctx, n, "Claimed by a factory run.", m); err != nil {
-		return ClaimResult{}, err
+	return t.UTC(), nil
+}
+
+// readUser reads the user the propose token acts as. The answer must name a
+// login, the same as the configured one if there is one, and a positive id.
+func (g *GitHub) readUser(ctx context.Context) (Identity, http.Header, error) {
+	var u struct {
+		Login string `json:"login"`
+		ID    int64  `json:"id"`
 	}
-	now := g.clock()
-	cs, err := g.ListComments(ctx, n, now.Add(-expiry))
+	h, status, _, err := g.doStatus(ctx, g.propose, http.MethodGet, g.base.String()+"/user", nil, &u, maxBody)
 	if err != nil {
-		return ClaimResult{}, err
+		return Identity{}, nil, err
 	}
-	return decideClaim(cs, machineID, runID, now, expiry), nil
+	if status != http.StatusOK {
+		return Identity{}, nil, errOddAnswer
+	}
+	if u.Login == "" || u.ID <= 0 {
+		return Identity{}, nil, errors.New("githost: the host did not say who the propose token is, with a login and an id")
+	}
+	g.mu.Lock()
+	configured := g.login
+	g.mu.Unlock()
+	if configured != "" && !asciiEqualFold(configured, u.Login) {
+		return Identity{}, nil, errors.New("githost: the host says the propose token is another user than the configured one")
+	}
+	return Identity{Login: u.Login, ID: u.ID}, h, nil
+}
+
+// Self reads the identity of the propose token once and keeps it.
+func (g *GitHub) Self(ctx context.Context) (Identity, error) {
+	g.mu.Lock()
+	if g.selfID.ID != 0 {
+		id := g.selfID
+		g.mu.Unlock()
+		return id, nil
+	}
+	g.mu.Unlock()
+	id, _, err := g.readUser(ctx)
+	if err != nil {
+		return Identity{}, err
+	}
+	g.mu.Lock()
+	g.selfID = id
+	if g.login == "" {
+		g.login = id.Login // one user read serves both
+	}
+	g.mu.Unlock()
+	return id, nil
+}
+
+// HostTime reads the host's time from the Date header of the user read, which
+// every installation serves.
+func (g *GitHub) HostTime(ctx context.Context) (time.Time, error) {
+	_, h, err := g.readUser(ctx)
+	if err != nil {
+		return time.Time{}, err
+	}
+	return hostDate(h)
+}
+
+// The claim flow talks to the host through these.
+func (g *GitHub) hostTime(ctx context.Context) (time.Time, error) { return g.HostTime(ctx) }
+
+func (g *GitHub) listRaw(ctx context.Context, n int, since time.Time) ([]rawComment, time.Time, error) {
+	raws, now, err := g.readRaw(ctx, n, since, true)
+	if err != nil {
+		return nil, time.Time{}, err
+	}
+	return raws, now, nil
+}
+
+func (g *GitHub) postMarked(ctx context.Context, _ string, n int, text, marker string) (int64, error) {
+	return g.postRaw(ctx, n, withMarker(text, marker))
+}
+
+func (g *GitHub) settle(ctx context.Context) error { return g.sleep(ctx, g.settleTime) }
+
+// Claim claims a ticket (see Proposer). On any error the caller must call
+// Release for the same machine and run.
+func (g *GitHub) Claim(ctx context.Context, n int, machineID, runID string, expiry time.Duration, trusted []Identity) (ClaimResult, error) {
+	return claimFlow(ctx, g, n, machineID, runID, expiry, trusted)
+}
+
+func (g *GitHub) Release(ctx context.Context, n int, machineID, runID string, expiry time.Duration, trusted []Identity) error {
+	return releaseFlow(ctx, g, n, machineID, runID, expiry, trusted)
+}
+
+func (g *GitHub) CheckClaim(ctx context.Context, n int, machineID, runID string, expiry time.Duration, trusted []Identity) (ClaimState, error) {
+	return checkFlow(ctx, g, n, machineID, runID, expiry, trusted)
 }
 
 // createIssue sends text that is already safe: createSubIssues makes the
@@ -1077,4 +1223,16 @@ func (g *GitHub) ListAgentPullRequests(ctx context.Context, state PRState) ([]Pu
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Number < out[j].Number })
 	return out, readErr
+}
+
+// realSleep waits d, or until ctx ends.
+func realSleep(ctx context.Context, d time.Duration) error {
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-t.C:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }

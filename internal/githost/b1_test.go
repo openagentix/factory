@@ -576,9 +576,9 @@ func TestFakeRefusalComesBeforeThePlannedFailure(t *testing.T) {
 		valid   func(f *Fake) error   // nil when the case has no valid call to make
 	}{
 		{"PostComment", []func(*Fake) error{
-			func(f *Fake) error { return f.PostComment(ctx, 999, "r", "x") },
-			func(f *Fake) error { return f.PostComment(ctx, 2, "bad id with spaces", "x") }},
-			func(f *Fake) error { return f.PostComment(ctx, 2, "r", "x") }},
+			func(f *Fake) error { _, err := f.PostComment(ctx, 999, "r", "x"); return err },
+			func(f *Fake) error { _, err := f.PostComment(ctx, 2, "bad id with spaces", "x"); return err }},
+			func(f *Fake) error { _, err := f.PostComment(ctx, 2, "r", "x"); return err }},
 		{"PostAnswer", []func(*Fake) error{
 			func(f *Fake) error { _, err := f.PostAnswer(ctx, 999, "x"); return err }},
 			func(f *Fake) error { _, err := f.PostAnswer(ctx, 2, "x"); return err }},
@@ -601,9 +601,9 @@ func TestFakeRefusalComesBeforeThePlannedFailure(t *testing.T) {
 			func(f *Fake) error { return f.RemoveLabel(ctx, 999, LabelReady) }},
 			func(f *Fake) error { return f.RemoveLabel(ctx, 2, LabelPlanned) }},
 		{"Claim", []func(*Fake) error{
-			func(f *Fake) error { _, err := f.Claim(ctx, 2, "", "r", time.Hour); return err },
-			func(f *Fake) error { _, err := f.Claim(ctx, 999, "m", "r", time.Hour); return err }},
-			func(f *Fake) error { _, err := f.Claim(ctx, 2, "m", "r", time.Hour); return err }},
+			func(f *Fake) error { _, err := f.Claim(ctx, 2, "", "r", time.Hour, trust(t, f)); return err },
+			func(f *Fake) error { _, err := f.Claim(ctx, 999, "m", "r", time.Hour, trust(t, f)); return err }},
+			func(f *Fake) error { _, err := f.Claim(ctx, 2, "m", "r", time.Hour, trust(t, f)); return err }},
 		{"MergeStaging", []func(*Fake) error{
 			func(f *Fake) error { return f.ProposeOnly().MergeStaging(ctx, MergeSpec{PullRequest: 4, Commit: c1}) },
 			func(f *Fake) error { return f.MergeStaging(ctx, MergeSpec{PullRequest: 4, Commit: "HEAD"}) },

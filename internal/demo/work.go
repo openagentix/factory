@@ -222,7 +222,7 @@ func (d *Demo) runJob(ctx context.Context, j job, id string, n int) (*result, er
 		}
 		return res, d.mutate(ctx, func() error {
 			if res.question != "" && j.ticket > 0 {
-				if err := d.host.PostComment(ctx, j.ticket, id, res.question); err != nil {
+				if _, err := d.host.PostComment(ctx, j.ticket, id, res.question); err != nil {
 					return err
 				}
 				if err := d.host.AddLabel(ctx, j.ticket, githost.LabelNeedsHuman); err != nil {

@@ -41,6 +41,14 @@ type ghServer struct {
 	isFork    bool
 	nextEvent int64
 
+	// dateMode controls the Date header: "" is the host clock, "none" sends
+	// no header, any other text is sent as it is.
+	dateMode string
+	// failList makes every comment list answer 500.
+	failList bool
+	// hidden lists comment ids the comment list leaves out.
+	hidden map[int64]bool
+
 	// Requests that used a token for something it must not do.
 	mergesByPropose int
 	requests        []string
@@ -95,6 +103,14 @@ func newGHServer(t *testing.T, git gitFixture, clock *testClock, fx Fixture) *gh
 			s.mu.Lock()
 			defer s.mu.Unlock()
 			s.requests = append(s.requests, r.Method+" "+r.URL.Path)
+			switch s.dateMode {
+			case "":
+				w.Header().Set("Date", s.clock.Now().UTC().Format(http.TimeFormat))
+			case "none":
+				w.Header()["Date"] = nil // a nil entry stops the server adding its own
+			default:
+				w.Header().Set("Date", s.dateMode)
+			}
 			login := loginFor(r.Header.Get("Authorization"))
 			if login == "" {
 				writeJSON(w, 401, map[string]any{"message": "Bad credentials"})
@@ -104,7 +120,7 @@ func newGHServer(t *testing.T, git gitFixture, clock *testClock, fx Fixture) *gh
 		})
 	}
 	h("GET /user", func(w http.ResponseWriter, r *http.Request, login string) {
-		writeJSON(w, 200, map[string]any{"login": login})
+		writeJSON(w, 200, map[string]any{"login": login, "id": srvUserID(login)})
 	})
 	h("GET "+R, func(w http.ResponseWriter, r *http.Request, _ string) {
 		writeJSON(w, 200, map[string]any{"default_branch": s.defaultName(), "full_name": "demo/demo"})
@@ -139,10 +155,17 @@ func newGHServer(t *testing.T, git gitFixture, clock *testClock, fx Fixture) *gh
 		}
 	})
 	h("GET "+R+"/issues/{n}/comments", func(w http.ResponseWriter, r *http.Request, _ string) {
+		if s.failList {
+			writeJSON(w, 500, map[string]any{"message": "Server Error"})
+			return
+		}
 		if it := s.find(w, r); it != nil {
 			var all []any
 			since := r.URL.Query().Get("since")
 			for _, c := range it.comments {
+				if s.hidden[c["id"].(int64)] {
+					continue
+				}
 				if since == "" || c["updated_at"].(string) >= since {
 					all = append(all, c)
 				}
@@ -357,7 +380,7 @@ func (s *ghServer) addComment(it *srvItem, login, assoc, body string) map[string
 	s.nextComment++
 	c := map[string]any{
 		"id": s.nextComment, "body": body, "author_association": assoc,
-		"user":       map[string]any{"login": login},
+		"user":       map[string]any{"login": login, "id": srvUserID(login)},
 		"created_at": s.clock.Now().UTC().Format(time.RFC3339),
 		"updated_at": s.clock.Now().UTC().Format(time.RFC3339),
 	}
@@ -437,4 +460,14 @@ func (s *ghServer) paginate(w http.ResponseWriter, r *http.Request, all []any) {
 		page2 = []any{}
 	}
 	writeJSON(w, 200, page2)
+}
+
+// srvUserID is a made-up numeric id for a login: the same login always gets
+// the same id, and two logins never share one in these tests.
+func srvUserID(login string) int64 {
+	var n int64 = 4000
+	for _, r := range login {
+		n = (n*31 + int64(r)) % 1000000007
+	}
+	return n
 }

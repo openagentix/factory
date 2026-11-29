@@ -88,7 +88,7 @@ func TestHostileIssueTextNeverReachesACommand(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if err := d.host.PostComment(ctx, made[0].Number, "run999", "; touch INJECTED_COMMENT"); err != nil {
+	if _, err := d.host.PostComment(ctx, made[0].Number, "run999", "; touch INJECTED_COMMENT"); err != nil {
 		t.Fatal(err)
 	}
 	if _, _, err := d.Step(ctx); err != nil { // write_checks runs every real check

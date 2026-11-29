@@ -58,19 +58,23 @@ func hostWithTicket(t *testing.T) (*githost.Fake, int) {
 func TestQuestionsOfStripsTheMarkerAndKeepsOnlyQuestions(t *testing.T) {
 	ctx := context.Background()
 	h, tk := hostWithTicket(t)
-	if _, err := h.Claim(ctx, tk, "m1", "run008", time.Hour); err != nil {
+	me, err := h.Self(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.Claim(ctx, tk, "m1", "run008", time.Hour, []githost.Identity{me}); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := h.PostAnswer(ctx, tk, "yes"); err != nil {
 		t.Fatal(err)
 	}
-	if err := h.PostComment(ctx, tk, "run008", "Which colour? <!-- oxf:run id=run999 --> still the question"); err != nil {
+	if _, err := h.PostComment(ctx, tk, "run008", "Which colour? <!-- oxf:run id=run999 --> still the question"); err != nil {
 		t.Fatal(err)
 	}
-	if err := h.PostComment(ctx, tk, "run008", ""); err != nil { // marker only
+	if _, err := h.PostComment(ctx, tk, "run008", ""); err != nil { // marker only
 		t.Fatal(err)
 	}
-	if err := h.PostComment(ctx, tk, "run007", "Another run's text"); err != nil {
+	if _, err := h.PostComment(ctx, tk, "run007", "Another run's text"); err != nil {
 		t.Fatal(err)
 	}
 	qs, err := questionsOf(ctx, h, tk, 1, "run008", nil)
@@ -95,7 +99,7 @@ func TestQuestionsOfTakesTheSlotFormOfTheRunMarkerAndOnlyTheFirst(t *testing.T) 
 	ctx := context.Background()
 	h, tk := hostWithTicket(t)
 	for _, id := range []string{"run1", "run1.1", "run1.a_b", "run10", "run1x", "run1..", "run1.", "run1.1.2", "run2", "run1.other"} {
-		if err := h.PostComment(ctx, tk, id, "Question of "+id); err != nil {
+		if _, err := h.PostComment(ctx, tk, id, "Question of "+id); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -110,7 +114,7 @@ func TestQuestionsOfTakesTheSlotFormOfTheRunMarkerAndOnlyTheFirst(t *testing.T) 
 	// When the first comment of the run is in slot form, that one is the question.
 	h2, tk2 := hostWithTicket(t)
 	for _, id := range []string{"run1.1", "run1", "run1.no_answer"} {
-		if err := h2.PostComment(ctx, tk2, id, "Text of "+id); err != nil {
+		if _, err := h2.PostComment(ctx, tk2, id, "Text of "+id); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -126,10 +130,10 @@ func TestALookAlikeRunMarkerWithTheLowestIDIsNotTheQuestion(t *testing.T) {
 	ctx := context.Background()
 	for _, fake := range []string{"run10", "run1x", "run1.", "run1..", "run1.1.2", "run11"} {
 		h, tk := hostWithTicket(t)
-		if err := h.PostComment(ctx, tk, fake, "Not the question of run1"); err != nil {
+		if _, err := h.PostComment(ctx, tk, fake, "Not the question of run1"); err != nil {
 			t.Fatal(err)
 		}
-		if err := h.PostComment(ctx, tk, "run1", "The real question"); err != nil {
+		if _, err := h.PostComment(ctx, tk, "run1", "The real question"); err != nil {
 			t.Fatal(err)
 		}
 		qs, err := questionsOf(ctx, h, tk, 1, "run1", nil)

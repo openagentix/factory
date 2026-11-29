@@ -73,6 +73,24 @@ func (e *NoAcceptTokenError) Error() string {
 // Is makes errors.Is(err, ErrNoAcceptToken) match.
 func (e *NoAcceptTokenError) Is(target error) bool { return target == ErrNoAcceptToken }
 
+// PullRequestTakenError is returned by OpenPullRequest when an open pull
+// request for the same head and base exists and is not the factory's own
+// draft: it is by another account, or it is not a draft. Nothing was changed.
+// errors.Is(err, ErrRefused) is true for it, so a driver that tests for the
+// type can end the run with a fixed reason.
+type PullRequestTakenError struct {
+	Number int
+	Head   string
+	Base   string
+}
+
+func (e *PullRequestTakenError) Error() string {
+	return fmt.Sprintf("githost: refused by a factory rule: pull request %d for %q into %q is not the factory's own draft: it is not changed", e.Number, e.Head, e.Base)
+}
+
+// Is makes errors.Is(err, ErrRefused) match.
+func (e *PullRequestTakenError) Is(target error) bool { return target == ErrRefused }
+
 // TruncatedError is returned together with the items read so far when a list
 // hit a size cap. The caller decides what to do with the partial result.
 type TruncatedError struct {
@@ -339,9 +357,10 @@ type LabelActorInfo struct {
 }
 
 // PRSpec asks for a pull request. A pull request from an agent branch goes
-// into the staging branch and is a draft. The staging pull request, from the
-// staging branch into the default branch, is not a draft, because the accept
-// action must be able to merge it.
+// into the staging branch or into the default branch (the first version on a
+// real repository, record 0003) and is always a draft. The staging pull
+// request, from the staging branch into the default branch, is not a draft,
+// because the accept action must be able to merge it.
 type PRSpec struct {
 	Head, Base, Title, Body string
 }
@@ -419,6 +438,42 @@ type Proposer interface {
 	// Self reads the identity the propose token acts as, from the host's user
 	// read: the login and the numeric id.
 	Self(ctx context.Context) (Identity, error)
+	// IssueFacts reads one issue in ONE response of the host (record 0003):
+	// state, title, body, author, the times of the creation, the last body edit
+	// and the last title change, the labels, the label events with their actors'
+	// ids, and the parent. It returns facts only when the response was whole.
+	// A cut list or page (*TruncatedError), a partial GraphQL error, a null
+	// where a value is needed, an event of a factory label with no actor, a
+	// repository name that is not the configured one (ErrRepositoryMoved), and
+	// an issue that is not there (ErrNotFound) are errors and give no facts.
+	IssueFacts(ctx context.Context, number int) (IssueFacts, error)
+	// FixedLabelIDs reads the node ids of the factory's fixed labels as they
+	// are on the host now, keyed by the spelling in FixedLabels. A fixed label
+	// that is not on the host is an error. It looks the labels up BY NAME, so it
+	// is for setup only: the caller stores the ids once, and afterwards refuses
+	// to run when the stored id's current name differs from the fixed name. A
+	// caller records these ids at setup and matches label events by id, never by
+	// name (see LabelEvent).
+	FixedLabelIDs(ctx context.Context) (map[string]string, error)
+	// User reads a user by login: the login and the numeric id, and what kind
+	// of account it is. A user that is not there is ErrNotFound. An answer
+	// for another login than the one asked is an error.
+	User(ctx context.Context, login string) (Identity, AccountKind, error)
+	// Access reads what the propose token's user may do in the repository:
+	// push, maintain and administer. An answer that leaves one out is an error.
+	Access(ctx context.Context) (Access, error)
+	// CanPush says whether the propose token's user may push to the repository,
+	// as the host says it. An answer that does not say is an error, never false.
+	CanPush(ctx context.Context) (bool, error)
+	// Visibility reads the repository's visibility. A repository whose
+	// visibility the host does not say is an error.
+	Visibility(ctx context.Context) (Visibility, error)
+	// BranchProtection reads the rules of the default branch as far as the
+	// propose token can read them: first the classic protection rules, and when
+	// the token cannot read those (403, 404), the active rules of the branch.
+	// ProtectionFacts.Source says which answered. Rules that neither read can
+	// give are not an error: facts with Readable false.
+	BranchProtection(ctx context.Context) (ProtectionFacts, error)
 	// Claim claims a ticket for a run (record 0003, "Claims"). It posts the
 	// claim, reads, waits ClaimSettle, and reads again. A claim counts only
 	// when it is the factory's own, unedited, not released and not older than
@@ -438,6 +493,9 @@ type Proposer interface {
 	// CheckClaim says whether this run still holds its claim. The claim must
 	// be in the window; if it is not there, the error is ErrClaimMissing.
 	CheckClaim(ctx context.Context, number int, machineID, runID string, expiry time.Duration, trusted []Identity) (ClaimState, error)
+	// CreateSubIssues decides by label NAME (it adds fixed labels by name), so it
+	// is not for the real-repository path until it uses label ids.
+	//
 	// CreateSubIssues creates at most api.MaxIssuesPerRun issues as
 	// sub-issues of the goal, each with a machine-read dependency block.
 	// The result is in the order of the input. If it fails part way, the
@@ -470,6 +528,10 @@ type Proposer interface {
 	// repository between the two requests, with a new repository created at the
 	// old name, is not detected.
 	DefaultBranch(ctx context.Context) (DefaultBranchInfo, error)
+	// NOTE: LabelActor, and CreateSubIssues with its labels, decide by label
+	// NAME. A name can be changed by anyone who may edit labels, so they are not
+	// for the real-repository path until they use label ids.
+	//
 	// LabelActor tells who made the latest add of a label on an issue or pull
 	// request, from the host's events. The label must be in FixedLabels, and
 	// names are compared in ASCII letter case only. The answer is unknown
@@ -480,7 +542,8 @@ type Proposer interface {
 	LabelActor(ctx context.Context, number int, label string) (LabelActorInfo, error)
 	// ListAgentPullRequests lists the pull requests that the factory's own
 	// user opened from a branch under BranchPrefix of this repository into
-	// the staging branch, in the given state, oldest number first. The state
+	// the staging branch or into the default branch (PullRequest.Base says
+	// which), in the given state, oldest number first. The state
 	// is PROpen, PRClosed (closed and not merged) or PRMerged; any other value
 	// is refused. A label is not needed and not trusted.
 	//

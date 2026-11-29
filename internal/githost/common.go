@@ -28,10 +28,14 @@ type labelEvent struct {
 	// ID is the host's id of the event. Events come in ascending ID order.
 	ID    int64
 	Added bool
-	Label string
+	// LabelID is the node id of the label. The name in Label is the name now.
+	LabelID string
+	Label   string
 	// Actor is empty when the host gave no actor name for the event.
 	Actor string
-	At    time.Time
+	// ActorID is the numeric id of the actor, 0 when the host did not say.
+	ActorID int64
+	At      time.Time
 }
 
 // isRefusedActor reports whether a login is a placeholder or a bot. Record

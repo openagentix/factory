@@ -29,6 +29,9 @@ There is no release yet. While the version is 0.x, minor releases can change int
 
 ### Added
 
+- The factory can read one issue with its label history in one request: the text, the author, the time of the last edit and of the last title change, the labels with their ids, who added or removed each label and when, and the parent issue. A reply that is cut or not complete is an error. Nothing uses this read yet.
+- Reads for the checks at start: who the token's user is and what it may do, whether the repository is public, and whether the default branch needs an approval of the latest push that the token's own user cannot give or go around.
+- A draft pull request from a `factory/` branch may now go into the default branch, as record 0003 says for the first version. The factory takes over an existing pull request only when it is its own draft.
 - Claims on the git host now follow record 0003. The claim with the lowest comment id wins. A claim counts only from an identity the caller lists, matched by login and account id, with the exact marker text and unedited. Expiry uses the host's own time. A release frees a ticket, and only the claimer can post it. A claim can be checked again before each later step. Nothing uses the new claims yet.
 - The factory's own markers now count only from its own login and account id.
 - A posted comment returns its id, and the host's time can be read.

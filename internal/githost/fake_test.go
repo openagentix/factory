@@ -15,6 +15,30 @@ func newFakeWorld(t *testing.T) *world {
 		},
 		labelAs:   func(n int, label, actor string) { f.SimulateLabel(n, label, actor) },
 		unlabelAs: func(n int, label, actor string) { f.SimulateUnlabel(n, label, actor) },
+		idOf:      f.UserID,
+		labelAsID: func(n int, label string, who Identity, add bool) {
+			if add {
+				f.SimulateLabelAs(n, label, who)
+			} else {
+				f.SimulateUnlabelAs(n, label, who)
+			}
+		},
+		editBody:     f.EditIssueBody,
+		renameTitle:  f.RenameIssue,
+		setParentRef: f.SetParentRef,
+		closeIssue:   f.CloseIssue,
+		renameLabel:  f.RenameLabel,
+		deleteLabel:  f.DeleteRepositoryLabel,
+		setWindow:    f.SetTimelineWindow,
+		setKind:      f.SetUserKind,
+		addUser: func(id Identity, kind AccountKind) {
+			f.SetUserID(id.Login, id.ID)
+			f.SetUserKind(id.Login, kind)
+		},
+		setPush:       f.SetPushAccess,
+		setAccess:     f.SetAccess,
+		setVisibility: f.SetVisibility,
+		setProtection: f.SetProtectionFacts,
 		seedPR: func(author, head, base string) int {
 			n, err := f.SeedPullRequest(author, head, base)
 			if err != nil {
@@ -42,3 +66,9 @@ func fakeCommits() (string, string) {
 }
 
 func TestFakeSuite(t *testing.T) { runSuite(t, newFakeWorld) }
+
+func TestFakeOpenPR(t *testing.T) { runOpenPRSuite(t, newFakeWorld) }
+
+func TestFakeFacts(t *testing.T) { runFactsSuite(t, newFakeWorld) }
+
+func TestFakeRepositoryFacts(t *testing.T) { runRepoFactsSuite(t, newFakeWorld) }

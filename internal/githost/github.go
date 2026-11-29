@@ -85,6 +85,9 @@ type GitHub struct {
 	maxBytes   int
 	settleTime time.Duration
 	sleep      func(ctx context.Context, d time.Duration) error
+	// window is how many timeline items the IssueFacts query asks for. The
+	// query text says 100; only tests change this, to match a small test server.
+	window int
 
 	mu     sync.Mutex
 	login  string
@@ -132,6 +135,7 @@ func NewGitHub(cfg GitHubConfig) (*GitHub, error) {
 	if g.clock == nil {
 		g.clock = time.Now
 	}
+	g.window = timelineWindow
 	g.settleTime, g.sleep = cfg.ClaimSettle, cfg.Sleep
 	if g.settleTime <= 0 {
 		g.settleTime = ClaimSettle
@@ -194,6 +198,12 @@ var errOddAnswer = errors.New("githost: the host answered a read with a status o
 
 // doStatus is do that also returns the status code.
 func (g *GitHub) doStatus(ctx context.Context, token, method, target string, body, out any, limit int) (http.Header, int, int, error) {
+	return g.doStatusH(ctx, token, method, target, body, out, limit, nil)
+}
+
+// doStatusH is doStatus with extra request headers. The headers must never
+// hold a secret: the token goes only in the Authorization header.
+func (g *GitHub) doStatusH(ctx context.Context, token, method, target string, body, out any, limit int, extra map[string]string) (http.Header, int, int, error) {
 	var rd io.Reader
 	if body != nil {
 		b, err := json.Marshal(body)
@@ -212,6 +222,9 @@ func (g *GitHub) doStatus(ctx context.Context, token, method, target string, bod
 	req.Header.Set("User-Agent", "oxf-factory")
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")
+	}
+	for k, v := range extra {
+		req.Header.Set(k, v)
 	}
 	resp, err := g.hc.Do(req)
 	if err != nil {
@@ -821,6 +834,7 @@ type ghPR struct {
 	MergedAt *string `json:"merged_at"`
 	User     struct {
 		Login string `json:"login"`
+		ID    int64  `json:"id"`
 	} `json:"user"`
 	Title    string `json:"title"`
 	Body     string `json:"body"`
@@ -876,12 +890,37 @@ func (g *GitHub) checkHead(p ghPR, headRef, commit, def string) error {
 	return nil
 }
 
+// ownDraftCheck makes sure a pull request the host sent is exactly the one
+// asked for and is the factory's own: open, from this repository, with the
+// asked head and base, opened by the client's own account (login and numeric
+// id), and, for an agent branch, a draft. Filters in a request are not a
+// promise, so every item the host sends is checked.
+func (g *GitHub) ownDraftCheck(p ghPR, spec PRSpec, self Identity) error {
+	switch {
+	case p.Number <= 0 || p.State != "open":
+		return refuse("the host sent a pull request that is not an open one")
+	case p.Head.Ref != spec.Head || p.Base.Ref != spec.Base:
+		return refuse("the host sent a pull request with another head or base than asked for")
+	case p.Head.Repo == nil || !g.sameRepo(p.Head.Repo.FullName):
+		return refuse("the pull request does not come from this repository")
+	case p.User.ID <= 0 || p.User.ID != self.ID || !asciiEqualFold(p.User.Login, self.Login):
+		return &PullRequestTakenError{Number: p.Number, Head: spec.Head, Base: spec.Base}
+	case strings.HasPrefix(spec.Head, BranchPrefix) && !p.Draft:
+		return &PullRequestTakenError{Number: p.Number, Head: spec.Head, Base: spec.Base}
+	}
+	return nil
+}
+
 func (g *GitHub) OpenPullRequest(ctx context.Context, spec PRSpec) (PullRequest, error) {
 	def, err := g.defaultBranch(ctx)
 	if err != nil {
 		return PullRequest{}, err
 	}
 	if err := checkPRBranches(spec.Head, spec.Base, def); err != nil {
+		return PullRequest{}, err
+	}
+	self, err := g.Self(ctx)
+	if err != nil {
 		return PullRequest{}, err
 	}
 	title, body := safeTitle(spec.Title), safeBody(spec.Body)
@@ -898,6 +937,11 @@ func (g *GitHub) OpenPullRequest(ctx context.Context, spec PRSpec) (PullRequest,
 	if err != nil {
 		return PullRequest{}, err
 	}
+	for _, p := range found {
+		if err := g.ownDraftCheck(p, spec, self); err != nil {
+			return PullRequest{}, err
+		}
+	}
 	var out ghPR
 	if len(found) > 0 {
 		_, err = g.call(ctx, g.propose, http.MethodPatch, g.base.String()+g.path("/pulls/"+strconv.Itoa(found[0].Number)),
@@ -907,6 +951,11 @@ func (g *GitHub) OpenPullRequest(ctx context.Context, spec PRSpec) (PullRequest,
 			map[string]any{"title": title, "body": body, "head": spec.Head, "base": spec.Base, "draft": spec.Head != StagingBranch}, &out)
 	}
 	if err != nil {
+		return PullRequest{}, err
+	}
+	// The answer is checked as well. A pull request that was just made and is
+	// not what was asked for is reported, not passed on as success.
+	if err := g.ownDraftCheck(out, spec, self); err != nil {
 		return PullRequest{}, err
 	}
 	return out.view(), nil
@@ -1177,52 +1226,74 @@ func (g *GitHub) ListAgentPullRequests(ctx context.Context, state PRState) ([]Pu
 	if err != nil {
 		return nil, err
 	}
+	def, err := g.defaultBranch(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if err := checkStagingPush(def); err != nil {
+		return nil, err
+	}
 	var out []PullRequest
 	seen := map[int]bool{}
-	readErr := g.getAll(ctx, g.path("/pulls"), url.Values{"state": {q}, "base": {StagingBranch}, "sort": {"created"}, "direction": {"asc"}},
-		func(raw json.RawMessage) error {
-			var p ghPR
-			if err := json.Unmarshal(raw, &p); err != nil {
-				return errors.New("githost: bad pull request JSON")
-			}
-			// The filters above are a request, not a promise. Check every item.
-			if p.Number <= 0 || seen[p.Number] || !isFactoryLogin(p.User.Login, factory) || !isAgentBranch(p.Head.Ref) ||
-				p.Base.Ref != StagingBranch {
-				return nil
-			}
-			// A null head repository is a deleted fork. The head repository of
-			// one of our own pull requests is this repository, which exists
-			// while we read it, so it is never null. Skipping cannot hide one.
-			if p.Head.Repo == nil {
-				return nil
-			}
-			// Decide by the name, never by the fork flag alone. The flag says
-			// "a fork of some other repository": a repository that is itself a
-			// fork has it on every pull request of its own.
-			if !g.sameRepo(p.Head.Repo.FullName) {
-				if p.Head.Repo.Fork {
-					return nil // a real fork, with another name
+	var firstTrunc *TruncatedError
+	// Two queries, one per base, so a busy repository is not read whole. The
+	// agent branch of the factory may go into the staging branch or into the
+	// default branch (record 0003).
+	for _, base := range []string{StagingBranch, def} {
+		readErr := g.getAll(ctx, g.path("/pulls"), url.Values{"state": {q}, "base": {base}, "sort": {"created"}, "direction": {"asc"}},
+			func(raw json.RawMessage) error {
+				var p ghPR
+				if err := json.Unmarshal(raw, &p); err != nil {
+					return errors.New("githost: bad pull request JSON")
 				}
-				// Not a fork and another name: the repository moved (the host
-				// answered the old path with a redirect, or the name changed).
-				// Skipping it would count zero. Fail the whole call.
-				return movedError("pull request "+strconv.Itoa(p.Number), p.Head.Repo.FullName)
-			}
-			v := p.view()
-			if v.State != state {
+				// The filters above are a request, not a promise. Check every item.
+				if p.Number <= 0 || seen[p.Number] || !isFactoryLogin(p.User.Login, factory) || !isAgentBranch(p.Head.Ref) ||
+					p.Base.Ref != base {
+					return nil
+				}
+				// A null head repository is a deleted fork. The head repository of
+				// one of our own pull requests is this repository, which exists
+				// while we read it, so it is never null. Skipping cannot hide one.
+				if p.Head.Repo == nil {
+					return nil
+				}
+				// Decide by the name, never by the fork flag alone. The flag says
+				// "a fork of some other repository": a repository that is itself a
+				// fork has it on every pull request of its own.
+				if !g.sameRepo(p.Head.Repo.FullName) {
+					if p.Head.Repo.Fork {
+						return nil // a real fork, with another name
+					}
+					// Not a fork and another name: the repository moved (the host
+					// answered the old path with a redirect, or the name changed).
+					// Skipping it would count zero. Fail the whole call.
+					return movedError("pull request "+strconv.Itoa(p.Number), p.Head.Repo.FullName)
+				}
+				v := p.view()
+				if v.State != state {
+					return nil
+				}
+				seen[p.Number] = true
+				v.Title, v.Body = clip(v.Title, maxListTitle), clip(v.Body, maxListBody)
+				out = append(out, v)
 				return nil
+			})
+		var trunc *TruncatedError
+		switch {
+		case readErr == nil:
+		case errors.As(readErr, &trunc):
+			if firstTrunc == nil {
+				firstTrunc = trunc
 			}
-			seen[p.Number] = true
-			v.Title, v.Body = clip(v.Title, maxListTitle), clip(v.Body, maxListBody)
-			out = append(out, v)
-			return nil
-		})
-	var trunc *TruncatedError
-	if readErr != nil && !errors.As(readErr, &trunc) {
-		return nil, readErr
+		default:
+			return nil, readErr
+		}
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Number < out[j].Number })
-	return out, readErr
+	if firstTrunc != nil {
+		return out, &TruncatedError{Read: len(out), Reason: firstTrunc.Reason}
+	}
+	return out, nil
 }
 
 // realSleep waits d, or until ctx ends.

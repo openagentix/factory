@@ -278,6 +278,21 @@ func globalBlock(s Snapshot, tickets []Ticket) string {
 	if !s.Paused.Good() || !s.Runs.Good() || len(s.Runs.V.Damaged) > 0 || !runsValid(s.Runs.V) || !s.EndedDamaged.Good() {
 		return fail
 	}
+	// A run id that is in the runs and also in a damaged list cannot be right.
+	inView := map[string]bool{}
+	for _, run := range s.Runs.V.Runs {
+		inView[run.ID] = true
+	}
+	for _, id := range s.Runs.V.Damaged {
+		if inView[id] {
+			return fail
+		}
+	}
+	for _, d := range s.EndedDamaged.V {
+		if inView[d.Run] {
+			return fail
+		}
+	}
 	// A limit below 1 is unknown. It never reads as "all attempts used".
 	if t.Task.Spec.Limits.MaxAttempts < 1 {
 		return fail
@@ -315,9 +330,12 @@ func ticketVerdict(s Snapshot, task TaskFacts, t Ticket, runs []RunView, damaged
 	}
 	q := t.Question.V
 	if q.Open {
-		// The question must belong to the latest run that worked, and that
-		// run must have ended with the needs-human ending.
-		last, ok := lastWorked(runs, t.Number)
+		// The question must belong to the latest run that used an attempt,
+		// and that run must have ended with the needs-human ending. Runs
+		// after it that used no attempt (a cut-off, a lost claim, a goal
+		// that stopped being approved) keep the question open with its
+		// answers. A later run that used an attempt closes it.
+		last, ok := lastAttemptRun(runs, t.Number)
 		if !ok || last.ID != q.Run || last.Phase != api.PhaseNeedsHuman || last.Attempt != q.Attempt {
 			return api.HeldReadFailed, nil, nil
 		}
@@ -376,6 +394,10 @@ func ticketVerdict(s Snapshot, task TaskFacts, t Ticket, runs []RunView, damaged
 	}
 	// A question nobody answered: the label goes back and nothing starts.
 	// Attempts are checked first, so no one is asked to answer when no try is left.
+	if q.Open && len(q.AnswerIDs) > 0 && t.LatestRemoval <= 0 {
+		// Answers count only after a removal of the label was seen.
+		return api.HeldNeedsHuman, nil, nil
+	}
 	if q.Open && len(q.AnswerIDs) == 0 {
 		return api.HeldNeedsHuman, PutBackNeedsHuman{
 			Ticket: t.Number, Question: q.Comment, Removal: t.LatestRemoval, Run: q.Run, Attempt: q.Attempt,
@@ -417,11 +439,11 @@ func ticketVerdict(s Snapshot, task TaskFacts, t Ticket, runs []RunView, damaged
 	busy := started > 0
 	inflight := 0
 	for _, run := range runs {
-		if running(run.Phase) {
+		// A queued run with a live handle is a start in progress, and one
+		// whose handle is unknown might be (the stricter reading).
+		underway := running(run.Phase) || (run.Phase == api.PhaseQueued && (!s.Live.Good() || s.Live.V[run.ID]))
+		if underway {
 			busy = true
-		}
-		switch run.Phase {
-		case api.PhaseWorking, api.PhaseVerifying, api.PhasePublishing:
 			inflight++
 		}
 	}
@@ -496,6 +518,26 @@ func lastWorked(runs []RunView, ticket int) (RunView, bool) {
 	found := false
 	for _, run := range runs {
 		if run.Ticket != ticket || run.Task != TaskImplement || run.Phase == api.PhaseHeld || run.Phase == api.PhaseQueued {
+			continue
+		}
+		if !found || run.ID > last.ID {
+			last, found = run, true
+		}
+	}
+	return last, found
+}
+
+// lastAttemptRun is the implement run of the ticket with the highest id that
+// reached the work stage and used an attempt, or has not ended. A run that
+// ended with cut_off, claim_lost or goal_not_approved used none.
+func lastAttemptRun(runs []RunView, ticket int) (RunView, bool) {
+	var last RunView
+	found := false
+	for _, run := range runs {
+		if run.Ticket != ticket || run.Task != TaskImplement || run.Phase == api.PhaseHeld || run.Phase == api.PhaseQueued {
+			continue
+		}
+		if run.Phase == api.PhaseFailed && !api.EndReasonUsesAttempt(run.EndReason) {
 			continue
 		}
 		if !found || run.ID > last.ID {

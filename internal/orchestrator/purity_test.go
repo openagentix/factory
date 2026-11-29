@@ -65,6 +65,16 @@ var (
 		modPath + "config":  {"Config": true},
 		modPath + "harness": {"PromptParts": true},
 	}
+	// timeMethods is the method set of time.Time, and timeUsed the few that
+	// pure code may call. The tree has no types, so the rule is by name: no
+	// method call or method value with another time.Time method name.
+	timeMethods = []string{"Add", "AddDate", "After", "AppendFormat", "Before", "Clock", "Compare", "Date", "Day", "Equal",
+		"Format", "GoString", "GobDecode", "GobEncode", "Hour", "ISOWeek", "In", "IsDST", "IsZero", "Local", "Location",
+		"MarshalBinary", "MarshalJSON", "MarshalText", "Minute", "Month", "Nanosecond", "Round", "Second", "String", "Sub",
+		"Truncate", "UTC", "Unix", "UnixMicro", "UnixMilli", "UnixNano", "UnmarshalBinary", "UnmarshalJSON", "UnmarshalText",
+		"Weekday", "Year", "YearDay", "Zone", "ZoneBounds"}
+	timeUsed    = map[string]bool{"IsZero": true, "String": true} // String is also used on a strings.Builder
+	glueFields  = map[string]bool{"Spec": true, "Permissions": true, "Commands": true, "Method": true, "Repository": true, "MaxOpenAgentPullRequests": true, "Tasks": true}
 	glueCalls   = map[string]bool{"Ok": true, "Failed": true, "TriggerJSON": true, "TriggerText": true, "append": true}
 	glueMethods = map[string]bool{"Factory": true, "Commit": true, "AllTaskNames": true, "LoadedTask": true, "Runnable": true}
 	glueBanned  = regexp.MustCompile(`\b(Plan|Decide|Snapshot|Hold|StartWork|ticketVerdict|globalBlock)\b|api\.Held|api\.End`)
@@ -73,6 +83,12 @@ var (
 // purityProblems checks every non-test file in dir and says what is wrong.
 func purityProblems(dir string) []string {
 	var out []string
+	entries, _ := os.ReadDir(dir)
+	for _, e := range entries {
+		if !e.IsDir() && !strings.HasSuffix(e.Name(), ".go") {
+			out = append(out, e.Name()+": a file that is not Go source is not allowed in this package")
+		}
+	}
 	files, _ := filepath.Glob(filepath.Join(dir, "*.go"))
 	sort.Strings(files)
 	scanned := 0
@@ -87,7 +103,7 @@ func purityProblems(dir string) []string {
 			out = append(out, name+": a file this test does not know. Add it to pureFiles or glueFiles")
 			continue
 		}
-		f, err := parser.ParseFile(token.NewFileSet(), file, nil, 0)
+		f, err := parser.ParseFile(token.NewFileSet(), file, nil, parser.ParseComments)
 		if err != nil {
 			out = append(out, name+": "+err.Error())
 			continue
@@ -116,6 +132,9 @@ func purityProblems(dir string) []string {
 				if d.Recv == nil && d.Name.Name == "init" {
 					out = append(out, name+": has an init function")
 				}
+				if d.Body == nil {
+					out = append(out, name+": function "+d.Name.Name+" has no body")
+				}
 				if isGlue && (d.Recv != nil || !glueFuncs[d.Name.Name]) {
 					out = append(out, name+": function "+d.Name.Name+" is not in the glue list")
 				}
@@ -125,6 +144,28 @@ func purityProblems(dir string) []string {
 				}
 			}
 		}
+		for _, cg := range f.Comments {
+			for _, c := range cg.List {
+				if strings.HasPrefix(c.Text, "//go:") || strings.HasPrefix(c.Text, "//line ") {
+					out = append(out, name+": has the directive "+strings.Fields(c.Text)[0])
+				}
+			}
+		}
+		timeBanned := map[string]bool{}
+		for _, m := range timeMethods {
+			if !timeUsed[m] {
+				timeBanned[m] = true
+			}
+		}
+		callTargets := map[*ast.SelectorExpr]bool{}
+		ast.Inspect(f, func(n ast.Node) bool {
+			if c, ok := n.(*ast.CallExpr); ok {
+				if se, ok := c.Fun.(*ast.SelectorExpr); ok {
+					callTargets[se] = true
+				}
+			}
+			return true
+		})
 		pkgOf := func(e ast.Expr) (string, bool) {
 			id, ok := e.(*ast.Ident)
 			if !ok {
@@ -140,6 +181,14 @@ func purityProblems(dir string) []string {
 			case *ast.SelectorExpr:
 				p, ok := pkgOf(n.X)
 				if !ok {
+					if !isGlue && timeBanned[n.Sel.Name] {
+						out = append(out, name+": uses the time method "+n.Sel.Name)
+					}
+					// Glue may use a method only by calling it. A bare
+					// selector must be a field it needs.
+					if isGlue && !callTargets[n] && !glueFields[n.Sel.Name] {
+						out = append(out, name+": glue uses "+n.Sel.Name+" as a value")
+					}
 					break
 				}
 				sel := n.Sel.Name
@@ -218,30 +267,39 @@ func TestPurityCheckerCatchesBadFiles(t *testing.T) {
 	base["glue.go"] = "package x\n"
 	const cfg = "\"" + modPath + "config\""
 	cases := map[string]map[string]string{
-		"unknown new file":         {"newthing.go": "package x\n"},
-		"time.Now in decide":       {"decide.go": "package x\nimport \"time\"\nvar _ = time.Now()\n"},
-		"aliased time":             {"decide.go": "package x\nimport t \"time\"\nvar _ = t.Now()\n"},
-		"dot imported time":        {"decide.go": "package x\nimport . \"time\"\nvar _ = Now()\n"},
-		"blank import":             {"decide.go": "package x\nimport _ \"time\"\n"},
-		"time.Since":               {"plan.go": "package x\nimport \"time\"\nvar _ = time.Since\n"},
-		"fmt.Println in init":      {"plan.go": "package x\nimport \"fmt\"\nfunc init() { fmt.Println(\"x\") }\n"},
-		"init with no call":        {"plan.go": "package x\nfunc init() {}\n"},
-		"fmt.Println in a var":     {"plan.go": "package x\nimport \"fmt\"\nvar _ = fmt.Sprint\nvar x = func() int { fmt.Println(1); return 1 }()\n"},
-		"os import in pure file":   {"plan.go": "package x\nimport \"os\"\nvar _ = os.Args\n"},
-		"exec in pure file":        {"trigger.go": "package x\nimport \"os/exec\"\nvar _ = exec.Command\n"},
-		"rand import":              {"actions.go": "package x\nimport \"math/rand\"\nvar _ = rand.Int\n"},
-		"http import":              {"comments.go": "package x\nimport \"net/http\"\nvar _ = http.Get\n"},
-		"api.NewRunID":             {"plan.go": "package x\nimport \"" + modPath + "api\"\nvar _ = api.NewRunID\n"},
-		"store use beyond steps":   {"plan.go": "package x\nimport \"" + modPath + "store\"\nvar _ store.Store\n"},
-		"glue with a decision":     {"glue.go": "package x\nfunc FromConfig() {}\nfunc ticketVerdict() {}\n"},
-		"glue with a method":       {"glue.go": "package x\ntype T struct{}\nfunc (T) FromConfig() {}\n"},
-		"glue with a type":         {"glue.go": "package x\ntype T struct{}\n"},
-		"glue using hold words":    {"glue.go": "package x\nfunc FromConfig() { _ = Hold{} }\n"},
-		"glue reading a file":      {"glue.go": "package x\nimport \"os\"\nfunc FromConfig() { os.ReadFile(\"x\") }\n"},
-		"glue calling config.Load": {"glue.go": "package x\nimport " + cfg + "\nfunc FromConfig() { config.Load(nil, nil, config.Request{}) }\n"},
-		"glue with an alias":       {"glue.go": "package x\nimport c " + cfg + "\nfunc FromConfig() { var _ *c.Config }\n"},
-		"glue calling a function":  {"glue.go": "package x\nfunc FromConfig() { helper() }\n"},
-		"glue calling a method":    {"glue.go": "package x\nfunc FromConfig() { var c interface{ Dangerous() }; c.Dangerous() }\n"},
+		"unknown new file":           {"newthing.go": "package x\n"},
+		"time.Now in decide":         {"decide.go": "package x\nimport \"time\"\nvar _ = time.Now()\n"},
+		"aliased time":               {"decide.go": "package x\nimport t \"time\"\nvar _ = t.Now()\n"},
+		"dot imported time":          {"decide.go": "package x\nimport . \"time\"\nvar _ = Now()\n"},
+		"blank import":               {"decide.go": "package x\nimport _ \"time\"\n"},
+		"time.Since":                 {"plan.go": "package x\nimport \"time\"\nvar _ = time.Since\n"},
+		"fmt.Println in init":        {"plan.go": "package x\nimport \"fmt\"\nfunc init() { fmt.Println(\"x\") }\n"},
+		"init with no call":          {"plan.go": "package x\nfunc init() {}\n"},
+		"fmt.Println in a var":       {"plan.go": "package x\nimport \"fmt\"\nvar _ = fmt.Sprint\nvar x = func() int { fmt.Println(1); return 1 }()\n"},
+		"os import in pure file":     {"plan.go": "package x\nimport \"os\"\nvar _ = os.Args\n"},
+		"exec in pure file":          {"trigger.go": "package x\nimport \"os/exec\"\nvar _ = exec.Command\n"},
+		"rand import":                {"actions.go": "package x\nimport \"math/rand\"\nvar _ = rand.Int\n"},
+		"http import":                {"comments.go": "package x\nimport \"net/http\"\nvar _ = http.Get\n"},
+		"api.NewRunID":               {"plan.go": "package x\nimport \"" + modPath + "api\"\nvar _ = api.NewRunID\n"},
+		"store use beyond steps":     {"plan.go": "package x\nimport \"" + modPath + "store\"\nvar _ store.Store\n"},
+		"glue with a decision":       {"glue.go": "package x\nfunc FromConfig() {}\nfunc ticketVerdict() {}\n"},
+		"glue with a method":         {"glue.go": "package x\ntype T struct{}\nfunc (T) FromConfig() {}\n"},
+		"glue with a type":           {"glue.go": "package x\ntype T struct{}\n"},
+		"glue using hold words":      {"glue.go": "package x\nfunc FromConfig() { _ = Hold{} }\n"},
+		"glue reading a file":        {"glue.go": "package x\nimport \"os\"\nfunc FromConfig() { os.ReadFile(\"x\") }\n"},
+		"glue calling config.Load":   {"glue.go": "package x\nimport " + cfg + "\nfunc FromConfig() { config.Load(nil, nil, config.Request{}) }\n"},
+		"glue with an alias":         {"glue.go": "package x\nimport c " + cfg + "\nfunc FromConfig() { var _ *c.Config }\n"},
+		"glue calling a function":    {"glue.go": "package x\nfunc FromConfig() { helper() }\n"},
+		"function with no body":      {"plan.go": "package x\nfunc Hidden() int\n"},
+		"glue with a method value":   {"glue.go": "package x\nfunc FromConfig(c *config2.Config) { f := c.Factory; _ = f }\n"},
+		"time Local":                 {"decide.go": "package x\nimport \"time\"\nfunc f(t time.Time) { _ = t.Local() }\n"},
+		"time Local, no time import": {"decide.go": "package x\nfunc f(s struct{ T interface{ Local() int } }) { _ = s.T.Local() }\n"},
+		"time In":                    {"decide.go": "package x\nimport \"time\"\nfunc f(t time.Time) { _ = t.In(nil) }\n"},
+		"time Zone":                  {"decide.go": "package x\nimport \"time\"\nfunc f(t time.Time) { _, _ = t.Zone() }\n"},
+		"time Location":              {"decide.go": "package x\nimport \"time\"\nfunc f(t time.Time) { _ = t.Location() }\n"},
+		"time Local as a value":      {"decide.go": "package x\nimport \"time\"\nfunc f(t time.Time) { g := t.Local; _ = g }\n"},
+		"go linkname":                {"plan.go": "package x\nimport _ \"unsafe\"\n//go:linkname now time.now\nfunc now() int64\n"},
+		"glue calling a method":      {"glue.go": "package x\nfunc FromConfig() { var c interface{ Dangerous() }; c.Dangerous() }\n"},
 	}
 	for name, over := range cases {
 		dir := t.TempDir()
@@ -268,5 +326,22 @@ func TestPurityCheckerCatchesBadFiles(t *testing.T) {
 	_ = os.WriteFile(filepath.Join(dir, "glue.go"), []byte("package x\nimport "+"\""+modPath+"config\""+"\nfunc FromConfig(c *config.Config) { _ = c.Factory(); _ = Ok(1) }\n"), 0o600)
 	if p := purityProblems(dir); len(p) != 0 {
 		t.Errorf("clean layout reported %v", p)
+	}
+}
+
+func TestPurityCheckerRefusesNonGoSourceFiles(t *testing.T) {
+	for _, name := range []string{"asm.s", "x.c", "x.h", "x.cc", "y.S", "z.syso", "notes.txt"} {
+		dir := t.TempDir()
+		for n := range pureFiles {
+			_ = os.WriteFile(filepath.Join(dir, n), []byte("package x\n"), 0o600)
+		}
+		_ = os.WriteFile(filepath.Join(dir, "glue.go"), []byte("package x\n"), 0o600)
+		if p := purityProblems(dir); len(p) != 0 {
+			t.Fatalf("clean layout reported %v", p)
+		}
+		_ = os.WriteFile(filepath.Join(dir, name), []byte("x"), 0o600)
+		if len(purityProblems(dir)) == 0 {
+			t.Errorf("%s: no problem found", name)
+		}
 	}
 }

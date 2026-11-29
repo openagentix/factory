@@ -494,15 +494,33 @@ func TestQueuedRuns(t *testing.T) {
 			t.Fatalf("%+v", r)
 		}
 	})
-	t.Run("never busy", func(t *testing.T) {
-		s := snap(Ok(map[string]bool{"r_q": true}), queued("r_q", "implement", 7))
-		s.Tickets = Ok([]Ticket{goodTicket(43)})
-		r := Plan(s)
-		noCancel(t, r)
-		if len(starts(r)) != 1 {
-			t.Fatalf("%+v", r)
-		}
-	})
+	for _, task := range []string{"implement", "review"} {
+		t.Run("a queued "+task+" run with a handle is a start in progress", func(t *testing.T) {
+			s := snap(Ok(map[string]bool{"r_q": true}), queued("r_q", task, 7))
+			s.Tickets = Ok([]Ticket{goodTicket(43)})
+			r := Plan(s)
+			noCancel(t, r)
+			if len(starts(r)) != 0 || heldReason(r, 43) != api.HeldMachineBusy {
+				t.Fatalf("%+v", r)
+			}
+		})
+		t.Run("a queued "+task+" run with no handle is not busy", func(t *testing.T) {
+			s := snap(Ok(map[string]bool{}), queued("r_q", task, 7))
+			s.Tickets = Ok([]Ticket{goodTicket(43)})
+			r := Plan(s)
+			noCancel(t, r)
+			if len(starts(r)) != 1 {
+				t.Fatalf("%+v", r)
+			}
+		})
+		t.Run("a queued "+task+" run, handles unknown, is busy", func(t *testing.T) {
+			s := snap(Failed[map[string]bool]("x"), queued("r_q", task, 7))
+			s.Tickets = Ok([]Ticket{goodTicket(43)})
+			if r := Plan(s); len(starts(r)) != 0 {
+				t.Fatalf("%+v", r)
+			}
+		})
+	}
 	t.Run("other tasks are ignored", func(t *testing.T) {
 		other := queued("r_q", "review", 42)
 		other.Key = "review-42"
@@ -634,5 +652,97 @@ func TestNoHoldWithDamagedRunList(t *testing.T) {
 		if len(actionsOf[Hold](r)) != 0 || heldReason(r, 42) != api.HeldReadFailed {
 			t.Fatalf("%s: %+v", name, r)
 		}
+	}
+}
+
+// A retry after an answer that is cut off must keep the answers.
+func TestAnsweredRetryThatWasCutOff(t *testing.T) {
+	a := RunView{ID: "r_01A", Task: "implement", Ticket: 42, Attempt: 1, Phase: api.PhaseNeedsHuman}
+	end := func(id string, attempt int, reason string) RunView {
+		return RunView{ID: id, Task: "implement", Ticket: 42, Attempt: attempt, Phase: api.PhaseFailed, EndReason: reason}
+	}
+	q := QuestionState{Open: true, Comment: 900, Run: "r_01A", Attempt: 1, AnswerIDs: []int64{901, 902}}
+	mk := func(cutoffs, claimLost, attempts int, runs ...RunView) Snapshot {
+		return withQuestion(q, 50, func(tk *Ticket) {
+			tk.Counts = TicketCounts{Attempts: Ok(Count{N: attempts}), CutOffs: Ok(Count{N: cutoffs}), ClaimLost: Ok(Count{N: claimLost})}
+		}, runs...)
+	}
+	for _, reason := range []string{api.EndCutOff, api.EndClaimLost, api.EndGoalNotApproved} {
+		t.Run("after "+reason, func(t *testing.T) {
+			cut, lost := 0, 0
+			if reason == api.EndCutOff {
+				cut = 1
+			} else if reason == api.EndClaimLost {
+				lost = 1
+			}
+			r := Plan(mk(cut, lost, 1, a, end("r_02B", 2, reason)))
+			ss := starts(r)
+			if len(ss) != 1 || !reflect.DeepEqual(ss[0].AnswerIDs, []int64{901, 902}) || ss[0].Attempt != 2 {
+				t.Fatalf("%+v", r)
+			}
+		})
+	}
+	t.Run("two cut-offs in a row", func(t *testing.T) {
+		r := Plan(mk(2, 0, 1, a, end("r_02B", 2, api.EndCutOff), end("r_03C", 2, api.EndCutOff)))
+		if ss := starts(r); len(ss) != 1 || len(ss[0].AnswerIDs) != 2 {
+			t.Fatalf("%+v", r)
+		}
+	})
+	t.Run("a mix of the three", func(t *testing.T) {
+		r := Plan(mk(1, 1, 1, a, end("r_02B", 2, api.EndCutOff), end("r_03C", 2, api.EndClaimLost), end("r_04D", 2, api.EndGoalNotApproved)))
+		if len(starts(r)) != 1 {
+			t.Fatalf("%+v", r)
+		}
+	})
+	t.Run("three cut-offs: the limit applies as before", func(t *testing.T) {
+		r := Plan(mk(3, 0, 1, a, end("r_02B", 2, api.EndCutOff), end("r_03C", 2, api.EndCutOff), end("r_04D", 2, api.EndCutOff)))
+		m := actionsOf[MarkNeedsHuman](r)
+		if len(starts(r)) != 0 || len(m) != 1 || m[0].Why != WhyCutOffs || heldReason(r, 42) != api.HeldTooManyCutOffs {
+			t.Fatalf("%+v", r)
+		}
+	})
+	t.Run("a later run that used an attempt closes the question", func(t *testing.T) {
+		for _, later := range []RunView{end("r_02B", 2, "check_failed"), end("r_02B", 2, api.EndNoProcess),
+			{ID: "r_02B", Task: "implement", Ticket: 42, Attempt: 2, Phase: api.PhaseSucceeded},
+			{ID: "r_02B", Task: "implement", Ticket: 42, Attempt: 2, Phase: api.PhaseNeedsHuman}} {
+			r := Plan(mk(0, 0, 2, a, later))
+			if len(starts(r)) != 0 || heldReason(r, 42) != api.HeldReadFailed {
+				t.Fatalf("%+v: %+v", later, r)
+			}
+		}
+	})
+	t.Run("a cut-off, then a run that used an attempt", func(t *testing.T) {
+		r := Plan(mk(1, 0, 2, a, end("r_02B", 2, api.EndCutOff), end("r_03C", 2, "check_failed")))
+		if len(starts(r)) != 0 || heldReason(r, 42) != api.HeldReadFailed {
+			t.Fatalf("%+v", r)
+		}
+	})
+}
+
+// An open question with answers starts only after a removal was seen.
+func TestAnswersNeedARemoval(t *testing.T) {
+	q := QuestionState{Open: true, Comment: 900, Run: rid, Attempt: 2, AnswerIDs: []int64{901}}
+	r := Plan(withQuestion(q, 0, nil))
+	if len(starts(r)) != 0 || heldReason(r, 42) != api.HeldNeedsHuman || len(actionsOf[PutBackNeedsHuman](r)) != 0 {
+		t.Fatalf("%+v", r)
+	}
+	if len(starts(Plan(withQuestion(q, 1, nil)))) != 1 {
+		t.Fatal("want a start once a removal was seen")
+	}
+}
+
+// 3. A run id in the runs and in a damaged list.
+func TestRunIDInBothListsDamagesTheSnapshot(t *testing.T) {
+	s := good()
+	s.Runs = Ok(RunSet{Runs: []RunView{{ID: "r_a", Task: "implement", Ticket: 7, Phase: api.PhaseSucceeded}}})
+	s.EndedDamaged = Ok([]EndedDamaged{{Run: "r_a", Task: "implement", Ticket: 9}})
+	r := Plan(s)
+	if len(starts(r)) != 0 || r.Global != api.HeldReadFailed {
+		t.Fatalf("%+v", r)
+	}
+	s = good()
+	s.Runs = Ok(RunSet{Runs: []RunView{{ID: "r_a", Task: "implement", Ticket: 7, Phase: api.PhaseSucceeded}}, Damaged: []string{"r_a"}})
+	if r := Plan(s); len(starts(r)) != 0 || r.Global != api.HeldReadFailed {
+		t.Fatalf("%+v", r)
 	}
 }

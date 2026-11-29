@@ -102,6 +102,9 @@ func (f *Factory) FixedProtectedPaths() []string {
 // Unknown fields are an error.
 func ParseFactory(data []byte) (*Factory, error) {
 	var f Factory
+	if err := checkStructure(data); err != nil {
+		return nil, err
+	}
 	if err := decodeYAMLStrict(data, &f); err != nil {
 		return nil, err
 	}
@@ -428,10 +431,6 @@ func checkFactoryScalars(data []byte) error {
 		return nil
 	}
 	var p problems
-	if hasAlias(&doc) {
-		p.add("spec", "anchors, aliases and merge keys are not allowed")
-		return p.err()
-	}
 	spec := mapValue(doc.Content[0], "spec")
 	if spec == nil {
 		return nil
@@ -478,18 +477,4 @@ func mapValue(m *yaml.Node, key string) *yaml.Node {
 		}
 	}
 	return nil
-}
-
-// hasAlias reports whether the tree holds an alias, an anchor or a merge key.
-// They would let a value be written in one place and read in another.
-func hasAlias(n *yaml.Node) bool {
-	if n.Kind == yaml.AliasNode || n.Anchor != "" || n.Tag == "!!merge" {
-		return true
-	}
-	for _, c := range n.Content {
-		if hasAlias(c) {
-			return true
-		}
-	}
-	return false
 }

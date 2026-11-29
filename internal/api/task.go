@@ -120,6 +120,9 @@ type PullRequestOutput struct {
 // ParseTask reads a task file. Unknown fields are an error.
 func ParseTask(data []byte) (*Task, error) {
 	var t Task
+	if err := checkStructure(data); err != nil {
+		return nil, err
+	}
 	if err := decodeYAMLStrict(data, &t); err != nil {
 		return nil, err
 	}

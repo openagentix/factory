@@ -21,13 +21,23 @@ import (
 type stepClock struct {
 	mu sync.Mutex
 	t  time.Time
+	// frozen stops the clock, so several host events share one second.
+	frozen bool
 }
 
 func (c *stepClock) now() time.Time {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.t = c.t.Add(10 * time.Second)
+	if !c.frozen {
+		c.t = c.t.Add(10 * time.Second)
+	}
 	return c.t
+}
+
+func (c *stepClock) freeze(on bool) {
+	c.mu.Lock()
+	c.frozen = on
+	c.mu.Unlock()
 }
 
 const defaultCommit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"

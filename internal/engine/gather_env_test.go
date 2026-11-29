@@ -82,6 +82,7 @@ type env struct {
 	src     Sources
 	fetcher fakeFetcher
 	ids     map[string]string
+	clock   *stepClock
 }
 
 func newEnv(t *testing.T, throttle bool) *env {
@@ -148,7 +149,7 @@ func newEnv(t *testing.T, throttle bool) *env {
 	}
 	n := 0
 	closed := 0
-	e := &env{t: t, h: h, s: s, mirror: mirror, c1: c1, c2: c2, closed: &closed, srcDir: srcDir, ids: ids}
+	e := &env{t: t, h: h, s: s, mirror: mirror, c1: c1, c2: c2, closed: &closed, srcDir: srcDir, ids: ids, clock: clock}
 	e.fetcher = fakeFetcher{fetched: fakeFetched{name: "main", commit: c2, dir: srcDir, closed: &closed}}
 	e.src = Sources{
 		Repository: "demo/demo", Store: s, Host: h, Mirror: mirror, Fetcher: e.fetcher,

@@ -62,7 +62,13 @@ type world struct {
 	renameTitle  func(n int, title string)
 	setParentRef func(n int, ref IssueRef)
 	closeIssue   func(n int)
-	setKind      func(login string, kind AccountKind)
+	// renameLabel gives a label of the repository another name. deleteLabel
+	// takes it off the repository. setWindow sets how many label and title
+	// events one IssueFacts response holds.
+	renameLabel func(oldName, newName string)
+	deleteLabel func(name string)
+	setWindow   func(n int)
+	setKind     func(login string, kind AccountKind)
 	// addUser makes a user the host knows, with an id and a kind.
 	addUser func(id Identity, kind AccountKind)
 	// setPush, setVisibility and setProtection set what the repository reads say.
@@ -889,6 +895,7 @@ func runSuite(t *testing.T, mk func(t *testing.T) *world) {
 					_, err := w.noAccept.Claim(ctx, 2, "m", "r", time.Hour, trust(t, w.noAccept))
 					return err
 				},
+				"FixedLabelIDs":    func() error { _, err := w.noAccept.FixedLabelIDs(ctx); return err },
 				"IssueFacts":       func() error { _, err := w.noAccept.IssueFacts(ctx, 2); return err },
 				"User":             func() error { _, _, err := w.noAccept.User(ctx, "repo-owner"); return err },
 				"CanPush":          func() error { _, err := w.noAccept.CanPush(ctx); return err },

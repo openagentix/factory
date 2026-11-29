@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/url"
 	"strings"
@@ -13,9 +14,10 @@ import (
 // issueFactsQuery is the one GraphQL query of IssueFacts. It holds no text
 // from outside: the repository and the issue number go in as variables.
 //
-// A page holds at most 100 items. A list with more is cut, and the read fails
-// (record 0003): the host is asked for the first 100 and says whether more
-// exist, and the totals are compared with what came.
+// The labels are read from the front: a list of more than 100 fails the read.
+// The timeline is read from the back, the newest 100 events, because the newest
+// events decide; the host says whether older ones exist (IssueFacts.EventsCut).
+// The totals are compared with what came.
 const issueFactsQuery = `query($owner: String!, $name: String!, $number: Int!) {
   repository(owner: $owner, name: $name) {
     nameWithOwner
@@ -28,15 +30,15 @@ const issueFactsQuery = `query($owner: String!, $name: String!, $number: Int!) {
       lastEditedAt
       repository { nameWithOwner }
       author { ...Who }
-      labels(first: 100) { totalCount pageInfo { hasNextPage } nodes { name } }
+      labels(first: 100) { totalCount pageInfo { hasNextPage } nodes { id name } }
       parent { number repository { nameWithOwner } }
-      timelineItems(first: 100, itemTypes: [LABELED_EVENT, UNLABELED_EVENT, RENAMED_TITLE_EVENT]) {
+      timelineItems(last: 100, itemTypes: [LABELED_EVENT, UNLABELED_EVENT, RENAMED_TITLE_EVENT]) {
         totalCount
-        pageInfo { hasNextPage }
+        pageInfo { hasPreviousPage }
         nodes {
           __typename
-          ... on LabeledEvent { id createdAt actor { ...Who } label { name } }
-          ... on UnlabeledEvent { id createdAt actor { ...Who } label { name } }
+          ... on LabeledEvent { id createdAt actor { ...Who } label { id name } }
+          ... on UnlabeledEvent { id createdAt actor { ...Who } label { id name } }
           ... on RenamedTitleEvent { id createdAt }
         }
       }
@@ -68,7 +70,7 @@ func (g *GitHub) graphqlURL() string {
 // gqlQuery sends one GraphQL request and returns the "data" member. It takes
 // only a 200 with a body. Any "errors" member fails the whole call, even when
 // data came with it: a partial answer is never facts.
-func (g *GitHub) gqlQuery(ctx context.Context, query string, vars map[string]any) (json.RawMessage, error) {
+func (g *GitHub) gqlQuery(ctx context.Context, query string, vars map[string]any) (json.RawMessage, http.Header, error) {
 	var out struct {
 		Data   json.RawMessage `json:"data"`
 		Errors []struct {
@@ -76,29 +78,29 @@ func (g *GitHub) gqlQuery(ctx context.Context, query string, vars map[string]any
 			Message string `json:"message"`
 		} `json:"errors"`
 	}
-	_, status, _, err := g.doStatusH(ctx, g.propose, http.MethodPost, g.graphqlURL(),
+	hdr, status, _, err := g.doStatusH(ctx, g.propose, http.MethodPost, g.graphqlURL(),
 		map[string]any{"query": query, "variables": vars}, &out, g.maxBytes, map[string]string{"GraphQL-Features": "sub_issues"})
 	if errors.Is(err, errTooLarge) {
-		return nil, &TruncatedError{Reason: "the answer is larger than the size limit"}
+		return nil, nil, &TruncatedError{Reason: "the answer is larger than the size limit"}
 	}
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if status != http.StatusOK {
-		return nil, errOddAnswer
+		return nil, nil, errOddAnswer
 	}
 	if len(out.Errors) > 0 {
 		e := out.Errors[0]
 		ge := &GraphQLError{Type: clip(redactLine(g.redact(e.Type)), 40), Message: clip(redactLine(g.redact(e.Message)), 200)}
 		if e.Type == "RATE_LIMITED" {
-			return nil, &RateLimitError{}
+			return nil, nil, &RateLimitError{}
 		}
-		return nil, ge
+		return nil, nil, ge
 	}
 	if len(out.Data) == 0 || string(out.Data) == "null" {
-		return nil, oddFacts("no data")
+		return nil, nil, oddFacts("no data")
 	}
-	return out.Data, nil
+	return out.Data, hdr, nil
 }
 
 type gqlActor struct {
@@ -110,7 +112,8 @@ type gqlActor struct {
 type gqlConn struct {
 	TotalCount *int `json:"totalCount"`
 	PageInfo   *struct {
-		HasNextPage *bool `json:"hasNextPage"`
+		HasNextPage     *bool `json:"hasNextPage"`
+		HasPreviousPage *bool `json:"hasPreviousPage"`
 	} `json:"pageInfo"`
 }
 
@@ -124,6 +127,20 @@ func (c gqlConn) complete(what string, got int) error {
 		return &TruncatedError{Read: got, Reason: what + " hold more than one response"}
 	}
 	return nil
+}
+
+// tail checks a connection read from the back. It returns true when older
+// items exist that were not read. The number read must equal the total when
+// nothing is older, and be less than it when something is.
+func (c gqlConn) tail(what string, got int) (bool, error) {
+	if c.TotalCount == nil || c.PageInfo == nil || c.PageInfo.HasPreviousPage == nil {
+		return false, oddFacts(what + " has no totals")
+	}
+	cut := *c.PageInfo.HasPreviousPage
+	if (!cut && *c.TotalCount != got) || (cut && *c.TotalCount <= got) {
+		return false, oddFacts(what + " has a total that does not fit the items read")
+	}
+	return cut, nil
 }
 
 // who turns an actor of the answer into an identity. Both the login and the
@@ -160,11 +177,26 @@ func parseGQLTime(s *string, what string) (time.Time, error) {
 	return t.UTC(), nil
 }
 
+// maxAheadOfHost is how far after the Date of the response a time from the same
+// response may be. The host's own clocks differ a little; more is not believed.
+const maxAheadOfHost = 10 * time.Minute
+
+func notInTheFuture(t, hostNow time.Time, what string) error {
+	if t.After(hostNow.Add(maxAheadOfHost)) {
+		return oddFacts(what + " is after the time of the host's answer")
+	}
+	return nil
+}
+
 func (g *GitHub) IssueFacts(ctx context.Context, number int) (IssueFacts, error) {
 	if number <= 0 {
 		return IssueFacts{}, refuse("an issue number must be above 0")
 	}
-	data, err := g.gqlQuery(ctx, issueFactsQuery, map[string]any{"owner": g.repo.Owner, "name": g.repo.Name, "number": number})
+	data, hdr, err := g.gqlQuery(ctx, issueFactsQuery, map[string]any{"owner": g.repo.Owner, "name": g.repo.Name, "number": number})
+	if err != nil {
+		return IssueFacts{}, err
+	}
+	hostNow, err := hostDate(hdr)
 	if err != nil {
 		return IssueFacts{}, err
 	}
@@ -185,6 +217,7 @@ func (g *GitHub) IssueFacts(ctx context.Context, number int) (IssueFacts, error)
 				Labels *struct {
 					gqlConn
 					Nodes []*struct {
+						ID   *string `json:"id"`
 						Name *string `json:"name"`
 					} `json:"nodes"`
 				} `json:"labels"`
@@ -202,6 +235,7 @@ func (g *GitHub) IssueFacts(ctx context.Context, number int) (IssueFacts, error)
 						CreatedAt *string   `json:"createdAt"`
 						Actor     *gqlActor `json:"actor"`
 						Label     *struct {
+							ID   *string `json:"id"`
 							Name *string `json:"name"`
 						} `json:"label"`
 					} `json:"nodes"`
@@ -250,6 +284,9 @@ func (g *GitHub) IssueFacts(ctx context.Context, number int) (IssueFacts, error)
 	if f.Created, err = parseGQLTime(is.CreatedAt, "the creation time"); err != nil {
 		return IssueFacts{}, err
 	}
+	if err := notInTheFuture(f.Created, hostNow, "the creation time"); err != nil {
+		return IssueFacts{}, err
+	}
 	f.BodyEditedAt = f.Created
 	if is.LastEditedAt != nil {
 		t, err := parseGQLTime(is.LastEditedAt, "the time of the last edit")
@@ -258,6 +295,9 @@ func (g *GitHub) IssueFacts(ctx context.Context, number int) (IssueFacts, error)
 		}
 		if t.Before(f.Created) {
 			return IssueFacts{}, oddFacts("the last edit is before the creation")
+		}
+		if err := notInTheFuture(t, hostNow, "the time of the last edit"); err != nil {
+			return IssueFacts{}, err
 		}
 		f.BodyEdited, f.BodyEditedAt = true, t
 	}
@@ -268,16 +308,12 @@ func (g *GitHub) IssueFacts(ctx context.Context, number int) (IssueFacts, error)
 	if is.Labels == nil {
 		return IssueFacts{}, oddFacts("no labels")
 	}
-	f.Labels = []string{}
+	f.Labels = []LabelRef{}
 	for _, n := range is.Labels.Nodes {
-		if n == nil || n.Name == nil {
-			return IssueFacts{}, oddFacts("a label with no name")
+		if n == nil || n.Name == nil || *n.Name == "" || n.ID == nil || *n.ID == "" {
+			return IssueFacts{}, oddFacts("a label with no id or no name")
 		}
-		if c, ok := canonicalFactoryLabel(*n.Name); ok {
-			f.Labels = append(f.Labels, c)
-		} else {
-			f.Labels = append(f.Labels, *n.Name)
-		}
+		f.Labels = append(f.Labels, LabelRef{ID: *n.ID, Name: *n.Name})
 	}
 	if err := is.Labels.complete("the labels", len(is.Labels.Nodes)); err != nil {
 		return IssueFacts{}, err
@@ -298,9 +334,14 @@ func (g *GitHub) IssueFacts(ctx context.Context, number int) (IssueFacts, error)
 		return IssueFacts{}, oddFacts("no timeline")
 	}
 	f.TitleChangedAt = f.Created
+	cut, err := is.TimelineItems.tail("the timeline items", len(is.TimelineItems.Nodes))
+	if err != nil {
+		return IssueFacts{}, err
+	}
+	f.EventsCut = cut
 	seen := map[string]bool{}
 	var prev time.Time
-	for _, n := range is.TimelineItems.Nodes {
+	for i, n := range is.TimelineItems.Nodes {
 		if n == nil || n.ID == nil || *n.ID == "" || n.CreatedAt == nil {
 			return IssueFacts{}, oddFacts("a timeline item with no id or time")
 		}
@@ -308,10 +349,16 @@ func (g *GitHub) IssueFacts(ctx context.Context, number int) (IssueFacts, error)
 		if err != nil {
 			return IssueFacts{}, err
 		}
+		if err := notInTheFuture(at, hostNow, "the time of a timeline item"); err != nil {
+			return IssueFacts{}, err
+		}
 		if at.Before(prev) {
 			return IssueFacts{}, oddFacts("timeline items out of order")
 		}
 		prev = at
+		if i == 0 {
+			f.OldestEventAt = at
+		}
 		if seen[*n.ID] {
 			return IssueFacts{}, oddFacts("a timeline item twice")
 		}
@@ -320,24 +367,22 @@ func (g *GitHub) IssueFacts(ctx context.Context, number int) (IssueFacts, error)
 		case "RenamedTitleEvent":
 			f.TitleChanged, f.TitleChangedAt = true, at
 		case "LabeledEvent", "UnlabeledEvent":
-			if n.Label == nil || n.Label.Name == nil {
-				return IssueFacts{}, oddFacts("a label event with no label")
-			}
-			label, factory := canonicalFactoryLabel(*n.Label.Name)
-			if !factory {
-				continue // not the factory's label: no event is taken
+			if n.Label == nil || n.Label.Name == nil || *n.Label.Name == "" || n.Label.ID == nil || *n.Label.ID == "" {
+				return IssueFacts{}, oddFacts("a label event with no label id or name")
 			}
 			who, kind, err := n.Actor.who("the actor of a label event")
 			if err != nil {
 				return IssueFacts{}, err
 			}
-			f.LabelEvents = append(f.LabelEvents, LabelEvent{ID: *n.ID, Added: n.Typename == "LabeledEvent", Label: label, Actor: who, ActorKind: kind, At: at})
+			f.LabelEvents = append(f.LabelEvents, LabelEvent{ID: *n.ID, LabelID: *n.Label.ID, Label: *n.Label.Name, Added: n.Typename == "LabeledEvent",
+				Actor: who, ActorKind: kind, At: at})
 		default:
 			return IssueFacts{}, oddFacts("a timeline item of a kind that was not asked for")
 		}
 	}
-	if err := is.TimelineItems.complete("the timeline items", len(is.TimelineItems.Nodes)); err != nil {
-		return IssueFacts{}, err
+	f.TitleChangeKnown = !f.EventsCut || f.TitleChanged
+	if !f.TitleChangeKnown {
+		f.TitleChangedAt = f.OldestEventAt
 	}
 	f.Complete = true
 	return f, nil
@@ -532,4 +577,55 @@ func (g *GitHub) BranchProtection(ctx context.Context) (ProtectionFacts, error) 
 		}
 	}
 	return p, nil
+}
+
+// fixedLabelsQuery asks for each fixed label by name, with variables only.
+func fixedLabelsQuery() string {
+	var decl, sel strings.Builder
+	for i := range FixedLabels() {
+		fmt.Fprintf(&decl, ", $l%d: String!", i)
+		fmt.Fprintf(&sel, " l%d: label(name: $l%d) { id name }", i, i)
+	}
+	return "query($owner: String!, $name: String!" + decl.String() + ") { repository(owner: $owner, name: $name) { nameWithOwner" + sel.String() + " } }"
+}
+
+func (g *GitHub) FixedLabelIDs(ctx context.Context) (map[string]string, error) {
+	vars := map[string]any{"owner": g.repo.Owner, "name": g.repo.Name}
+	for i, l := range FixedLabels() {
+		vars[fmt.Sprintf("l%d", i)] = l
+	}
+	data, _, err := g.gqlQuery(ctx, fixedLabelsQuery(), vars)
+	if err != nil {
+		return nil, err
+	}
+	var d struct {
+		Repository map[string]json.RawMessage `json:"repository"`
+	}
+	if err := json.Unmarshal(data, &d); err != nil || d.Repository == nil {
+		return nil, oddFacts("the labels answer is not the expected shape")
+	}
+	var full string
+	if json.Unmarshal(d.Repository["nameWithOwner"], &full) != nil || full == "" {
+		return nil, oddFacts("no repository name")
+	}
+	if !g.sameRepo(full) {
+		return nil, movedError("the labels read", full)
+	}
+	out := map[string]string{}
+	seen := map[string]bool{}
+	for i, l := range FixedLabels() {
+		var lab *struct {
+			ID   string `json:"id"`
+			Name string `json:"name"`
+		}
+		if err := json.Unmarshal(d.Repository[fmt.Sprintf("l%d", i)], &lab); err != nil || lab == nil || lab.ID == "" || !asciiEqualFold(lab.Name, l) {
+			return nil, oddFacts("a fixed label is missing on the host")
+		}
+		if seen[lab.ID] {
+			return nil, oddFacts("two fixed labels have one id")
+		}
+		seen[lab.ID] = true
+		out[l] = lab.ID
+	}
+	return out, nil
 }

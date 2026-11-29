@@ -28,10 +28,13 @@ func runFactsSuite(t *testing.T, mk func(t *testing.T) *world) {
 			if !f.Created.Equal(start) || f.BodyEdited || !f.BodyEditedAt.Equal(start) || f.TitleChanged || !f.TitleChangedAt.Equal(start) {
 				t.Fatalf("times = %+v, want all of them %v and nothing edited", f, start)
 			}
-			if !reflect.DeepEqual(f.Labels, []string{LabelReady}) || f.Parent != nil || !f.Complete {
+			if len(f.Labels) != 1 || f.Labels[0].Name != LabelReady || f.Labels[0].ID == "" || f.Parent != nil || !f.Complete {
 				t.Fatalf("labels, parent, complete = %v %v %v", f.Labels, f.Parent, f.Complete)
 			}
-			want := []LabelEvent{{Added: true, Label: LabelReady, Actor: owner, ActorKind: AccountUser, At: start}}
+			if f.EventsCut || !f.TitleChangeKnown || !f.OldestEventAt.Equal(start) {
+				t.Fatalf("cut %v, title known %v, oldest %v", f.EventsCut, f.TitleChangeKnown, f.OldestEventAt)
+			}
+			want := []LabelEvent{{Added: true, Label: LabelReady, LabelID: f.Labels[0].ID, Actor: owner, ActorKind: AccountUser, At: start}}
 			if len(f.LabelEvents) != 1 {
 				t.Fatalf("events = %+v", f.LabelEvents)
 			}
@@ -63,6 +66,8 @@ func runFactsSuite(t *testing.T, mk func(t *testing.T) *world) {
 				Label string
 				Who   Identity
 			}
+			ids, err := w.host.FixedLabelIDs(ctx)
+			must(t, err)
 			var got []row
 			for i, e := range f.LabelEvents {
 				got = append(got, row{e.Added, e.Label, e.Actor})
@@ -70,12 +75,18 @@ func runFactsSuite(t *testing.T, mk func(t *testing.T) *world) {
 					t.Errorf("event %d = %+v", i, e)
 				}
 			}
-			want := []row{{true, LabelReady, alice}, {true, LabelNeedsHuman, bob}, {false, LabelReady, bob}, {true, LabelReady, Identity{"alice", 99}}}
+			// Every event is returned, the one of "bug" too. The host spells a label
+			// one way, whatever case the caller used.
+			want := []row{{true, LabelReady, alice}, {true, "bug", bob}, {true, LabelNeedsHuman, bob}, {false, LabelReady, bob}, {true, LabelReady, Identity{"alice", 99}}}
 			if !reflect.DeepEqual(got, want) {
 				t.Fatalf("events = %+v\nwant     %+v", got, want)
 			}
 			if !f.HasLabel(LabelReady) || !f.HasLabel(LabelNeedsHuman) || !f.HasLabel("bug") {
 				t.Fatalf("labels = %v", f.Labels)
+			}
+			if f.LabelEvents[0].LabelID != ids[LabelReady] || f.LabelEvents[2].LabelID != ids[LabelNeedsHuman] || f.LabelEvents[1].LabelID == ids[LabelReady] ||
+				!f.HasLabelID(ids[LabelReady]) || f.HasLabelID(ids[LabelClaimed]) {
+				t.Fatalf("label ids: events %+v, fixed %v", f.LabelEvents, ids)
 			}
 		}},
 		{"an edit of the body and a change of the title have their own times", func(t *testing.T, w *world) {
@@ -136,29 +147,97 @@ func runFactsSuite(t *testing.T, mk func(t *testing.T) *world) {
 				t.Fatalf("a pull request is not an issue: %v", err)
 			}
 		}},
-		{"an event of a factory label with no actor fails the whole read", func(t *testing.T, w *world) {
-			n := w.seedIssue("T", "repo-owner", "OWNER")
-			w.labelAs(n, LabelReady, "") // the actor is gone
-			f, err := w.host.IssueFacts(ctx, n)
-			if err == nil || !reflect.DeepEqual(f, IssueFacts{}) {
-				t.Fatalf("facts = %+v, err = %v, want an error and no facts", f, err)
-			}
-			// An event of another label with no actor is not read at all.
-			m := w.seedIssue("T", "repo-owner", "OWNER")
-			w.labelAs(m, "bug", "")
-			if _, err := w.host.IssueFacts(ctx, m); err != nil {
-				t.Fatalf("an event of a label that is not the factory's: %v", err)
+		{"an event with no actor fails the whole read, whatever the label", func(t *testing.T, w *world) {
+			for _, label := range []string{LabelReady, "bug"} {
+				n := w.seedIssue("T", "repo-owner", "OWNER")
+				w.labelAs(n, label, "") // the actor is gone
+				f, err := w.host.IssueFacts(ctx, n)
+				if err == nil || !reflect.DeepEqual(f, IssueFacts{}) {
+					t.Fatalf("%s: facts = %+v, err = %v, want an error and no facts", label, f, err)
+				}
 			}
 		}},
-		{"the actor of an event may be a bot, and the kind is told", func(t *testing.T, w *world) {
+		{"a bot is told by its kind and its login has no suffix", func(t *testing.T, w *world) {
 			n := w.seedIssue("T", "repo-owner", "OWNER")
-			w.labelAsID(n, LabelNeedsHuman, Identity{"helper[bot]", 5000}, true)
 			w.setKind("helper[bot]", AccountBot)
+			w.labelAsID(n, LabelNeedsHuman, Identity{"helper[bot]", 5000}, true)
 			f, err := w.host.IssueFacts(ctx, n)
 			must(t, err)
 			e := f.LabelEvents[len(f.LabelEvents)-1]
-			if e.Actor.Login != "helper[bot]" || e.ActorKind != AccountBot {
+			if e.Actor != (Identity{"helper", 5000}) || e.ActorKind != AccountBot {
 				t.Fatalf("event = %+v", e)
+			}
+		}},
+		{"renaming labels rewrites names but not ids", func(t *testing.T, w *world) {
+			ids, err := w.host.FixedLabelIDs(ctx)
+			must(t, err)
+			if len(ids) != len(FixedLabels()) {
+				t.Fatalf("ids = %v", ids)
+			}
+			n := w.seedIssue("T", "repo-owner", "OWNER")
+			w.labelAsID(n, LabelReady, Identity{"alice", 1001}, true) // the real label
+			w.labelAsID(n, "bug", Identity{"mallory", 666}, true)     // an ordinary label
+			// An attacker with rights over labels swaps the names.
+			w.renameLabel(LabelReady, "parked")
+			w.renameLabel("bug", LabelReady)
+			f, err := w.host.IssueFacts(ctx, n)
+			must(t, err)
+			if len(f.LabelEvents) != 2 {
+				t.Fatalf("events = %+v", f.LabelEvents)
+			}
+			real, fake := f.LabelEvents[0], f.LabelEvents[1]
+			if real.LabelID != ids[LabelReady] || real.Label != "parked" || fake.Label != LabelReady || fake.LabelID == ids[LabelReady] {
+				t.Fatalf("real = %+v, fake = %+v, recorded id %s", real, fake, ids[LabelReady])
+			}
+			if !f.HasLabelID(ids[LabelReady]) || len(f.Labels) != 2 {
+				t.Fatalf("labels = %+v", f.Labels)
+			}
+			now, err := w.host.FixedLabelIDs(ctx)
+			must(t, err)
+			if now[LabelReady] == ids[LabelReady] {
+				t.Fatalf("the ids as they are now should show the swap: %v", now)
+			}
+		}},
+		{"a fixed label that is gone from the host is an error", func(t *testing.T, w *world) {
+			w.deleteLabel(LabelApproved)
+			if ids, err := w.host.FixedLabelIDs(ctx); err == nil || ids != nil {
+				t.Fatalf("ids = %v, err = %v", ids, err)
+			}
+		}},
+		{"older events than the window are said to exist", func(t *testing.T, w *world) {
+			n := w.seedIssue("T", "repo-owner", "OWNER")
+			w.clock.Advance(time.Minute)
+			w.renameTitle(n, "second title") // the oldest event
+			var times []time.Time
+			for i := 0; i < 4; i++ {
+				w.clock.Advance(time.Minute)
+				w.labelAsID(n, "bug", Identity{"alice", 1001}, i%2 == 0)
+				times = append(times, w.clock.Now())
+			}
+			w.setWindow(3)
+			f, err := w.host.IssueFacts(ctx, n)
+			must(t, err)
+			if !f.EventsCut || len(f.LabelEvents) != 3 || !f.OldestEventAt.Equal(times[1]) {
+				t.Fatalf("cut %v, events %d, oldest %v, want true 3 %v", f.EventsCut, len(f.LabelEvents), f.OldestEventAt, times[1])
+			}
+			// The seed's own add of nothing; the title change is older than the window.
+			if f.TitleChangeKnown || f.TitleChanged || !f.TitleChangedAt.Equal(f.OldestEventAt) {
+				t.Fatalf("title: known %v changed %v at %v", f.TitleChangeKnown, f.TitleChanged, f.TitleChangedAt)
+			}
+			// A new title change is in the window.
+			w.clock.Advance(time.Minute)
+			w.renameTitle(n, "third title")
+			f, err = w.host.IssueFacts(ctx, n)
+			must(t, err)
+			if !f.EventsCut || !f.TitleChangeKnown || !f.TitleChanged || !f.TitleChangedAt.Equal(w.clock.Now()) {
+				t.Fatalf("title: %+v", f)
+			}
+			// With room for everything nothing is cut, and the title change is known.
+			w.setWindow(100)
+			f, err = w.host.IssueFacts(ctx, n)
+			must(t, err)
+			if f.EventsCut || !f.TitleChangeKnown || len(f.LabelEvents) != 4 {
+				t.Fatalf("whole: cut %v known %v events %d", f.EventsCut, f.TitleChangeKnown, len(f.LabelEvents))
 			}
 		}},
 	}

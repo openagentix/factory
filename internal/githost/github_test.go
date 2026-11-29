@@ -121,7 +121,10 @@ func newGitHubWorld(t *testing.T) *world {
 			}
 			srv.protectionStatus, srv.protection = 0, protectionJSON(p)
 		},
-		closeIssue: func(n int) { srv.mu.Lock(); srv.items[n].state = "closed"; srv.mu.Unlock() },
+		renameLabel: func(o, n string) { srv.mu.Lock(); srv.renameLabel(o, n); srv.mu.Unlock() },
+		deleteLabel: func(name string) { srv.mu.Lock(); delete(srv.labelIDs, asciiLower(name)); srv.mu.Unlock() },
+		setWindow:   func(n int) { srv.mu.Lock(); srv.gqlCap = n; srv.mu.Unlock() },
+		closeIssue:  func(n int) { srv.mu.Lock(); srv.items[n].state = "closed"; srv.mu.Unlock() },
 		seedPR: func(author, head, base string) int {
 			srv.mu.Lock()
 			defer srv.mu.Unlock()

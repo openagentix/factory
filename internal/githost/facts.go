@@ -36,18 +36,35 @@ func (k AccountKind) String() string {
 	return "unknown"
 }
 
-// LabelEvent is one add or removal of a factory label, from the issue's own
-// timeline. Only the labels of FixedLabels have events here, spelled as in
-// FixedLabels, whatever letter case the host kept.
+// LabelRef is a label by its node id and its name as the host has it now.
+// The name is untrusted text and can be changed by anyone who may edit the
+// labels of the repository. The id does not change.
+type LabelRef struct {
+	ID   string
+	Name string
+}
+
+// LabelEvent is one add or removal of a label, from the issue's own timeline.
+// Every label event of the window is returned, whatever the label is.
+//
+// MATCH A LABEL BY ITS ID, NEVER BY ITS NAME. The host shows the label's
+// CURRENT name on every event, old ones included, so renaming a label
+// rewrites history. A caller records the ids of the factory's labels at setup
+// (FixedLabelIDs) and compares LabelID with them.
+//
+// Actor: the host spells a bot's login without the "[bot]" suffix here. Match
+// an actor on the numeric id and the kind, and require AccountUser for a
+// person. Both parts of Actor are always set: an event with no actor, or with
+// an actor with no numeric id, fails the whole read.
 type LabelEvent struct {
 	// ID is the host's opaque id of the event. It is not a number and is not
 	// ordered. The order of the events in IssueFacts.LabelEvents is the order
 	// on the host, and their times never go back.
-	ID    string
-	Added bool
-	Label string
-	// Actor is who did it. Both parts are always set: an event with no actor,
-	// or with an actor with no numeric id, fails the whole read.
+	ID      string
+	LabelID string
+	// Label is the label's name now, not when the event happened.
+	Label     string
+	Added     bool
 	Actor     Identity
 	ActorKind AccountKind
 	At        time.Time
@@ -66,9 +83,22 @@ func (i IssueRef) SameRepository(r Repo) bool {
 }
 
 // IssueFacts is what one response of the host says about one issue. It is
-// returned only when the whole response was read and complete: a cut list, a
-// partial answer or a missing required value is an error and no facts. Title,
-// Body and label names are untrusted text.
+// returned only when the response was whole as far as the rules below say: a
+// cut list of labels, a partial answer or a missing required value is an error
+// and no facts. Title, Body and label names are untrusted text.
+//
+// Comparing times. The host's times have one second of precision. A caller
+// compares them like this: a body that was never edited (BodyEdited false)
+// passes; an edit time EQUAL TO or after the time of a label event counts as
+// edited after it; the same holds for the time of a title change. A time more
+// than 10 minutes after the Date of the response is refused by the read.
+//
+// The timeline window. Only the newest 100 label and title events are read.
+// When older ones exist, EventsCut is true and OldestEventAt is the time of the
+// oldest event read. That is not an error. The caller's rule when EventsCut is
+// true: a label that is on the issue now with no event of it in LabelEvents
+// has an UNKNOWN history; and a title change is known only when it is in the
+// window (TitleChangeKnown says so).
 type IssueFacts struct {
 	Number int
 	// State is "open" or "closed".
@@ -85,17 +115,26 @@ type IssueFacts struct {
 	// BodyEditedAt is Created. It is never the zero time.
 	BodyEdited   bool
 	BodyEditedAt time.Time
-	// TitleChanged is true when the issue's own timeline holds a title change.
-	// TitleChangedAt is then the latest one, and otherwise Created. It is never
-	// the zero time. It comes from the same response as the rest.
-	TitleChanged   bool
-	TitleChangedAt time.Time
-	// Labels are the labels on the issue now. A label of FixedLabels has the
-	// spelling of FixedLabels.
-	Labels []string
-	// LabelEvents are the adds and removals of factory labels, in the order of
-	// the issue's timeline.
+	// TitleChanged is true when a title change is in the window.
+	// TitleChangedAt is then the latest one. It is never the zero time.
+	// TitleChangeKnown is false when EventsCut is true and no title change is
+	// in the window: one may have happened before OldestEventAt, and
+	// TitleChangedAt is then OldestEventAt, an upper bound. With no cut and no
+	// title change, TitleChanged is false and TitleChangedAt is Created.
+	TitleChanged     bool
+	TitleChangeKnown bool
+	TitleChangedAt   time.Time
+	// Labels are the labels on the issue now, with their ids. The list is
+	// whole, or the read fails.
+	Labels []LabelRef
+	// LabelEvents are the adds and removals of labels in the window, oldest
+	// first.
 	LabelEvents []LabelEvent
+	// EventsCut is true when older label or title events exist that were not
+	// read. OldestEventAt is the time of the oldest one that was read, or the
+	// zero time when the window is empty.
+	EventsCut     bool
+	OldestEventAt time.Time
 	// Parent is the parent issue, or nil when the issue has none. The caller
 	// must look at its repository.
 	Parent *IssueRef
@@ -104,8 +143,27 @@ type IssueFacts struct {
 	Complete bool
 }
 
-// HasLabel reports whether the issue has the label now, by ASCII letter case.
-func (f IssueFacts) HasLabel(label string) bool { return hasLabelFold(f.Labels, label) }
+// HasLabel reports whether the issue has a label with this NAME now, by ASCII
+// letter case. A name can be changed by others: a caller that decides
+// something uses HasLabelID with an id it recorded.
+func (f IssueFacts) HasLabel(name string) bool {
+	for _, l := range f.Labels {
+		if asciiEqualFold(l.Name, name) {
+			return true
+		}
+	}
+	return false
+}
+
+// HasLabelID reports whether the issue has the label with this id now.
+func (f IssueFacts) HasLabelID(id string) bool {
+	for _, l := range f.Labels {
+		if l.ID == id {
+			return true
+		}
+	}
+	return false
+}
 
 // Visibility is the visibility of a repository. The zero value means "not
 // known" and is never returned without an error.

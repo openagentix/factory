@@ -27,6 +27,9 @@ func newFakeWorld(t *testing.T) *world {
 		renameTitle:  f.RenameIssue,
 		setParentRef: f.SetParentRef,
 		closeIssue:   f.CloseIssue,
+		renameLabel:  f.RenameLabel,
+		deleteLabel:  f.DeleteRepositoryLabel,
+		setWindow:    f.SetTimelineWindow,
 		setKind:      f.SetUserKind,
 		addUser: func(id Identity, kind AccountKind) {
 			f.SetUserID(id.Login, id.ID)

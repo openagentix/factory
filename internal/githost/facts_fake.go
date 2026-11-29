@@ -3,7 +3,10 @@ package githost
 import (
 	"context"
 	"errors"
+	"sort"
 	"strconv"
+	"strings"
+	"time"
 )
 
 func (f *Fake) IssueFacts(_ context.Context, number int) (IssueFacts, error) {
@@ -28,39 +31,101 @@ func (f *Fake) IssueFacts(_ context.Context, number int) (IssueFacts, error) {
 	if what := f.factsCut[number]; what != "" {
 		return IssueFacts{}, &TruncatedError{Reason: "the " + what + " hold more than one response"}
 	}
+	if it.Author == "" || !loginRE.MatchString(it.Author) {
+		return IssueFacts{}, oddFacts("the author is gone or has no valid login")
+	}
 	facts := IssueFacts{
 		Number: it.Number, State: it.State, Title: it.Title, Body: it.Body,
-		Author: Identity{Login: it.Author, ID: f.idFor(it.Author)}, AuthorKind: f.kindOf(it.Author),
-		Created: it.created, BodyEditedAt: it.created, TitleChangedAt: it.created, Complete: true, Labels: []string{},
+		Author: Identity{Login: f.hostSpelling(it.Author), ID: f.idFor(it.Author)}, AuthorKind: f.kindOf(it.Author),
+		Created: it.created, BodyEditedAt: it.created, TitleChangedAt: it.created, Complete: true, Labels: []LabelRef{},
 	}
 	if it.bodyEdited {
 		facts.BodyEdited, facts.BodyEditedAt = true, it.BodyEditedAt
 	}
-	if n := len(it.titleChanges); n > 0 {
-		facts.TitleChanged, facts.TitleChangedAt = true, it.titleChanges[n-1]
-	}
 	for _, l := range it.Labels {
-		if c, ok := canonicalFactoryLabel(l); ok {
-			l = c
+		if l == "" {
+			return IssueFacts{}, oddFacts("a label with no name")
 		}
-		facts.Labels = append(facts.Labels, l)
+		facts.Labels = append(facts.Labels, LabelRef{ID: f.labelID(l), Name: l})
 	}
-	for _, e := range it.events {
-		label, ok := canonicalFactoryLabel(e.Label)
-		if !ok {
+	// The timeline: label events and title changes in the order they happened.
+	// One response holds the newest f.window of them.
+	type entry struct {
+		seq   int64
+		label *labelEvent
+		title *titleChange
+	}
+	var all []entry
+	for i := range it.events {
+		all = append(all, entry{seq: it.events[i].ID, label: &it.events[i]})
+	}
+	for i := range it.titleChanges {
+		all = append(all, entry{seq: it.titleChanges[i].seq, title: &it.titleChanges[i]})
+	}
+	sort.Slice(all, func(a, b int) bool { return all[a].seq < all[b].seq })
+	window := f.window
+	if window <= 0 {
+		window = 100
+	}
+	if len(all) > window {
+		facts.EventsCut = true
+		all = all[len(all)-window:]
+	}
+	titleSeen := false
+	for _, e := range all {
+		at := time.Time{}
+		if e.label != nil {
+			at = e.label.At
+		} else {
+			at = e.title.at
+		}
+		if facts.OldestEventAt.IsZero() {
+			facts.OldestEventAt = at
+		}
+		if e.title != nil {
+			titleSeen = true
+			facts.TitleChanged, facts.TitleChangedAt = true, e.title.at
 			continue
 		}
-		if e.Actor == "" || e.ActorID <= 0 || !loginRE.MatchString(e.Actor) {
+		le := e.label
+		if le.Actor == "" || le.ActorID <= 0 || !loginRE.MatchString(le.Actor) {
 			return IssueFacts{}, oddFacts("the actor of a label event has no login and numeric id")
 		}
-		facts.LabelEvents = append(facts.LabelEvents, LabelEvent{ID: "event-" + itoa(e.ID), Added: e.Added, Label: label,
-			Actor: Identity{Login: e.Actor, ID: e.ActorID}, ActorKind: f.kindOf(e.Actor), At: e.At})
+		kind := f.kindOf(le.Actor)
+		login := le.Actor
+		if kind == AccountBot {
+			login = strings.TrimSuffix(login, "[bot]") // the host spells it so
+		}
+		facts.LabelEvents = append(facts.LabelEvents, LabelEvent{ID: "event-" + itoa(le.ID), LabelID: le.LabelID, Label: f.labelNames[le.LabelID],
+			Added: le.Added, Actor: Identity{Login: login, ID: le.ActorID}, ActorKind: kind, At: le.At})
+	}
+	facts.TitleChangeKnown = !facts.EventsCut || titleSeen
+	if !facts.TitleChangeKnown {
+		facts.TitleChangedAt = facts.OldestEventAt
 	}
 	if ref, ok := f.parentRefs[number]; ok {
 		r := ref
 		facts.Parent = &r
 	}
 	return facts, nil
+}
+
+// hostSpelling is how the host's GraphQL spells a login: the account's own
+// spelling, and a bot's login without the "[bot]" suffix.
+func (s *fakeState) hostSpelling(login string) string {
+	l := s.spell(login)
+	if s.kindOf(login) == AccountBot {
+		l = strings.TrimSuffix(l, "[bot]")
+	}
+	return l
+}
+
+// spell is the spelling of a login the host keeps.
+func (s *fakeState) spell(login string) string {
+	if n, ok := s.userNames[asciiLower(login)]; ok {
+		return n
+	}
+	return login
 }
 
 func itoa(n int64) string { return strconv.FormatInt(n, 10) }
@@ -111,4 +176,21 @@ func (f *Fake) BranchProtection(context.Context) (ProtectionFacts, error) {
 	p := f.protection
 	p.Branch = f.defaultBranch
 	return p, nil
+}
+
+func (f *Fake) FixedLabelIDs(context.Context) (map[string]string, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.moved {
+		return nil, ErrRepositoryMoved
+	}
+	out := map[string]string{}
+	for _, l := range FixedLabels() {
+		id, ok := f.labelIDs[asciiLower(l)]
+		if !ok {
+			return nil, oddFacts("a fixed label is missing on the host")
+		}
+		out[l] = id
+	}
+	return out, nil
 }

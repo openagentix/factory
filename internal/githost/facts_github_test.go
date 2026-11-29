@@ -25,10 +25,10 @@ func baseIssue() m {
 		"createdAt": "2026-11-26T09:00:00Z", "lastEditedAt": nil,
 		"repository": m{"nameWithOwner": "demo/demo"},
 		"author":     gqlActorJSON("repo-owner", 4001),
-		"labels":     m{"totalCount": 1, "pageInfo": m{"hasNextPage": false}, "nodes": []any{m{"name": LabelReady}}},
+		"labels":     m{"totalCount": 1, "pageInfo": m{"hasNextPage": false}, "nodes": []any{m{"id": "LA_1", "name": LabelReady}}},
 		"parent":     nil,
-		"timelineItems": m{"totalCount": 2, "pageInfo": m{"hasNextPage": false}, "nodes": []any{
-			m{"__typename": "LabeledEvent", "id": "E1", "createdAt": "2026-11-26T09:00:01Z", "actor": gqlActorJSON("alice", 1001), "label": m{"name": LabelReady}},
+		"timelineItems": m{"totalCount": 2, "pageInfo": m{"hasPreviousPage": false}, "nodes": []any{
+			m{"__typename": "LabeledEvent", "id": "E1", "createdAt": "2026-11-26T09:00:01Z", "actor": gqlActorJSON("alice", 1001), "label": m{"id": "LA_1", "name": LabelReady}},
 			m{"__typename": "RenamedTitleEvent", "id": "E2", "createdAt": "2026-11-26T09:00:02Z"},
 		}},
 	}}}}
@@ -69,24 +69,39 @@ func TestIssueFactsReadsAWholeAnswer_GitHub(t *testing.T) {
 // Every one of these answers is bad in one way. None may give facts.
 func TestIssueFactsRefusesEveryBadAnswer_GitHub(t *testing.T) {
 	cases := map[string]func(a m){
-		"errors with data":       func(a m) { a["errors"] = []any{m{"type": "FORBIDDEN", "message": "x"}} },
-		"data is null":           func(a m) { a["data"] = nil },
-		"no repository":          func(a m) { a["data"] = m{"repository": nil} },
-		"labels cut":             func(a m) { issueOf(a)["labels"].(m)["pageInfo"] = m{"hasNextPage": true} },
-		"timeline cut":           func(a m) { issueOf(a)["timelineItems"].(m)["pageInfo"] = m{"hasNextPage": true} },
-		"timeline total is more": func(a m) { issueOf(a)["timelineItems"].(m)["totalCount"] = 3 },
-		"labels total is more":   func(a m) { issueOf(a)["labels"].(m)["totalCount"] = 2 },
-		"no totals":              func(a m) { delete(issueOf(a)["labels"].(m), "totalCount") },
-		"no page info":           func(a m) { delete(issueOf(a)["timelineItems"].(m), "pageInfo") },
-		"null timeline node":     func(a m) { issueOf(a)["timelineItems"].(m)["nodes"] = []any{nil, nil} },
-		"null label node":        func(a m) { issueOf(a)["labels"].(m)["nodes"] = []any{nil} },
-		"label with no name":     func(a m) { issueOf(a)["labels"].(m)["nodes"] = []any{m{}} },
-		"labels is null":         func(a m) { issueOf(a)["labels"] = nil },
-		"timeline is null":       func(a m) { issueOf(a)["timelineItems"] = nil },
-		"null actor, factory":    func(a m) { issueOf(a)["timelineItems"].(m)["nodes"].([]any)[0].(m)["actor"] = nil },
-		"actor with no id":       func(a m) { delete(issueOf(a)["timelineItems"].(m)["nodes"].([]any)[0].(m)["actor"].(m), "databaseId") },
-		"actor id zero":          func(a m) { issueOf(a)["timelineItems"].(m)["nodes"].([]any)[0].(m)["actor"].(m)["databaseId"] = 0 },
-		"actor with a bad login": func(a m) { issueOf(a)["timelineItems"].(m)["nodes"].([]any)[0].(m)["actor"].(m)["login"] = "a b" },
+		"errors with data":                func(a m) { a["errors"] = []any{m{"type": "FORBIDDEN", "message": "x"}} },
+		"data is null":                    func(a m) { a["data"] = nil },
+		"no repository":                   func(a m) { a["data"] = m{"repository": nil} },
+		"labels cut":                      func(a m) { issueOf(a)["labels"].(m)["pageInfo"] = m{"hasNextPage": true} },
+		"timeline page info missing":      func(a m) { issueOf(a)["timelineItems"].(m)["pageInfo"] = m{} },
+		"timeline total is more, not cut": func(a m) { issueOf(a)["timelineItems"].(m)["totalCount"] = 3 },
+		"timeline cut, total is not more": func(a m) {
+			issueOf(a)["timelineItems"].(m)["pageInfo"] = m{"hasPreviousPage": true}
+		},
+		"labels empty name": func(a m) { issueOf(a)["labels"].(m)["nodes"] = []any{m{"id": "LA_1", "name": ""}} },
+		"labels no id":      func(a m) { issueOf(a)["labels"].(m)["nodes"] = []any{m{"name": "x"}} },
+		"label event no id": func(a m) { issueOf(a)["timelineItems"].(m)["nodes"].([]any)[0].(m)["label"] = m{"name": "x"} },
+		"label event empty name": func(a m) {
+			issueOf(a)["timelineItems"].(m)["nodes"].([]any)[0].(m)["label"] = m{"id": "LA_1", "name": ""}
+		},
+		"creation far ahead of the host": func(a m) { issueOf(a)["createdAt"] = "2099-01-01T00:00:00Z" },
+		"edit far ahead of the host":     func(a m) { issueOf(a)["lastEditedAt"] = "2099-01-01T00:00:00Z" },
+		"event far ahead of the host": func(a m) {
+			issueOf(a)["timelineItems"].(m)["nodes"].([]any)[1].(m)["createdAt"] = "2099-01-01T00:00:00Z"
+		},
+		"labels page info missing": func(a m) { issueOf(a)["labels"].(m)["pageInfo"] = nil },
+		"labels total is more":     func(a m) { issueOf(a)["labels"].(m)["totalCount"] = 2 },
+		"no totals":                func(a m) { delete(issueOf(a)["labels"].(m), "totalCount") },
+		"no page info":             func(a m) { delete(issueOf(a)["timelineItems"].(m), "pageInfo") },
+		"null timeline node":       func(a m) { issueOf(a)["timelineItems"].(m)["nodes"] = []any{nil, nil} },
+		"null label node":          func(a m) { issueOf(a)["labels"].(m)["nodes"] = []any{nil} },
+		"label with no name":       func(a m) { issueOf(a)["labels"].(m)["nodes"] = []any{m{}} },
+		"labels is null":           func(a m) { issueOf(a)["labels"] = nil },
+		"timeline is null":         func(a m) { issueOf(a)["timelineItems"] = nil },
+		"null actor, factory":      func(a m) { issueOf(a)["timelineItems"].(m)["nodes"].([]any)[0].(m)["actor"] = nil },
+		"actor with no id":         func(a m) { delete(issueOf(a)["timelineItems"].(m)["nodes"].([]any)[0].(m)["actor"].(m), "databaseId") },
+		"actor id zero":            func(a m) { issueOf(a)["timelineItems"].(m)["nodes"].([]any)[0].(m)["actor"].(m)["databaseId"] = 0 },
+		"actor with a bad login":   func(a m) { issueOf(a)["timelineItems"].(m)["nodes"].([]any)[0].(m)["actor"].(m)["login"] = "a b" },
 		"actor of a strange kind": func(a m) {
 			issueOf(a)["timelineItems"].(m)["nodes"].([]any)[0].(m)["actor"].(m)["__typename"] = "Mannequin"
 		},
@@ -205,29 +220,90 @@ func TestIssueFactsParentInAnotherRepositoryIsReturned_GitHub(t *testing.T) {
 	}
 }
 
-// A non-factory label event with no actor, or from a kind we do not know, is
-// not read at all, and its label is only a name in the label list.
-func TestIssueFactsIgnoresEventsOfOtherLabels_GitHub(t *testing.T) {
+// Every label event is returned with its id and the name now. A look-alike
+// name is not a factory label, and is not told from another label by name.
+func TestIssueFactsReturnsEveryLabelEvent_GitHub(t *testing.T) {
 	a := deepCopy(baseIssue())
 	nodes := issueOf(a)["timelineItems"].(m)["nodes"].([]any)
-	nodes = append(nodes, m{"__typename": "LabeledEvent", "id": "E3", "createdAt": "2026-11-26T09:00:03Z", "actor": nil, "label": m{"name": "bug"}},
-		m{"__typename": "LabeledEvent", "id": "E4", "createdAt": "2026-11-26T09:00:04Z", "actor": gqlActorJSON("x", 1), "label": m{"name": "factory:rеady"}}) // a look-alike
+	nodes = append(nodes, m{"__typename": "UnlabeledEvent", "id": "E3", "createdAt": "2026-11-26T09:00:03Z", "actor": gqlActorJSON("x", 1), "label": m{"id": "LA_9", "name": "bug"}},
+		m{"__typename": "LabeledEvent", "id": "E4", "createdAt": "2026-11-26T09:00:04Z", "actor": gqlActorJSON("x", 1), "label": m{"id": "LA_8", "name": "factory:r\u0435ady"}}) // a look-alike
 	issueOf(a)["timelineItems"].(m)["nodes"] = nodes
 	issueOf(a)["timelineItems"].(m)["totalCount"] = len(nodes)
 	f, err := serveGQL(t, func() (int, m) { return 200, a }).IssueFacts(context.Background(), 7)
 	must(t, err)
-	if len(f.LabelEvents) != 1 || f.LabelEvents[0].Label != LabelReady {
+	if len(f.LabelEvents) != 3 || f.LabelEvents[1].LabelID != "LA_9" || f.LabelEvents[1].Added || f.LabelEvents[2].LabelID != "LA_8" {
 		t.Fatalf("events = %+v", f.LabelEvents)
+	}
+}
+
+// A cut timeline is not an error: it is said, with the oldest time read.
+func TestIssueFactsCutTimelineIsSaid_GitHub(t *testing.T) {
+	a := deepCopy(baseIssue())
+	nodes := issueOf(a)["timelineItems"].(m)["nodes"].([]any)
+	nodes = nodes[:1] // no title change in the window
+	issueOf(a)["timelineItems"] = m{"totalCount": 250, "pageInfo": m{"hasPreviousPage": true}, "nodes": nodes}
+	f, err := serveGQL(t, func() (int, m) { return 200, a }).IssueFacts(context.Background(), 7)
+	must(t, err)
+	if !f.EventsCut || f.OldestEventAt.Format("15:04:05") != "09:00:01" || f.TitleChangeKnown || f.TitleChanged || !f.TitleChangedAt.Equal(f.OldestEventAt) {
+		t.Fatalf("facts = %+v", f)
+	}
+}
+
+// The host's Date is needed to judge the times of the answer.
+func TestIssueFactsNeedsTheDateOfTheAnswer_GitHub(t *testing.T) {
+	g, _ := testGH(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header()["Date"] = nil
+		_ = json.NewEncoder(w).Encode(baseIssue())
+	})
+	if f, err := g.IssueFacts(context.Background(), 7); err == nil || f.Complete {
+		t.Fatalf("%+v %v", f, err)
+	}
+}
+
+func TestFixedLabelIDsReadsOneAnswer_GitHub(t *testing.T) {
+	ctx := context.Background()
+	repo := func(mutate func(m)) *GitHub {
+		r := m{"nameWithOwner": "demo/demo"}
+		for i, l := range FixedLabels() {
+			r[fmt.Sprintf("l%d", i)] = m{"id": fmt.Sprintf("LA_%d", i), "name": l}
+		}
+		if mutate != nil {
+			mutate(r)
+		}
+		return serveGQL(t, func() (int, m) { return 200, m{"data": m{"repository": r}} })
+	}
+	ids, err := repo(nil).FixedLabelIDs(ctx)
+	must(t, err)
+	if len(ids) != len(FixedLabels()) || ids[LabelReady] == "" {
+		t.Fatalf("ids = %v", ids)
+	}
+	for name, mutate := range map[string]func(r m){
+		"one missing":        func(r m) { r["l2"] = nil },
+		"no id":              func(r m) { r["l2"] = m{"name": FixedLabels()[2]} },
+		"another name":       func(r m) { r["l2"] = m{"id": "LA_X", "name": "bug"} },
+		"one id twice":       func(r m) { r["l3"] = m{"id": "LA_2", "name": FixedLabels()[3]} },
+		"another repository": func(r m) { r["nameWithOwner"] = "other/demo" },
+		"no name":            func(r m) { delete(r, "nameWithOwner") },
+	} {
+		if ids, err := repo(mutate).FixedLabelIDs(ctx); err == nil || ids != nil {
+			t.Errorf("%s: %v %v", name, ids, err)
+		}
+	}
+	// Variables only: the query holds no label name.
+	for _, l := range FixedLabels() {
+		if strings.Contains(fixedLabelsQuery(), l) {
+			t.Errorf("the query holds %q", l)
+		}
 	}
 }
 
 func TestIssueFactsCanonicalLabelSpelling_GitHub(t *testing.T) {
 	a := deepCopy(baseIssue())
-	issueOf(a)["labels"].(m)["nodes"] = []any{m{"name": "Factory:Ready"}}
-	issueOf(a)["timelineItems"].(m)["nodes"].([]any)[0].(m)["label"] = m{"name": "FACTORY:READY"}
+	issueOf(a)["labels"].(m)["nodes"] = []any{m{"id": "LA_1", "name": "Factory:Ready"}}
+	issueOf(a)["timelineItems"].(m)["nodes"].([]any)[0].(m)["label"] = m{"id": "LA_1", "name": "FACTORY:READY"}
 	f, err := serveGQL(t, func() (int, m) { return 200, a }).IssueFacts(context.Background(), 7)
 	must(t, err)
-	if f.Labels[0] != LabelReady || f.LabelEvents[0].Label != LabelReady || !f.HasLabel(LabelReady) {
+	if f.Labels[0].Name != "Factory:Ready" || f.LabelEvents[0].Label != "FACTORY:READY" || !f.HasLabel(LabelReady) || !f.HasLabelID("LA_1") {
 		t.Fatalf("facts = %+v", f)
 	}
 }

@@ -54,9 +54,12 @@ type ghServer struct {
 	kinds map[string]string
 	// gqlRequests holds the raw body of every GraphQL request.
 	gqlRequests []string
-	// gqlCap cuts every list of a GraphQL answer to this many items and says
-	// there is a next page. 0 means no cut.
+	// gqlCap cuts the labels (first) and the timeline (last) of a GraphQL
+	// answer to this many items and says there are more. 0 means no cut.
 	gqlCap int
+	// labelIDs maps a label name in ASCII lower case to its node id.
+	labelIDs   map[string]string
+	labelNames map[string]string // node id -> the name now
 	// repoVisibility and repoPush are what the repository read says.
 	repoVisibility string
 	repoPush       *bool
@@ -105,7 +108,10 @@ func loginFor(auth string) string {
 
 func newGHServer(t *testing.T, git gitFixture, clock *testClock, fx Fixture) *ghServer {
 	s := &ghServer{t: t, git: git, clock: clock, items: map[int]*srvItem{}, statuses: map[string]map[string]any{}, perms: map[string]string{},
-		kinds: map[string]string{}, users: map[string]map[string]any{}}
+		kinds: map[string]string{}, users: map[string]map[string]any{}, labelIDs: map[string]string{}, labelNames: map[string]string{}}
+	for _, l := range FixedLabels() {
+		s.labelID(l)
+	}
 	for k, v := range fx.Permissions {
 		s.perms[k] = v
 	}
@@ -399,7 +405,7 @@ func (s *ghServer) setLabelID(it *srvItem, label, actor string, actorID int64, a
 		who = map[string]any{"login": actor, "id": actorID}
 	}
 	it.events = append(it.events, map[string]any{
-		"id": s.nextEvent, "event": kind, "actor": who, "label": map[string]any{"name": label},
+		"id": s.nextEvent, "event": kind, "actor": who, "label": map[string]any{"name": s.labelNames[s.labelID(label)], "id": s.labelID(label)},
 		"created_at": s.clock.Now().UTC().Format(time.RFC3339),
 	})
 }
@@ -553,19 +559,28 @@ func (s *ghServer) gqlActor(who any) any {
 	if kind == "" {
 		kind = "User"
 	}
+	if kind == "Bot" { // the host spells a bot's login without the suffix
+		login = strings.TrimSuffix(login, "[bot]")
+	}
 	return map[string]any{"__typename": kind, "login": login, "databaseId": m["id"]}
 }
 
-func (s *ghServer) gqlConn(nodes []any) map[string]any {
+func (s *ghServer) gqlConn(nodes []any, tail bool) map[string]any {
 	if nodes == nil {
 		nodes = []any{}
 	}
 	total := len(nodes)
-	next := false
+	cut := false
 	if s.gqlCap > 0 && len(nodes) > s.gqlCap {
-		nodes, next = nodes[:s.gqlCap], true
+		cut = true
+		if tail {
+			nodes = nodes[len(nodes)-s.gqlCap:]
+		} else {
+			nodes = nodes[:s.gqlCap]
+		}
 	}
-	return map[string]any{"totalCount": total, "pageInfo": map[string]any{"hasNextPage": next}, "nodes": nodes}
+	info := map[string]any{"hasNextPage": cut && !tail, "hasPreviousPage": cut && tail}
+	return map[string]any{"totalCount": total, "pageInfo": info, "nodes": nodes}
 }
 
 // graphql answers the one issue read of the factory with the shapes GitHub's
@@ -583,6 +598,23 @@ func (s *ghServer) graphql(w http.ResponseWriter, r *http.Request, _ string) {
 		} `json:"variables"`
 	}
 	_ = json.Unmarshal(raw, &in)
+	if strings.Contains(in.Query, "label(name") {
+		var vars struct {
+			Variables map[string]any `json:"variables"`
+		}
+		_ = json.Unmarshal(raw, &vars)
+		repo := map[string]any{"nameWithOwner": "demo/demo"}
+		for i := 0; i < len(FixedLabels()); i++ {
+			name, _ := vars.Variables["l"+strconv.Itoa(i)].(string)
+			if id, ok := s.labelIDs[asciiLower(name)]; ok {
+				repo["l"+strconv.Itoa(i)] = map[string]any{"id": id, "name": s.labelName(id)}
+			} else {
+				repo["l"+strconv.Itoa(i)] = nil
+			}
+		}
+		writeJSON(w, 200, map[string]any{"data": map[string]any{"repository": repo}})
+		return
+	}
 	it := s.items[in.Variables.Number]
 	if in.Variables.Owner != "demo" || in.Variables.Name != "demo" || it == nil || it.pr {
 		writeJSON(w, 200, map[string]any{
@@ -593,7 +625,7 @@ func (s *ghServer) graphql(w http.ResponseWriter, r *http.Request, _ string) {
 	}
 	var labels, timeline []any
 	for _, l := range it.labels {
-		labels = append(labels, map[string]any{"name": l})
+		labels = append(labels, map[string]any{"id": s.labelID(l), "name": l})
 	}
 	for _, e := range it.events {
 		at := e["created_at"]
@@ -636,7 +668,43 @@ func (s *ghServer) graphql(w http.ResponseWriter, r *http.Request, _ string) {
 		"createdAt": it.created.Format(time.RFC3339), "lastEditedAt": lastEdited,
 		"repository": map[string]any{"nameWithOwner": "demo/demo"},
 		"author":     s.gqlActor(map[string]any{"login": it.login, "id": srvUserID(it.login)}),
-		"labels":     s.gqlConn(labels), "timelineItems": s.gqlConn(timeline), "parent": parent,
+		"labels":     s.gqlConn(labels, false), "timelineItems": s.gqlConn(timeline, true), "parent": parent,
 	}
 	writeJSON(w, 200, map[string]any{"data": map[string]any{"repository": map[string]any{"nameWithOwner": "demo/demo", "issue": issue}}})
 }
+
+// labelID is the node id of the label with this name. A new name gets a new id.
+func (s *ghServer) labelID(name string) string {
+	k := asciiLower(name)
+	id, ok := s.labelIDs[k]
+	if !ok {
+		id = "LA_" + strconv.Itoa(len(s.labelIDs)+1)
+		s.labelIDs[k] = id
+		s.labelNames[id] = name
+	}
+	return id
+}
+
+// renameLabel gives a label another name. Its id stays, and the host shows the
+// new name everywhere, in the events of the past too.
+func (s *ghServer) renameLabel(oldName, newName string) {
+	id := s.labelIDs[asciiLower(oldName)]
+	delete(s.labelIDs, asciiLower(oldName))
+	s.labelIDs[asciiLower(newName)] = id
+	s.labelNames[id] = newName
+	for _, it := range s.items {
+		for i, l := range it.labels {
+			if asciiEqualFold(l, oldName) {
+				it.labels[i] = newName
+			}
+		}
+		for _, e := range it.events {
+			if lb, ok := e["label"].(map[string]any); ok && lb["id"] == id {
+				lb["name"] = newName
+			}
+		}
+	}
+}
+
+// labelName is the current name of the label with this id.
+func (s *ghServer) labelName(id string) string { return s.labelNames[id] }

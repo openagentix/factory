@@ -69,8 +69,14 @@ type fakeItem struct {
 	created time.Time
 	// bodyEdited is true after a body edit; Issue.BodyEditedAt is then its time.
 	bodyEdited bool
-	// titleChanges are the times of the title changes, oldest first.
-	titleChanges []time.Time
+	// titleChanges are the title changes, oldest first. seq orders them with
+	// the label events.
+	titleChanges []titleChange
+}
+
+type titleChange struct {
+	seq int64
+	at  time.Time
 }
 
 type fakePR struct {
@@ -114,6 +120,9 @@ type fakeState struct {
 	canPush       bool
 	protection    ProtectionFacts
 	userNames     map[string]string // lowercase login -> the spelling the host keeps
+	labelIDs      map[string]string // lowercase label name -> node id
+	labelNames    map[string]string // node id -> the name now
+	window        int               // how many label and title events one IssueFacts response holds; 0 means 100
 }
 
 // Fake is an in memory git host that follows the same rules as the real one,
@@ -144,6 +153,9 @@ func NewFake(fx Fixture, clock func() time.Time) *Fake {
 		s.permissions[asciiLower(k)] = v
 	}
 	f := &Fake{fakeState: s, hasAccept: true}
+	for _, l := range FixedLabels() {
+		s.labelID(l)
+	}
 	for _, fi := range fx.Issues {
 		it := s.newItem(fi.Title, fi.Body, fi.Author, fi.Association)
 		for _, l := range fi.Labels {
@@ -203,7 +215,7 @@ func (s *fakeState) setLabelID(it *fakeItem, label, actor string, actorID int64,
 		it.Labels = keep
 	}
 	s.nextEvent++
-	it.events = append(it.events, labelEvent{ID: s.nextEvent, Added: add, Label: label, Actor: actor, ActorID: actorID, At: s.hostNow()})
+	it.events = append(it.events, labelEvent{ID: s.nextEvent, Added: add, LabelID: s.labelID(label), Label: label, Actor: actor, ActorID: actorID, At: s.hostNow()})
 }
 
 // hostNow is the host's time: the clock plus the offset a test set. Every
@@ -1184,7 +1196,8 @@ func (f *Fake) RenameIssue(number int, title string) {
 	defer f.mu.Unlock()
 	if it, err := f.get(number); err == nil {
 		it.Title = title
-		it.titleChanges = append(it.titleChanges, f.hostNow())
+		f.nextEvent++
+		it.titleChanges = append(it.titleChanges, titleChange{seq: f.nextEvent, at: f.hostNow()})
 	}
 }
 
@@ -1240,3 +1253,59 @@ func (f *Fake) SetPushAccess(can bool) {
 // SetProtectionFacts sets what the protection read gives. Set
 // ProtectionFacts{} (Readable false) for rules the token cannot read.
 func (f *Fake) SetProtectionFacts(p ProtectionFacts) { f.mu.Lock(); f.protection = p; f.mu.Unlock() }
+
+// labelID is the node id of the label with this name. A new name gets a new
+// id. The caller holds f.mu, or is the constructor.
+func (s *fakeState) labelID(name string) string {
+	if s.labelIDs == nil {
+		s.labelIDs, s.labelNames = map[string]string{}, map[string]string{}
+	}
+	k := asciiLower(name)
+	id, ok := s.labelIDs[k]
+	if !ok {
+		id = fmt.Sprintf("LA_%d", len(s.labelNames)+1)
+		s.labelIDs[k] = id
+		s.labelNames[id] = name
+	}
+	return id
+}
+
+// RenameLabel gives a label of the repository another name, as a person who
+// may edit labels can. The label keeps its id, and the host shows the new name
+// everywhere, in the events of the past too. A new name that is taken is
+// ignored, as the host refuses it.
+func (f *Fake) RenameLabel(oldName, newName string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	id, ok := f.labelIDs[asciiLower(oldName)]
+	if _, taken := f.labelIDs[asciiLower(newName)]; !ok || taken {
+		return
+	}
+	delete(f.labelIDs, asciiLower(oldName))
+	f.labelIDs[asciiLower(newName)] = id
+	f.labelNames[id] = newName
+	for _, it := range f.items {
+		for i, l := range it.Labels {
+			if asciiEqualFold(l, oldName) {
+				it.Labels[i] = newName
+			}
+		}
+		for i := range it.events {
+			if it.events[i].LabelID == id {
+				it.events[i].Label = newName
+			}
+		}
+	}
+}
+
+// DeleteRepositoryLabel removes a label from the repository's label list, so
+// that FixedLabelIDs cannot find it. Issues keep their events.
+func (f *Fake) DeleteRepositoryLabel(name string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	delete(f.labelIDs, asciiLower(name))
+}
+
+// SetTimelineWindow sets how many label and title events one IssueFacts
+// response holds. The newest ones are read. The default is 100, as on the host.
+func (f *Fake) SetTimelineWindow(n int) { f.mu.Lock(); f.window = n; f.mu.Unlock() }

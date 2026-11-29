@@ -429,6 +429,11 @@ type Proposer interface {
 	// repository name that is not the configured one (ErrRepositoryMoved), and
 	// an issue that is not there (ErrNotFound) are errors and give no facts.
 	IssueFacts(ctx context.Context, number int) (IssueFacts, error)
+	// FixedLabelIDs reads the node ids of the factory's fixed labels as they
+	// are on the host now, keyed by the spelling in FixedLabels. A fixed label
+	// that is not on the host is an error. A caller records these ids at setup
+	// and matches label events by id, never by name (see LabelEvent).
+	FixedLabelIDs(ctx context.Context) (map[string]string, error)
 	// User reads a user by login: the login and the numeric id, and what kind
 	// of account it is. A user that is not there is ErrNotFound. An answer
 	// for another login than the one asked is an error.

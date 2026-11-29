@@ -96,6 +96,10 @@ type fakeState struct {
 	parents       map[int]int
 	permissions   map[string]string
 	failures      map[string]failure // op -> how the next call of it fails; one shot
+	hostOffset    time.Duration      // host time minus the clock
+	userIDs       map[string]int64   // lowercase login -> numeric id
+	truncated     map[int]int        // issue number -> comments kept; the list is then cut short
+	onSettle      func()             // runs at the claim settle time, between the two reads
 }
 
 // Fake is an in memory git host that follows the same rules as the real one,
@@ -103,6 +107,8 @@ type fakeState struct {
 type Fake struct {
 	*fakeState
 	hasAccept bool
+	// login is the user this view acts as. Empty means the factory login.
+	login string
 }
 
 var _ Host = (*Fake)(nil)
@@ -140,13 +146,13 @@ func NewFake(fx Fixture, clock func() time.Time) *Fake {
 }
 
 // ProposeOnly returns a view of the same fake that holds no accept token.
-func (f *Fake) ProposeOnly() *Fake { return &Fake{fakeState: f.fakeState} }
+func (f *Fake) ProposeOnly() *Fake { return &Fake{fakeState: f.fakeState, login: f.login} }
 
 func (s *fakeState) newItem(title, body, author, assoc string) *fakeItem {
 	s.next++
 	it := &fakeItem{Issue: Issue{
 		Number: s.next, ID: int64(1000 + s.next), Title: title, Body: body, State: "open",
-		Author: author, Association: assoc, BodyEditedAt: s.clock(),
+		Author: author, Association: assoc, BodyEditedAt: s.hostNow(),
 	}}
 	s.items[s.next] = it
 	return it
@@ -174,13 +180,106 @@ func (s *fakeState) setLabel(it *fakeItem, label, actor string, add bool) {
 		it.Labels = keep
 	}
 	s.nextEvent++
-	it.events = append(it.events, labelEvent{ID: s.nextEvent, Added: add, Label: label, Actor: actor, At: s.clock()})
+	it.events = append(it.events, labelEvent{ID: s.nextEvent, Added: add, Label: label, Actor: actor, At: s.hostNow()})
+}
+
+// hostNow is the host's time: the clock plus the offset a test set. Every
+// time the fake stamps, and every time it reports as the host's, is this one.
+func (s *fakeState) hostNow() time.Time { return s.clock().Add(s.hostOffset) }
+
+// idFor is the numeric id of a login. Logins that differ only in ASCII case
+// share one id. An id is made up on first use unless SetUserID gave one.
+func (s *fakeState) idFor(login string) int64 {
+	k := asciiLower(login)
+	if s.userIDs == nil {
+		s.userIDs = map[string]int64{}
+	}
+	id, ok := s.userIDs[k]
+	if !ok {
+		id = 9000 + int64(len(s.userIDs))
+		s.userIDs[k] = id
+	}
+	return id
 }
 
 func (s *fakeState) addRawComment(it *fakeItem, author, assoc, body string) {
 	s.nextComment++
-	now := s.clock()
-	it.comments = append(it.comments, rawComment{ID: s.nextComment, Author: author, Assoc: assoc, Body: body, Created: now, Updated: now})
+	now := s.hostNow()
+	it.comments = append(it.comments, rawComment{ID: s.nextComment, Author: author, AuthorID: s.idFor(author), Assoc: assoc, Body: body, Created: now, Updated: now})
+}
+
+// self is the login this view of the fake acts as.
+func (f *Fake) self() string {
+	if f.login != "" {
+		return f.login
+	}
+	return f.factoryLogin
+}
+
+// AsUser returns a view of the same fake that acts as another user, with the
+// given numeric id: its comments, claims and label changes are that user's,
+// and the markers it counts are that user's own. The view has no accept token.
+func (f *Fake) AsUser(login string, id int64) *Fake {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.userIDs == nil {
+		f.userIDs = map[string]int64{}
+	}
+	f.userIDs[asciiLower(login)] = id
+	return &Fake{fakeState: f.fakeState, login: login}
+}
+
+// SetUserID sets the numeric id the fake gives a login.
+func (f *Fake) SetUserID(login string, id int64) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.idFor(login)
+	f.userIDs[asciiLower(login)] = id
+}
+
+// SetHostOffset makes the host's time differ from the clock the fake was
+// built with. Stamps and HostTime follow the host's time. The fake never reads
+// the plain clock for a claim.
+func (f *Fake) SetHostOffset(d time.Duration) {
+	f.mu.Lock()
+	f.hostOffset = d
+	f.mu.Unlock()
+}
+
+// SimulateTruncatedComments makes the comment list of an issue stop after
+// keep comments, with a *TruncatedError, as when a size cap is hit. A negative
+// keep ends it.
+func (f *Fake) SimulateTruncatedComments(number, keep int) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if keep < 0 {
+		delete(f.truncated, number)
+		return
+	}
+	if f.truncated == nil {
+		f.truncated = map[int]int{}
+	}
+	f.truncated[number] = keep
+}
+
+// SetClaimSettleHook sets a function that Claim runs at its settle time,
+// between its two reads, in place of waiting. A test uses it to act while the
+// claim is settling.
+func (f *Fake) SetClaimSettleHook(h func()) {
+	f.mu.Lock()
+	f.onSettle = h
+	f.mu.Unlock()
+}
+
+// SeedCommentAt adds a comment from any user with a given creation time.
+func (f *Fake) SeedCommentAt(number int, author, assoc, body string, created time.Time) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if it, err := f.get(number); err == nil {
+		f.addRawComment(it, author, assoc, body)
+		c := &it.comments[len(it.comments)-1]
+		c.Created, c.Updated = created, created
+	}
 }
 
 func (s *fakeState) writer(login string) bool {
@@ -216,7 +315,7 @@ func (f *Fake) EditComment(number, index int, body string) {
 	defer f.mu.Unlock()
 	if it, err := f.get(number); err == nil && index < len(it.comments) {
 		it.comments[index].Body = body
-		it.comments[index].Updated = f.clock()
+		it.comments[index].Updated = f.hostNow()
 	}
 }
 
@@ -386,7 +485,12 @@ func (f *Fake) ListComments(_ context.Context, n int, since time.Time) ([]Commen
 	if err != nil {
 		return nil, err
 	}
-	return classify(it.comments, f.factoryLogin, since, f.writer), nil
+	self := f.self()
+	out := classify(it.comments, self, since, func(l string) bool { return f.writer(l) || isFactoryLogin(l, self) })
+	if keep, ok := f.truncated[n]; ok && keep < len(out) {
+		return out[:keep], &TruncatedError{Read: keep, Reason: "the fake was told to cut the list"}
+	}
+	return out, nil
 }
 
 type failure struct {
@@ -398,7 +502,7 @@ type failure struct {
 // call fails before it writes anything. With afterWrite true it writes, then
 // reports a failure, as a host does when its answer is lost. op is a method
 // name: PostComment, PostAnswer, PostConsequenceAnswer, AddLabel,
-// RemoveLabel, MergeStaging, CreateSubIssues, OpenPullRequest, PushBranch,
+// RemoveLabel, Claim and Release (the post of the marker), MergeStaging, CreateSubIssues, OpenPullRequest, PushBranch,
 // PushStaging, and the reads DefaultBranch, LabelActor, ListAgentPullRequests
 // and GetPullRequest (a read writes nothing, so afterWrite changes nothing for
 // it). A call that breaks a rule, or that the host would answer with
@@ -439,7 +543,7 @@ func (f *Fake) EditIssueBody(number int, body string) {
 	defer f.mu.Unlock()
 	if it, err := f.get(number); err == nil {
 		it.Body = body
-		it.BodyEditedAt = f.clock()
+		it.BodyEditedAt = f.hostNow()
 	}
 }
 
@@ -464,7 +568,7 @@ func (f *Fake) postRaw(op string, n int, body string) (int64, error) {
 	if fail && !after {
 		return 0, errFakeFailure
 	}
-	f.addRawComment(it, f.factoryLogin, "NONE", body)
+	f.addRawComment(it, f.self(), "NONE", body)
 	if fail {
 		return 0, errFakeFailure
 	}
@@ -475,13 +579,12 @@ func (f *Fake) post(op string, n int, text, marker string) (int64, error) {
 	return f.postRaw(op, n, withMarker(text, marker))
 }
 
-func (f *Fake) PostComment(_ context.Context, n int, runID, body string) error {
+func (f *Fake) PostComment(_ context.Context, n int, runID, body string) (int64, error) {
 	m, err := RunMarker(runID)
 	if err != nil {
-		return err
+		return 0, err
 	}
-	_, err = f.post("PostComment", n, body, m)
-	return err
+	return f.post("PostComment", n, body, m)
 }
 
 func (f *Fake) PostAnswer(_ context.Context, n int, body string) (int64, error) {
@@ -510,7 +613,7 @@ func (f *Fake) AddLabel(_ context.Context, n int, label string) error {
 	if fail && !after {
 		return errFakeFailure
 	}
-	f.setLabel(it, label, f.factoryLogin, true)
+	f.setLabel(it, label, f.self(), true)
 	if fail {
 		return errFakeFailure
 	}
@@ -531,30 +634,58 @@ func (f *Fake) RemoveLabel(_ context.Context, n int, label string) error {
 	if fail && !after {
 		return errFakeFailure
 	}
-	f.setLabel(it, label, f.factoryLogin, false)
+	f.setLabel(it, label, f.self(), false)
 	if fail {
 		return errFakeFailure
 	}
 	return nil
 }
 
-func (f *Fake) Claim(ctx context.Context, n int, machineID, runID string, expiry time.Duration) (ClaimResult, error) {
-	if err := checkClaimArgs(machineID, runID, expiry); err != nil {
-		return ClaimResult{}, err
-	}
-	if err := f.AddLabel(ctx, n, LabelClaimed); err != nil {
-		return ClaimResult{}, err
-	}
-	m, _ := ClaimMarkerText(machineID, runID)
-	if _, err := f.post("Claim", n, "Claimed by a factory run.", m); err != nil {
-		return ClaimResult{}, err
-	}
-	now := f.clock()
-	cs, err := f.ListComments(ctx, n, now.Add(-expiry))
+// HostTime is the fake's host time: its clock plus the offset.
+func (f *Fake) HostTime(context.Context) (time.Time, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.hostNow(), nil
+}
+
+// The claim flow talks to the fake through these.
+func (f *Fake) hostTime(ctx context.Context) (time.Time, error) { return f.HostTime(ctx) }
+
+func (f *Fake) list(ctx context.Context, n int, since time.Time) ([]Comment, time.Time, error) {
+	f.mu.Lock()
+	now := f.hostNow()
+	f.mu.Unlock()
+	cs, err := f.ListComments(ctx, n, since)
 	if err != nil {
-		return ClaimResult{}, err
+		return nil, time.Time{}, err
 	}
-	return decideClaim(cs, machineID, runID, now, expiry), nil
+	return cs, now, nil
+}
+
+func (f *Fake) postMarked(_ context.Context, op string, n int, text, marker string) (int64, error) {
+	return f.post(op, n, text, marker)
+}
+
+func (f *Fake) settle(context.Context) error {
+	f.mu.Lock()
+	h := f.onSettle
+	f.mu.Unlock()
+	if h != nil {
+		h()
+	}
+	return nil
+}
+
+func (f *Fake) Claim(ctx context.Context, n int, machineID, runID string, expiry time.Duration) (ClaimResult, error) {
+	return claimFlow(ctx, f, n, machineID, runID, expiry)
+}
+
+func (f *Fake) Release(ctx context.Context, n int, machineID, runID string, expiry time.Duration) error {
+	return releaseFlow(ctx, f, n, machineID, runID, expiry)
+}
+
+func (f *Fake) CheckClaim(ctx context.Context, n int, machineID, runID string, expiry time.Duration) (ClaimState, error) {
+	return checkFlow(ctx, f, n, machineID, runID, expiry)
 }
 
 // Backend for createSubIssues. These methods lock for themselves.

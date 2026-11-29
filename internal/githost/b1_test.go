@@ -576,9 +576,9 @@ func TestFakeRefusalComesBeforeThePlannedFailure(t *testing.T) {
 		valid   func(f *Fake) error   // nil when the case has no valid call to make
 	}{
 		{"PostComment", []func(*Fake) error{
-			func(f *Fake) error { return f.PostComment(ctx, 999, "r", "x") },
-			func(f *Fake) error { return f.PostComment(ctx, 2, "bad id with spaces", "x") }},
-			func(f *Fake) error { return f.PostComment(ctx, 2, "r", "x") }},
+			func(f *Fake) error { _, err := f.PostComment(ctx, 999, "r", "x"); return err },
+			func(f *Fake) error { _, err := f.PostComment(ctx, 2, "bad id with spaces", "x"); return err }},
+			func(f *Fake) error { _, err := f.PostComment(ctx, 2, "r", "x"); return err }},
 		{"PostAnswer", []func(*Fake) error{
 			func(f *Fake) error { _, err := f.PostAnswer(ctx, 999, "x"); return err }},
 			func(f *Fake) error { _, err := f.PostAnswer(ctx, 2, "x"); return err }},

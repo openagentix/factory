@@ -25,7 +25,8 @@ func newGitHubClient(t *testing.T, base, gitHost string, clock func() time.Time,
 	t.Helper()
 	pt, _ := NewProposeToken(testToken)
 	cfg := GitHubConfig{BaseURL: base, GitHost: gitHost, Repo: Repo{"demo", "demo"}, Propose: pt, Clock: clock,
-		FactoryLogin: "factory-bot", AllowLoopbackHTTP: true}
+		FactoryLogin: "factory-bot", AllowLoopbackHTTP: true,
+		Sleep: func(context.Context, time.Duration) error { return nil }}
 	if accept {
 		at, _ := NewAcceptToken(testAcceptToken)
 		cfg.Accept = &at

@@ -14,12 +14,13 @@ import (
 
 // rawComment is a comment as the host gave it, before it is classified.
 type rawComment struct {
-	ID      int64
-	Author  string
-	Assoc   string
-	Body    string
-	Created time.Time
-	Updated time.Time
+	ID       int64
+	Author   string
+	AuthorID int64
+	Assoc    string
+	Body     string
+	Created  time.Time
+	Updated  time.Time
 }
 
 // labelEvent is one add or removal of a label, as the host's events list it.
@@ -90,7 +91,7 @@ func classify(raw []rawComment, factoryLogin string, since time.Time, writer fun
 		if !since.IsZero() && upd.Before(since) {
 			continue
 		}
-		c := Comment{ID: r.ID, Author: r.Author, Association: r.Assoc, Body: r.Body, Created: r.Created,
+		c := Comment{ID: r.ID, Author: r.Author, AuthorID: r.AuthorID, Association: r.Assoc, Body: r.Body, Created: r.Created,
 			Updated: upd, Edited: upd.After(r.Created), Kind: KindPerson}
 		if own {
 			switch kind, run, claim := parseMarker(r.Body); kind {
@@ -98,6 +99,8 @@ func classify(raw []rawComment, factoryLogin string, since time.Time, writer fun
 				c.Kind, c.RunID = KindFactory, run
 			case markerClaim:
 				c.Kind, c.RunID, c.Claim = KindFactory, run, claim
+			case markerRelease:
+				c.Kind, c.RunID, c.Release = KindFactory, run, claim
 			case markerAnswer:
 				c.Kind = KindAnswer
 			case markerConsequence:
@@ -117,16 +120,200 @@ func classify(raw []rawComment, factoryLogin string, since time.Time, writer fun
 	return out
 }
 
-// decideClaim finds the earliest live claim marker. A marker is live for the
-// expiry duration after it was posted.
-func decideClaim(comments []Comment, machine, run string, now time.Time, expiry time.Duration) ClaimResult {
-	for _, c := range comments { // already oldest first
-		if c.Claim == nil || c.Edited || now.Sub(c.Created) >= expiry {
+// claimWindowExtra is added to the claim expiry when comments are read, so a
+// claim that has just expired is still seen as expired and not as missing.
+const claimWindowExtra = 5 * time.Minute
+
+// claimBackend is what the claim flow needs from a host.
+type claimBackend interface {
+	AddLabel(ctx context.Context, number int, label string) error
+	// hostTime reads the host's time on its own.
+	hostTime(ctx context.Context) (time.Time, error)
+	// list reads the comments since a time, with the host's time from the
+	// same response. Any error, a cut-short list included, is an error.
+	list(ctx context.Context, n int, since time.Time) ([]Comment, time.Time, error)
+	// postMarked posts text with a marker line and returns the comment id.
+	// op names the call for failure hooks.
+	postMarked(ctx context.Context, op string, n int, text, marker string) (int64, error)
+	// settle waits the time between the two reads.
+	settle(ctx context.Context) error
+}
+
+// readClaims reads the claim window: comments from the host's time minus the
+// expiry minus five minutes. It returns the host's time of that read.
+func readClaims(ctx context.Context, b claimBackend, n int, expiry time.Duration) ([]Comment, time.Time, error) {
+	t0, err := b.hostTime(ctx)
+	if err != nil {
+		return nil, time.Time{}, err
+	}
+	cs, now, err := b.list(ctx, n, t0.Add(-expiry-claimWindowExtra))
+	if err != nil {
+		return nil, time.Time{}, err
+	}
+	if now.IsZero() {
+		return nil, time.Time{}, errors.New("githost: the host gave no time with the comments")
+	}
+	return cs, now, nil
+}
+
+// sameMarker reports whether c holds the marker m.
+func sameMarker(m *ClaimMarker, want ClaimMarker) bool { return m != nil && *m == want }
+
+// releasedBy reports whether an unedited release of the same machine and run
+// stands later than the claim. Markers only reach a Comment when the author is
+// the factory's own user, so a release is always from the claimer's login.
+func releasedBy(cs []Comment, claim Comment) bool {
+	for _, r := range cs {
+		if r.Release != nil && !r.Edited && r.ID > claim.ID && *r.Release == *claim.Claim {
+			return true
+		}
+	}
+	return false
+}
+
+// validClaim reports whether c is an unedited claim marker of the factory.
+func validClaim(c Comment) bool {
+	return c.Claim != nil && c.Kind == KindFactory && !c.Edited
+}
+
+// liveClaims returns the live claims, lowest comment id first. A claim is live
+// while it counts, was created less than expiry before the host's time, and
+// has no later release by the same machine and run.
+func liveClaims(cs []Comment, hostNow time.Time, expiry time.Duration) []Comment {
+	var out []Comment
+	for _, c := range cs {
+		if !validClaim(c) || !c.Created.Add(expiry).After(hostNow) || releasedBy(cs, c) {
 			continue
 		}
-		return ClaimResult{Won: *c.Claim == ClaimMarker{Machine: machine, Run: run}, Winner: *c.Claim}
+		out = append(out, c)
 	}
-	return ClaimResult{}
+	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
+	return out
+}
+
+// claimFlow is the one claim flow for both hosts.
+func claimFlow(ctx context.Context, b claimBackend, n int, machine, run string, expiry time.Duration) (ClaimResult, error) {
+	if err := checkClaimArgs(machine, run, expiry); err != nil {
+		return ClaimResult{}, err
+	}
+	// Know the host's time before anything is posted: with no time, no claim.
+	if _, err := b.hostTime(ctx); err != nil {
+		return ClaimResult{}, err
+	}
+	if err := b.AddLabel(ctx, n, LabelClaimed); err != nil {
+		return ClaimResult{}, err
+	}
+	m, _ := ClaimMarkerText(machine, run)
+	id, err := b.postMarked(ctx, "Claim", n, "Claimed by a factory run.", m)
+	if err != nil {
+		return ClaimResult{}, err
+	}
+	mine := ClaimMarker{Machine: machine, Run: run}
+	winnerOf := func() (Comment, error) {
+		cs, now, err := readClaims(ctx, b, n, expiry)
+		if err != nil {
+			return Comment{}, err
+		}
+		found := false
+		for _, c := range cs {
+			if c.ID == id && validClaim(c) && *c.Claim == mine {
+				found = true
+			}
+		}
+		if !found {
+			return Comment{}, fmt.Errorf("githost: the claim posted as comment %d is not among the claims read", id)
+		}
+		live := liveClaims(cs, now, expiry)
+		ownLive := false
+		for _, c := range live {
+			ownLive = ownLive || c.ID == id
+		}
+		if !ownLive {
+			return Comment{}, fmt.Errorf("githost: the claim posted as comment %d is not live", id)
+		}
+		return live[0], nil
+	}
+	w1, err := winnerOf()
+	if err != nil {
+		return ClaimResult{}, err
+	}
+	if err := b.settle(ctx); err != nil {
+		return ClaimResult{}, err
+	}
+	w2, err := winnerOf()
+	if err != nil {
+		return ClaimResult{}, err
+	}
+	res := ClaimResult{Winner: *w2.Claim, Comment: id, WinnerComment: w2.ID}
+	res.Won = w1.ID == w2.ID && *w2.Claim == mine
+	if !res.Won {
+		if err := releaseFlow(ctx, b, n, machine, run, expiry); err != nil {
+			return res, fmt.Errorf("githost: the claim was lost, and releasing it failed: %w", err)
+		}
+	}
+	return res, nil
+}
+
+// releaseFlow posts the release marker unless the factory's own is there.
+func releaseFlow(ctx context.Context, b claimBackend, n int, machine, run string, expiry time.Duration) error {
+	if err := checkClaimArgs(machine, run, expiry); err != nil {
+		return err
+	}
+	cs, _, err := readClaims(ctx, b, n, expiry)
+	if err != nil {
+		return err
+	}
+	mine := ClaimMarker{Machine: machine, Run: run}
+	var lastClaim int64
+	for _, c := range cs {
+		if validClaim(c) && *c.Claim == mine && c.ID > lastClaim {
+			lastClaim = c.ID
+		}
+	}
+	for _, c := range cs {
+		if c.Release != nil && c.Kind == KindFactory && !c.Edited && *c.Release == mine && c.ID > lastClaim {
+			return nil
+		}
+	}
+	m, _ := ReleaseMarkerText(machine, run)
+	_, err = b.postMarked(ctx, "Release", n, "Claim released by a factory run.", m)
+	return err
+}
+
+// checkFlow says whether the run still holds its claim.
+func checkFlow(ctx context.Context, b claimBackend, n int, machine, run string, expiry time.Duration) (ClaimState, error) {
+	if err := checkClaimArgs(machine, run, expiry); err != nil {
+		return 0, err
+	}
+	cs, now, err := readClaims(ctx, b, n, expiry)
+	if err != nil {
+		return 0, err
+	}
+	mine := ClaimMarker{Machine: machine, Run: run}
+	var own []Comment
+	for _, c := range cs {
+		if c.Claim != nil && c.Kind == KindFactory && *c.Claim == mine {
+			own = append(own, c)
+		}
+	}
+	if len(own) == 0 {
+		return 0, ErrClaimMissing
+	}
+	live := liveClaims(cs, now, expiry)
+	for _, c := range live {
+		if *c.Claim == mine {
+			if *live[0].Claim == mine {
+				return ClaimHeld, nil
+			}
+			return ClaimLost, nil
+		}
+	}
+	for _, c := range own {
+		if validClaim(c) && !c.Created.Add(expiry).After(now) && !releasedBy(cs, c) {
+			return ClaimExpired, nil
+		}
+	}
+	return ClaimLost, nil
 }
 
 func checkClaimArgs(machineID, runID string, expiry time.Duration) error {

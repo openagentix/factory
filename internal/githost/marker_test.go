@@ -8,6 +8,7 @@ import (
 func TestParseMarker(t *testing.T) {
 	run, _ := RunMarker("run-1")
 	claim, _ := ClaimMarkerText("m1", "run-2")
+	rel, _ := ReleaseMarkerText("m1", "run-2")
 	tests := []struct {
 		name      string
 		body      string
@@ -20,6 +21,15 @@ func TestParseMarker(t *testing.T) {
 		{"run marker with trailing newline", "text\n" + run + "\n", markerRun, "run-1", nil},
 		{"answer marker", "yes\n" + AnswerMarker(), markerAnswer, "", nil},
 		{"claim marker", "claiming\n" + claim, markerClaim, "run-2", &ClaimMarker{Machine: "m1", Run: "run-2"}},
+		{"release marker", "bye\n" + rel, markerRelease, "run-2", &ClaimMarker{Machine: "m1", Run: "run-2"}},
+		{"claim with double space", "x\n<!-- oxf:claim  machine=m1 run=run-2 -->", markerNone, "", nil},
+		{"claim with a tab", "x\n<!-- oxf:claim\tmachine=m1 run=run-2 -->", markerNone, "", nil},
+		{"claim with a no-break space", "x\n<!-- oxf:claim\u00a0machine=m1 run=run-2 -->", markerNone, "", nil},
+		{"claim with an extra field", "x\n<!-- oxf:claim machine=m1 run=run-2 at=5 -->", markerNone, "", nil},
+		{"claim fields swapped", "x\n<!-- oxf:claim run=run-2 machine=m1 -->", markerNone, "", nil},
+		{"claim in capitals", "x\n<!-- oxf:CLAIM machine=m1 run=run-2 -->", markerNone, "", nil},
+		{"release with claim words", "x\n<!-- oxf:release machine=m1 -->", markerNone, "", nil},
+		{"claim not on the last line", claim + "\nmore", markerNone, "", nil},
 		{"marker not on last line is text", run + "\nmore text", markerNone, "", nil},
 		{"marker inside a sentence", "see " + run + " here", markerNone, "", nil},
 		{"unknown marker", "x\n<!-- oxf:other id=1 -->", markerNone, "", nil},

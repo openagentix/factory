@@ -216,7 +216,7 @@ func (d *Demo) resume(ctx context.Context, ticket int, journal func(floor.Journa
 		// never the question. A failure between the two steps does not post
 		// the line again.
 		if !d.noAnswer[runID] {
-			if err := d.host.PostComment(ctx, ticket, runID+".no_answer", "No answer was found."); err != nil {
+			if _, err := d.host.PostComment(ctx, ticket, runID+".no_answer", "No answer was found."); err != nil {
 				return server.ErrHostFailed
 			}
 			d.noAnswer[runID] = true

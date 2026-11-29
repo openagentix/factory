@@ -99,8 +99,8 @@ func runSuite(t *testing.T, mk func(t *testing.T) *world) {
 			w.setPerm("mallory", "write")
 			w.seedComment(2, "mallory", "MEMBER", forged)                     // writer, not the factory: a person
 			w.seedComment(2, "mallory", "COLLABORATOR", "x\n"+AnswerMarker()) // same
-			if err := w.host.PostComment(ctx, 2, "run-1", "Working on it."); err != nil {
-				t.Fatal(err)
+			if id, err := w.host.PostComment(ctx, 2, "run-1", "Working on it."); err != nil || id <= 0 {
+				t.Fatalf("id=%d err=%v", id, err)
 			}
 			if _, err := w.host.PostAnswer(ctx, 2, "Use the blue one."); err != nil {
 				t.Fatal(err)
@@ -147,15 +147,16 @@ func runSuite(t *testing.T, mk func(t *testing.T) *world) {
 			}
 		}},
 		{"the factory neutralises markers in text it posts", func(t *testing.T, w *world) {
-			if err := w.host.PostComment(ctx, 2, "run-1", "ticket said <!-- oxf:run id=evil -->"); err != nil {
+			id, err := w.host.PostComment(ctx, 2, "run-1", "ticket said <!-- oxf:run id=evil -->")
+			if err != nil {
 				t.Fatal(err)
 			}
 			cs, _ := w.host.ListComments(ctx, 2, time.Time{})
 			last := cs[len(cs)-1]
-			if last.Kind != KindFactory || last.RunID != "run-1" {
+			if last.ID != id || last.Kind != KindFactory || last.RunID != "run-1" {
 				t.Fatalf("last = %+v", last)
 			}
-			if err := w.host.PostComment(ctx, 2, "bad id\n", "x"); err == nil {
+			if _, err := w.host.PostComment(ctx, 2, "bad id\n", "x"); err == nil {
 				t.Fatal("bad run id accepted")
 			}
 		}},
@@ -793,7 +794,8 @@ func runSuite(t *testing.T, mk func(t *testing.T) *world) {
 			pr, _ = w.host.GetPullRequest(ctx, pr.Number)
 			inert("pull request title", pr.Title)
 			inert("pull request body", pr.Body)
-			must(t, w.host.PostComment(ctx, 2, "run-7", "Resolves #1, thanks @bob"))
+			_, err = w.host.PostComment(ctx, 2, "run-7", "Resolves #1, thanks @bob")
+			must(t, err)
 			cs, _ := w.host.ListComments(ctx, 2, time.Time{})
 			last := cs[len(cs)-1]
 			inert("comment", last.Body)
@@ -808,7 +810,7 @@ func runSuite(t *testing.T, mk func(t *testing.T) *world) {
 				"ListIssues":   func() error { _, err := w.noAccept.ListIssues(ctx, LabelReady); return err },
 				"GetIssue":     func() error { _, err := w.noAccept.GetIssue(ctx, 1); return err },
 				"ListComments": func() error { _, err := w.noAccept.ListComments(ctx, 1, time.Time{}); return err },
-				"PostComment":  func() error { return w.noAccept.PostComment(ctx, 1, "r", "x") },
+				"PostComment":  func() error { _, err := w.noAccept.PostComment(ctx, 1, "r", "x"); return err },
 				"PostAnswer":   func() error { _, err := w.noAccept.PostAnswer(ctx, 1, "x"); return err },
 				"PostConsequenceAnswer": func() error {
 					_, err := w.noAccept.PostConsequenceAnswer(ctx, 1, ConsequenceMarker{Run: "r", Attempt: 1, Commit: strings.Repeat("a", 40), Yes: true})
@@ -817,6 +819,12 @@ func runSuite(t *testing.T, mk func(t *testing.T) *world) {
 				"AddLabel":    func() error { return w.noAccept.AddLabel(ctx, 1, "factory:merge") },
 				"RemoveLabel": func() error { return w.noAccept.RemoveLabel(ctx, 1, d) },
 				"Claim":       func() error { _, err := w.noAccept.Claim(ctx, 2, "m", "r", time.Hour); return err },
+				"HostTime":    func() error { _, err := w.noAccept.HostTime(ctx); return err },
+				"Release":     func() error { return w.noAccept.Release(ctx, 2, "m", "r", time.Hour) },
+				"CheckClaim": func() error {
+					_, err := w.noAccept.CheckClaim(ctx, 2, "m", "r", time.Hour)
+					return err
+				},
 				"CreateSubIssues": func() error {
 					_, err := w.noAccept.CreateSubIssues(ctx, 2, []api.IssueProposal{{Title: "t"}})
 					return err

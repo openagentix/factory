@@ -22,12 +22,18 @@ const (
 	HeldNeedsHuman       = "needs_human"
 	HeldGoalNotApproved  = "goal_not_approved"
 	HeldPaused           = "paused"
+	// HeldMachineBusy: this machine runs one run at a time in this version, and
+	// a run is under way. Not in record 0003 yet.
+	HeldMachineBusy = "machine_busy"
+	// HeldWaitingDependency: a ticket it depends on, or the acceptance
+	// manifest of its goal, is not in staging yet (record 0004 has the code).
+	HeldWaitingDependency = "waiting_dependency"
 )
 
 var heldReasons = []string{
 	HeldCap, HeldThrottle, HeldStagingFrozen, HeldLevelUnset, HeldLevelOff, HeldLevelGuided,
 	HeldReadFailed, HeldKeyBusy, HeldUntrustedTrigger, HeldTooManyCutOffs, HeldNeedsHuman,
-	HeldGoalNotApproved, HeldPaused,
+	HeldGoalNotApproved, HeldPaused, HeldMachineBusy, HeldWaitingDependency,
 }
 
 // HeldReasons returns a copy of the held reason codes.

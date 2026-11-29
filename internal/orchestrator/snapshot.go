@@ -206,8 +206,11 @@ type Ticket struct {
 // QuestionState is the state of the question of a run that ended with one
 // (record 0003, "When an agent ends with a question").
 type QuestionState struct {
-	// Open is true when a question comment exists and the ticket has not
-	// started again since.
+	// Open is true when the run that asked the question is still the
+	// ticket's latest implement run that used an attempt. A later run that
+	// used no attempt (cut off, claim lost, goal not approved) leaves the
+	// question open, so its answers reach the next try. The caller works
+	// this out from the run list, never from host comments alone.
 	Open bool
 	// Comment is the id of the question comment. Run and Attempt come from
 	// its run marker and the run record.

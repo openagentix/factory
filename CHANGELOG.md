@@ -28,6 +28,8 @@ There is no release yet. While the version is 0.x, minor releases can change int
 
 ### Added
 
+- The decisions of the run engine are built, and nothing carries them out yet. Given what was read from the store and the git host, they say which ticket may start, which must wait and why, when a person is needed, and which interrupted run to continue. They also write the fixed texts the factory posts, and the input file a run gets. Only the `implement` task is decided.
+- Two new reasons for waiting: `machine_busy` and `waiting_dependency`.
 - The factory can load its configuration from one commit: `.factory/factory.yaml`, the task files with the fixed task names, and the prompt each task names. It reads nothing else. A failed read or a file that is not valid stops the whole load. A task whose harness is not installed on the machine, or that the factory cannot serve yet, is loaded and marked as not able to run. Nothing uses the loader yet.
 - `factory.yaml` now has `trustedLogins`, `claimExpiry` and `lockTickets`, as records 0001 and 0003 describe them. `trustedLogins` is required. The factory file and the task files now refuse YAML tags, anchors and aliases.
 - One place decides which harness programs may start. It uses the program paths from the machine settings. The stub is offered only in the demo, and the demo offers only the stub.

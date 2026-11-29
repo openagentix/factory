@@ -239,6 +239,10 @@ type Run struct {
 	Claim *RunClaim `json:"claim,omitempty"`
 	// StartedOnHost is the host's time when the run started.
 	StartedOnHost *time.Time `json:"startedOnHost,omitempty"`
+	// Work is what the factory saw of the work stage: how it ended, and the
+	// harness name and version the factory read itself. Empty before the
+	// work stage ends.
+	Work *RunWork `json:"work,omitempty"`
 }
 
 // Event kinds in events.jsonl.

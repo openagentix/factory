@@ -160,3 +160,69 @@ func (r *Run) checkRunFields(p *problems) {
 }
 
 func (s RunSubject) String() string { return fmt.Sprintf("%s@%s#%d", s.Run, s.Commit, s.Attempt) }
+
+// How the work stage of a run ended, as the factory itself saw it. U7 reads
+// this to choose the next step. It is never taken from the agent.
+const (
+	// WorkChanged: the agent finished and the files changed. The run has a commit.
+	WorkChanged = "changed"
+	// WorkNoChange: the agent finished and changed nothing.
+	WorkNoChange = "no_change"
+	// WorkQuestion: the agent ended with a question for a person.
+	WorkQuestion = "question"
+	// WorkTimedOut: the deadline passed.
+	WorkTimedOut = "timed_out"
+	// WorkCancelled: the run was cancelled.
+	WorkCancelled = "cancelled"
+	// WorkFailed: no usable result, a bad exit code, or an import that was refused.
+	WorkFailed = "failed"
+)
+
+// RunWork holds what the factory saw of the work stage. The harness name
+// and version are the factory's own reads. They are never taken from the
+// agent's result or its output stream.
+type RunWork struct {
+	Ending  string      `json:"ending"`
+	Harness HarnessInfo `json:"harness"`
+}
+
+func validWorkEnding(s string) bool {
+	switch s {
+	case WorkChanged, WorkNoChange, WorkQuestion, WorkTimedOut, WorkCancelled, WorkFailed:
+		return true
+	}
+	return false
+}
+
+// MaxWorkVersionBytes is the longest harness version a run record keeps.
+const MaxWorkVersionBytes = 64
+
+func printableASCII(s string, max int) bool {
+	if s == "" || len(s) > max {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < 0x20 || s[i] > 0x7e {
+			return false
+		}
+	}
+	return true
+}
+
+// checkWork checks the work facts of a run, when there are any. A run with
+// none (every older row) is not checked, so no stored row becomes invalid.
+func (r *Run) checkWork(p *problems) {
+	w := r.Work
+	if w == nil {
+		return
+	}
+	if !validWorkEnding(w.Ending) {
+		p.add("work.ending", "must be one of changed, no_change, question, timed_out, cancelled, failed")
+	}
+	if !printableASCII(w.Harness.Name, MaxWorkVersionBytes) {
+		p.add("work.harness.name", "must be 1 to %d printable ASCII characters", MaxWorkVersionBytes)
+	}
+	if !printableASCII(w.Harness.Version, MaxWorkVersionBytes) {
+		p.add("work.harness.version", "must be 1 to %d printable ASCII characters", MaxWorkVersionBytes)
+	}
+}

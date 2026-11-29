@@ -167,17 +167,27 @@ type Ticket struct {
 	Goal int
 	// Open is true while the issue is open.
 	Open bool
-	// Ready is true while the ready label is on the issue.
+	// Ready is the effective state of the ready label by the rule of record
+	// 0003, not whether the label is on the issue: an add or a removal by
+	// anyone who is not a trusted person or the factory changes nothing.
 	Ready bool
-	// BodyHash is the SHA-256 of the body, in lower case hex.
+	// BodyHash is the SHA-256 of the ticket text as the caller read it, in
+	// lower case hex. The caller says what it covers. The driver compares it
+	// again before a start.
 	BodyHash string
 	// LabelActor says who added the ready label.
 	LabelActor Read[LabelActor]
 	// ActorTrusted says that the label actor is a trusted person: on the
 	// list by id, with write permission.
 	ActorTrusted Read[bool]
-	// FactoryAuthored says that the factory made the ticket.
-	FactoryAuthored Read[bool]
+	// TicketTrusted says that the ticket text may start work. It has two
+	// meanings, one for each version of record 0003. The factory made the
+	// ticket from a goal, which is the first meaning and is not built. In the
+	// first version on a real repository a trusted person wrote it: the
+	// author is a trusted person, and neither the body nor the title was
+	// changed at or after the latest add of the ready label by a trusted
+	// person. A verdict that could not be read is a failed Read, never true.
+	TicketTrusted Read[bool]
 	// GoalKnown says that the store knows the parent goal.
 	GoalKnown Read[bool]
 	// GoalApproved says that the goal is approved now.

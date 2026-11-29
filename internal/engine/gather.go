@@ -55,6 +55,8 @@ type Gathered struct {
 	Trust orchestrator.Read[*Trust]
 	// Goals is what the goal step did.
 	Goals GoalReport
+	// TicketReport is what the ticket step did, when the reader reports it.
+	TicketReport TicketReport
 }
 
 // Gather reads everything one cycle needs and fills the snapshot, except the
@@ -115,6 +117,9 @@ func Gather(ctx context.Context, src Sources, in Input) Gathered {
 		}
 		env := TicketEnv{Snapshot: *s, Config: g.Config, Labels: g.Labels.V, Trust: g.Trust.V, Goals: g.Goals}
 		s.Tickets = reader.ReadTickets(ctx, env)
+		if rep, ok := reader.(TicketReporter); ok {
+			g.TicketReport = rep.Report()
+		}
 	}
 	return g
 }

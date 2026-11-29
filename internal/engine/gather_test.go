@@ -131,7 +131,7 @@ func readyTicket(n int) orchestrator.Ticket {
 		Number: n, Goal: 40, Open: true, Ready: true, BodyHash: strings.Repeat("a", 64),
 		LabelActor:        orchestrator.Ok(orchestrator.LabelActor{Known: true, CanWrite: true}),
 		ActorTrusted:      orchestrator.Ok(true),
-		FactoryAuthored:   orchestrator.Ok(true),
+		TicketTrusted:     orchestrator.Ok(true),
 		GoalKnown:         orchestrator.Ok(true),
 		GoalApproved:      orchestrator.Ok(true),
 		Question:          orchestrator.Ok(orchestrator.QuestionState{}),

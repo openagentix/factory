@@ -359,10 +359,10 @@ func ticketVerdict(s Snapshot, task TaskFacts, t Ticket, runs []RunView, damaged
 	}
 	// Trust. A verdict that failed is read_failed, a verdict that says no is
 	// not trusted.
-	if !t.LabelActor.Good() || !t.ActorTrusted.Good() || !t.FactoryAuthored.Good() || !t.GoalKnown.Good() || !t.GoalApproved.Good() {
+	if !t.LabelActor.Good() || !t.ActorTrusted.Good() || !t.TicketTrusted.Good() || !t.GoalKnown.Good() || !t.GoalApproved.Good() {
 		return api.HeldReadFailed, nil, nil
 	}
-	if !t.FactoryAuthored.V || !t.LabelActor.V.Known || !t.LabelActor.V.CanWrite || !t.ActorTrusted.V || t.Goal < 1 || !t.GoalKnown.V {
+	if !t.TicketTrusted.V || !t.LabelActor.V.Known || !t.LabelActor.V.CanWrite || !t.ActorTrusted.V || t.Goal < 1 || !t.GoalKnown.V {
 		return api.HeldUntrustedTrigger, nil, nil
 	}
 	if !t.GoalApproved.V {

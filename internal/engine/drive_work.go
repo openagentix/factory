@@ -2,8 +2,10 @@ package engine
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
-	"slices"
+	"reflect"
+	"strings"
 	"time"
 
 	"github.com/openagentix/factory/internal/api"
@@ -98,21 +100,77 @@ func (d *Driver) recordWork(ctx context.Context, c *cycleState, a orchestrator.S
 	run.Usage = &usage
 	run.Outputs.Commit = commit
 	if out.Result != nil {
-		res := *out.Result
-		res.Questions = slices.Clone(res.Questions)
+		res := d.redactedResult(out.Result)
 		// The harness and usage in a worker's result are its own report. The
 		// record keeps the factory's facts in their place.
 		res.Harness, res.Usage = info, usage
-		run.Result = &res
+		run.Result = res
 	}
 	run.Phase = api.PhaseVerifying
-	if err := d.cfg.Store.UpdateRun(ctx, run); err != nil {
+	err = d.cfg.Store.UpdateRun(ctx, run)
+	if err != nil && run.Result != nil {
+		// A text that no longer validates after redaction is dropped, not the run.
+		run.Result = nil
+		err = d.cfg.Store.UpdateRun(ctx, run)
+	}
+	if err != nil {
 		c.failure("start_record", a.RunID)
 		return
 	}
 	rep.Outcome, rep.Ending = OutcomeVerifying, ending
-	d.logf("run %s: work ended (%s), waiting for verify", a.RunID, ending)
+	d.logf("run %s: work ended (%s), waiting for verify. The runner said: %s", a.RunID, ending, clipText(out.Reason, 200))
 	d.crash("start.verifying")
+}
+
+// redactedResult is a deep copy of the worker's result with every text passed
+// through the redaction filter. Every free-text field of the result is
+// reached by walking the copy, so a field added later is covered too.
+func (d *Driver) redactedResult(in *api.Result) *api.Result {
+	b, err := json.Marshal(in)
+	if err != nil {
+		return nil
+	}
+	var out api.Result
+	if err := json.Unmarshal(b, &out); err != nil {
+		return nil
+	}
+	redactStrings(reflect.ValueOf(&out).Elem(), d.cfg.Filter.Redact)
+	return &out
+}
+
+func redactStrings(v reflect.Value, red func(string) string) {
+	switch v.Kind() {
+	case reflect.String:
+		if v.CanSet() {
+			v.SetString(red(v.String()))
+		}
+	case reflect.Struct:
+		for i := 0; i < v.NumField(); i++ {
+			redactStrings(v.Field(i), red)
+		}
+	case reflect.Slice, reflect.Array:
+		for i := 0; i < v.Len(); i++ {
+			redactStrings(v.Index(i), red)
+		}
+	case reflect.Pointer, reflect.Interface:
+		if !v.IsNil() {
+			redactStrings(v.Elem(), red)
+		}
+	case reflect.Map:
+		for _, k := range v.MapKeys() {
+			e := reflect.New(v.Type().Elem()).Elem()
+			e.Set(v.MapIndex(k))
+			redactStrings(e, red)
+			v.SetMapIndex(k, e)
+		}
+	}
+}
+
+func clipText(s string, n int) string {
+	if len(s) > n {
+		s = s[:n]
+	}
+	return strings.ToValidUTF8(s, "?")
 }
 
 // runBranch is the name of the run's branch, below the heads folder.

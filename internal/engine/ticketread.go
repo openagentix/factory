@@ -82,6 +82,12 @@ type TicketReport struct {
 	// Failed lists the tickets whose facts could not be read. Each is in the
 	// snapshot as a ticket whose verdicts are failed reads.
 	Failed []int
+	// HeldWithoutLabel is the ids of held runs whose ticket no longer has the
+	// ready label. Such a ticket is not read. The driver can end these runs.
+	HeldWithoutLabel []string
+	// DroppedUntrustedAuthor counts ready tickets left out because their
+	// author is not on the trusted list. They can never start.
+	DroppedUntrustedAuthor int
 }
 
 // TicketReporter is a TicketReader that also says what it did.
@@ -94,15 +100,26 @@ type TicketReporter interface {
 // NewTicketReader and give it to Sources.Tickets. A Gather with no reader
 // starts nothing, so a forgotten wiring holds everything.
 //
-// Candidates. Every open issue that carries the ready label by NAME now (a
-// filter only: each decision is by label id from that issue's facts), and
-// every ticket that has an unfinished run in the snapshot's run list (held,
-// queued, working, verifying or publishing), so a ticket whose label was taken
-// off is still read. At most MaxTicketsPerCycle are read. The ones with a run
-// come first, then the others by number; the ones left out are the highest
-// numbers without a run, which have no run to lose and only wait. A list of
-// open tickets that hit a size cap is used as far as it goes (a ticket that is
-// not seen is never started); a list that failed fails the whole part.
+// Candidates. First, every ticket with a run under way (working, verifying,
+// publishing or queued), and every ticket with a held run that still has the
+// ready label. A held run of a ticket without the label makes no candidate; its
+// id is in TicketReport.HeldWithoutLabel. Then the open issues that carry the
+// ready label by NAME now (a filter only: each decision is by label id from
+// that issue's facts), whose author's login is on the trusted list, by rising
+// number. A list read gives the author's login and no id, so the login is the
+// only thing to check; the ticket's facts check the id. An issue whose author
+// is not on the list can never start and is dropped before the cap, and
+// counted. At most MaxTicketsPerCycle are read, in that order. A ticket left
+// out by the cap is not in the snapshot, so nothing starts or is held for it.
+// A list of open tickets that hit a size cap is used as far as it goes (a
+// ticket that is not seen is never started); a list that failed fails the
+// whole part.
+//
+// Limits. The parent of a ticket can be changed after the trusted add of the
+// ready label. This is not detected: the parent is read as it is now. A
+// comment carries no account kind, so Trust.Person is called with the user
+// kind for comment authors; the match on id and login and the permission read
+// are what decide.
 //
 // Cost of one cycle for N candidate tickets (each request is one call to the
 // host): 1 list of ready tickets (one request per 100 tickets), N reads of one
@@ -139,6 +156,7 @@ func (r *TicketsReader) Report() TicketReport {
 	rep := r.last
 	rep.Unread = slices.Clone(rep.Unread)
 	rep.Failed = slices.Clone(rep.Failed)
+	rep.HeldWithoutLabel = slices.Clone(rep.HeldWithoutLabel)
 	return rep
 }
 
@@ -170,16 +188,43 @@ func (r *TicketsReader) ReadTickets(ctx context.Context, env TicketEnv) orchestr
 	case err != nil:
 		return fail(CodeTicketsList)
 	}
+	// A list read gives the author's login and no id. A login that is not on
+	// the trusted list cannot be a trusted person, so such a ticket can never
+	// start and takes no slot. A login that is on the list is kept: the facts
+	// of the ticket then check the id.
+	labeled := map[int]bool{}
+	trusted := map[int]bool{}
+	for _, is := range issues {
+		if is.Number < 1 || is.State != "open" {
+			continue
+		}
+		labeled[is.Number] = true
+		trusted[is.Number] = env.Trust.IsListedLogin(is.Author)
+	}
+	// A ticket is read for its runs when a run is under way (working,
+	// verifying, publishing or queued), or a run is held and the ticket still
+	// has the ready label. A held run of a ticket without the label does not
+	// make it a candidate. Its id is reported.
 	withRun := map[int]bool{}
 	for _, run := range env.Snapshot.Runs.V.Runs {
-		if run.Ticket >= 1 && !run.Phase.IsTerminal() {
-			withRun[run.Ticket] = true
+		if run.Ticket < 1 || run.Phase.IsTerminal() {
+			continue
 		}
+		if run.Phase == api.PhaseHeld && !labeled[run.Ticket] {
+			rep.HeldWithoutLabel = append(rep.HeldWithoutLabel, run.ID)
+			continue
+		}
+		withRun[run.Ticket] = true
 	}
+	sort.Strings(rep.HeldWithoutLabel)
 	listed := map[int]bool{}
-	for _, is := range issues {
-		if is.Number >= 1 && is.State == "open" && !withRun[is.Number] {
-			listed[is.Number] = true
+	for n := range labeled {
+		switch {
+		case withRun[n]:
+		case trusted[n]:
+			listed[n] = true
+		default:
+			rep.DroppedUntrustedAuthor++
 		}
 	}
 	order := append(sortedKeys(withRun), sortedKeys(listed)...)
@@ -297,7 +342,15 @@ func (r *TicketsReader) readTicket(ctx context.Context, env TicketEnv, n int) (o
 	if hold != "" {
 		tk.Question = orchestrator.Failed[orchestrator.QuestionState](hold)
 	} else {
-		tk.Question = r.question(ctx, env, n, tk.NeedsHuman, latest)
+		var pending bool
+		tk.Question, pending = r.question(ctx, env, n, tk.NeedsHuman, latest)
+		// The question was asked after the latest removal, and the label is
+		// not on yet. The ticket waits for a person. The snapshot has no field
+		// for this, so NeedsHuman says it: the decision then holds the ticket
+		// as needs_human and posts and puts back nothing.
+		if pending {
+			tk.NeedsHuman = true
+		}
 	}
 	return tk, true
 }
@@ -451,9 +504,22 @@ func (r *TicketsReader) noteRemovals(ctx context.Context, t *Trust, f githost.Is
 			return 0, CodeTicketRemoval
 		}
 	}
+	// A removal older than the latest one the store holds is superseded
+	// history. A permission that changed later can make it trusted now, and the
+	// store would refuse it as out of order. It is skipped, never a failure.
+	var latestAt time.Time
+	if have, err := r.st.LatestRemoval(ctx, n); err != nil || have < 0 {
+		return 0, CodeTicketRemoval
+	} else if have > 0 {
+		rm, err := r.st.GetRemoval(ctx, n, have)
+		if err != nil || rm.At.IsZero() {
+			return 0, CodeTicketRemoval
+		}
+		latestAt = rm.At
+	}
 	code := ""
 	for _, e := range f.LabelEvents {
-		if !e.Is(nhID) || e.Added || !e.ActorKnown {
+		if !e.Is(nhID) || e.Added || !e.ActorKnown || e.At.Before(latestAt) {
 			continue
 		}
 		ok, known := t.Person(ctx, e.Actor, e.ActorKind)
@@ -468,7 +534,7 @@ func (r *TicketsReader) noteRemovals(ctx context.Context, t *Trust, f githost.Is
 			code = CodeTicketRemoval
 			break
 		}
-		if _, err := r.st.NoteRemoval(ctx, n, e.ID, e.At); err != nil {
+		if _, err := r.st.NoteRemoval(ctx, n, e.ID, e.At); err != nil && !errors.Is(err, store.ErrRemovalOutOfOrder) {
 			code = CodeTicketRemoval
 			break
 		}
@@ -515,20 +581,20 @@ func questionRun(runs []orchestrator.RunView, ticket int) (orchestrator.RunView,
 // comments alone. The question comment is the one the run's comment step
 // recorded. The answers are read only when the question is open, the label is
 // off and a removal by a trusted person was noted.
-func (r *TicketsReader) question(ctx context.Context, env TicketEnv, n int, labelOn bool, latest int64) orchestrator.Read[orchestrator.QuestionState] {
-	fail := func() orchestrator.Read[orchestrator.QuestionState] {
-		return orchestrator.Failed[orchestrator.QuestionState](CodeTicketQuestion)
+func (r *TicketsReader) question(ctx context.Context, env TicketEnv, n int, labelOn bool, latest int64) (orchestrator.Read[orchestrator.QuestionState], bool) {
+	fail := func() (orchestrator.Read[orchestrator.QuestionState], bool) {
+		return orchestrator.Failed[orchestrator.QuestionState](CodeTicketQuestion), false
 	}
 	putSeq, found, err := r.st.LatestDoneRemoval(ctx, n, store.ActionPutBackComment)
 	if err != nil || putSeq < 0 {
-		return orchestrator.Failed[orchestrator.QuestionState](CodeTicketActions)
+		return orchestrator.Failed[orchestrator.QuestionState](CodeTicketActions), false
 	}
 	if !found {
 		putSeq = 0
 	}
 	run, open := questionRun(env.Snapshot.Runs.V.Runs, n)
 	if !open {
-		return orchestrator.Ok(orchestrator.QuestionState{PutBackFor: putSeq})
+		return orchestrator.Ok(orchestrator.QuestionState{PutBackFor: putSeq}), false
 	}
 	steps, err := r.st.ListSteps(ctx, run.ID)
 	if err != nil {
@@ -550,7 +616,7 @@ func (r *TicketsReader) question(ctx context.Context, env TicketEnv, n int, labe
 	}
 	qs := orchestrator.QuestionState{Open: true, Comment: qid, Run: run.ID, Attempt: run.Attempt, PutBackFor: putSeq}
 	if labelOn || latest < 1 {
-		return orchestrator.Ok(qs)
+		return orchestrator.Ok(qs), false
 	}
 	rm, err := r.st.GetRemoval(ctx, n, latest)
 	if err != nil || rm.At.IsZero() {
@@ -568,6 +634,15 @@ func (r *TicketsReader) question(ctx context.Context, env TicketEnv, n int, labe
 	}
 	if question == nil || question.Kind != githost.KindFactory || question.RunID != run.ID+"."+orchestrator.SlotComment {
 		return fail()
+	}
+	// The factory's token can edit its own comment. An edited question is not
+	// the question the people answered.
+	if question.Edited {
+		return fail()
+	}
+	// A removal made before the question was asked answered an earlier one.
+	if !rm.At.After(question.Created) {
+		return orchestrator.Ok(qs), true
 	}
 	var cands []orchestrator.AnswerCandidate
 	for _, c := range comments {
@@ -587,5 +662,5 @@ func (r *TicketsReader) question(ctx context.Context, env TicketEnv, n int, labe
 	for _, a := range orchestrator.SelectAnswers(qid, question.Body, cands) {
 		qs.AnswerIDs = append(qs.AnswerIDs, a.ID)
 	}
-	return orchestrator.Ok(qs)
+	return orchestrator.Ok(qs), false
 }

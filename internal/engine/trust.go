@@ -96,6 +96,22 @@ func (t *Trust) IsPerson(actor githost.Identity, kind githost.AccountKind) bool 
 	return false
 }
 
+// IsListedLogin says whether a login is on the trusted list by name alone,
+// ASCII letter case ignored, and is not the factory's own account. It is the
+// check for a text that carries no account id (an issue in a list read). A
+// true answer is not trust: IsPerson, with the id, is still needed.
+func (t *Trust) IsListedLogin(login string) bool {
+	if t == nil || login == "" || asciiLower(login) == asciiLower(t.self.Login) {
+		return false
+	}
+	for _, l := range t.list {
+		if asciiLower(l.Login) == asciiLower(login) {
+			return true
+		}
+	}
+	return false
+}
+
 // IsFactory says whether the actor is the factory's own account. A nil Trust
 // says no.
 func (t *Trust) IsFactory(actor githost.Identity, kind githost.AccountKind) bool {

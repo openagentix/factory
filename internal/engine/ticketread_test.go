@@ -141,7 +141,7 @@ func TestTicketWrongFactHoldsAndNeverStarts(t *testing.T) {
 		return n
 	}
 	cases := []tc{
-		{name: "author is a writer who is not on the list", want: api.HeldUntrustedTrigger, prep: func(w *ticketWorld) int { return good(w, "carol", "alice") }},
+		{name: "author is a writer who is not on the list (left out before the cap)", want: "", prep: func(w *ticketWorld) int { return good(w, "carol", "alice") }},
 		{name: "ready by a writer who is not on the list", want: api.HeldUntrustedTrigger, prep: func(w *ticketWorld) int { return good(w, "alice", "carol") }},
 		{name: "ready by the factory account", want: api.HeldUntrustedTrigger, prep: func(w *ticketWorld) int { return good(w, "alice", "factory-bot") }},
 		{name: "ready by a listed person without write", want: api.HeldUntrustedTrigger, prep: func(w *ticketWorld) int {
@@ -505,26 +505,163 @@ func TestTicketCapIsVisibleAndSkipsTheNewestReadyTickets(t *testing.T) {
 	}
 }
 
-func TestTicketWithAnUnfinishedRunIsSeenWithoutTheLabel(t *testing.T) {
-	ctx := context.Background()
+func (w *ticketWorld) runOf(n int, id string, phase api.Phase) *api.Run {
+	r := &api.Run{ID: id, Task: "implement", Attempt: 1, Goal: w.goal, Ticket: n,
+		Mode: api.ModeUnattended, Method: api.MethodBuiltin, MethodUsed: api.MethodBuiltin,
+		Trigger: api.TriggerRef{Kind: "issueLabeled", Ref: "#1"}, Phase: phase,
+		CreatedAt: time.Date(2026, 11, 29, 8, 0, 0, 0, time.UTC)}
+	if phase == api.PhaseHeld {
+		r.HeldReason = api.HeldCap
+	}
+	if phase == api.PhaseWorking {
+		st := r.CreatedAt.Add(time.Second)
+		r.StartedAt = &st
+	}
+	if err := w.e.s.CreateRun(context.Background(), r); err != nil {
+		w.t.Fatal(err)
+	}
+	return r
+}
+
+// A working run keeps its ticket in view without the label. A held run does
+// not: its ticket is left out and the run is reported, so the driver can end it.
+func TestTicketRunsMakeACandidateOnlyWhenTheyShouldNot(t *testing.T) {
+	w := newTicketWorld(t)
+	nWork := w.ticket("alice")
+	nHeld := w.ticket("alice")
+	nHeldLabeled := w.ticket("alice")
+	for _, n := range []int{nWork, nHeld, nHeldLabeled} {
+		w.ready(n, w.id("alice"))
+	}
+	w.runOf(nWork, "r_0000000000000000000000000w", api.PhaseWorking)
+	w.runOf(nHeld, "r_0000000000000000000000000h", api.PhaseHeld)
+	w.runOf(nHeldLabeled, "r_0000000000000000000000000i", api.PhaseHeld)
+	w.e.h.SimulateUnlabelAs(nWork, githost.LabelReady, w.id("alice"))
+	w.e.h.SimulateUnlabelAs(nHeld, githost.LabelReady, w.id("alice"))
+	g, r := w.gather()
+	got := map[int]bool{}
+	for _, tk := range g.Snapshot.Tickets.V {
+		got[tk.Number] = true
+	}
+	if !got[nWork] || got[nHeld] || !got[nHeldLabeled] || len(got) != 2 {
+		t.Fatalf("read %v", got)
+	}
+	if tk := ticketOf(t, g, nWork); tk.Ready || !tk.Open {
+		t.Fatalf("%+v", tk)
+	}
+	if rep := g.TicketReport; len(rep.HeldWithoutLabel) != 1 || rep.HeldWithoutLabel[0] != "r_0000000000000000000000000h" {
+		t.Fatalf("%+v", rep)
+	}
+	_ = r
+}
+
+// A ticket whose author is not on the trusted list can never start. It takes
+// no slot and is not in the snapshot. The count is reported.
+func TestTicketUntrustedAuthorsTakeNoSlot(t *testing.T) {
+	w := newTicketWorld(t)
+	rd := NewTicketReader(w.e.h, w.e.s.(TicketStore))
+	rd.SetCap(1)
+	w.e.src.Tickets = rd
+	n1 := w.ticket("carol") // a writer, not on the list
+	n2 := w.ticket("factory-bot")
+	n3 := w.ticket("alice")
+	for _, n := range []int{n1, n2, n3} {
+		w.ready(n, w.id("alice"))
+	}
+	g, r := w.gather()
+	rep := g.TicketReport
+	if rep.CapHit || rep.Candidates != 1 || rep.DroppedUntrustedAuthor != 2 {
+		t.Fatalf("%+v", rep)
+	}
+	if len(g.Snapshot.Tickets.V) != 1 || g.Snapshot.Tickets.V[0].Number != n3 || len(starts(r)) != 1 {
+		t.Fatalf("%+v", g.Snapshot.Tickets)
+	}
+}
+
+// The factory's token can edit the question after the answer. The question
+// then cannot be trusted, and nothing starts.
+func TestTicketEditedQuestionHoldsTheTicket(t *testing.T) {
 	w := newTicketWorld(t)
 	n := w.ticket("alice")
 	w.ready(n, w.id("alice"))
-	held := &api.Run{ID: "r_0000000000000000000000000h", Task: "implement", Attempt: 1, Goal: w.goal, Ticket: n,
-		Mode: api.ModeUnattended, Method: api.MethodBuiltin, MethodUsed: api.MethodBuiltin,
-		Trigger: api.TriggerRef{Kind: "issueLabeled", Ref: "#1"}, Phase: api.PhaseHeld, HeldReason: api.HeldCap,
-		CreatedAt: time.Date(2026, 11, 29, 8, 0, 0, 0, time.UTC)}
-	if err := w.e.s.CreateRun(ctx, held); err != nil {
+	w.questionRunFor(n, questionRunID)
+	w.e.h.SimulateLabelAs(n, githost.LabelNeedsHuman, w.id("factory-bot"))
+	w.e.h.SeedComment(n, "alice", "MEMBER", "blue")
+	w.e.h.EditComment(n, 0, "1. Something else?\n\n<!-- oxf:run id="+questionRunID+".comment -->")
+	w.e.h.SimulateUnlabelAs(n, githost.LabelNeedsHuman, w.id("alice"))
+	w.gather()
+	if _, err := w.e.s.ResetCountsFor(context.Background(), n, 1); err != nil {
 		t.Fatal(err)
 	}
-	w.e.h.SimulateUnlabelAs(n, githost.LabelReady, w.id("alice"))
+	g, r := w.gather()
+	if q := ticketOf(t, g, n).Question; q.Good() {
+		t.Fatalf("an edited question reads as good: %+v", q)
+	}
+	if len(starts(r)) != 0 || heldReason(r, n) != api.HeldReadFailed {
+		t.Fatalf("%+v", r)
+	}
+	for _, a := range r.Actions {
+		if _, ok := a.(orchestrator.PutBackNeedsHuman); ok {
+			t.Fatal("a put-back for an edited question")
+		}
+	}
+}
+
+// A listed person's old removal becomes trusted later (a permission change).
+// It is older than the removal the store already holds, so it is skipped and
+// never turns into a hold.
+func TestTicketSupersededRemovalNeverHoldsTheTicket(t *testing.T) {
+	w := newTicketWorld(t)
+	n := w.ticket("alice")
+	w.ready(n, w.id("alice"))
+	w.e.h.SetPermission("bob", "read")
+	w.e.h.SimulateLabelAs(n, githost.LabelNeedsHuman, w.id("factory-bot"))
+	w.e.h.SimulateUnlabelAs(n, githost.LabelNeedsHuman, w.id("bob")) // no write: not trusted yet
+	w.e.h.SimulateLabelAs(n, githost.LabelNeedsHuman, w.id("factory-bot"))
+	w.e.h.SimulateUnlabelAs(n, githost.LabelNeedsHuman, w.id("alice"))
+	if g, _ := w.gather(); ticketOf(t, g, n).LatestRemoval != 1 {
+		t.Fatal("setup")
+	}
+	if _, err := w.e.s.ResetCountsFor(context.Background(), n, 1); err != nil {
+		t.Fatal(err)
+	}
+	w.e.h.SetPermission("bob", "write")
 	g, r := w.gather()
 	tk := ticketOf(t, g, n)
-	if tk.Ready || !tk.Open {
-		t.Fatalf("%+v", tk)
+	if !tk.Question.Good() || tk.LatestRemoval != 1 || len(starts(r)) != 1 {
+		t.Fatalf("%+v held %+v", tk, r.Held)
 	}
-	if len(starts(r)) != 0 {
-		t.Fatalf("%+v", r)
+}
+
+// A removal from an earlier question is not the removal of this one. The
+// ticket waits for a person: no put-back, no comment, no start.
+func TestTicketRemovalBeforeTheQuestionIsNotRemovedYet(t *testing.T) {
+	w := newTicketWorld(t)
+	n := w.ticket("alice")
+	w.ready(n, w.id("alice"))
+	w.questionRunFor(n, questionRunID)
+	w.e.h.SimulateLabelAs(n, githost.LabelNeedsHuman, w.id("factory-bot"))
+	w.e.h.SeedComment(n, "alice", "MEMBER", "blue")
+	w.e.h.SimulateUnlabelAs(n, githost.LabelNeedsHuman, w.id("alice"))
+	w.gather()
+	if _, err := w.e.s.ResetCountsFor(context.Background(), n, 1); err != nil {
+		t.Fatal(err)
+	}
+	// A second try asked a new question. The label is not on again yet.
+	w.questionRun(n, "r_000000000000000000000000q2", 2)
+	g, r := w.gather()
+	tk := ticketOf(t, g, n)
+	if !tk.Question.Good() || !tk.Question.V.Open || len(tk.Question.V.AnswerIDs) != 0 || tk.Question.V.Run != "r_000000000000000000000000q2" {
+		t.Fatalf("%+v", tk.Question)
+	}
+	if len(starts(r)) != 0 || heldReason(r, n) != api.HeldNeedsHuman {
+		t.Fatalf("held %+v", r.Held)
+	}
+	for _, a := range r.Actions {
+		switch a.(type) {
+		case orchestrator.PutBackNeedsHuman, orchestrator.StartWork, orchestrator.MarkNeedsHuman:
+			t.Fatalf("action %T", a)
+		}
 	}
 }
 
@@ -543,11 +680,13 @@ func TestTicketListFailureFailsThePart(t *testing.T) {
 
 // questionRunFor makes an implement run of the ticket that ended with a
 // question, with its question comment posted and recorded.
-func (w *ticketWorld) questionRunFor(n int, runID string) int64 {
+func (w *ticketWorld) questionRunFor(n int, runID string) int64 { return w.questionRun(n, runID, 1) }
+
+func (w *ticketWorld) questionRun(n int, runID string, attempt int) int64 {
 	w.t.Helper()
 	ctx := context.Background()
 	start := time.Date(2026, 11, 29, 8, 0, 0, 0, time.UTC)
-	r := &api.Run{ID: runID, Task: "implement", Attempt: 1, Goal: w.goal, Ticket: n,
+	r := &api.Run{ID: runID, Task: "implement", Attempt: attempt, Goal: w.goal, Ticket: n,
 		Mode: api.ModeUnattended, Method: api.MethodBuiltin, MethodUsed: api.MethodBuiltin,
 		Trigger: api.TriggerRef{Kind: "issueLabeled", Ref: "#1"}, Phase: api.PhaseWorking, CreatedAt: start, StartedAt: &start}
 	if err := w.e.s.CreateRun(ctx, r); err != nil {

@@ -31,7 +31,9 @@ type labelEvent struct {
 	Label string
 	// Actor is empty when the host gave no actor name for the event.
 	Actor string
-	At    time.Time
+	// ActorID is the numeric id of the actor, 0 when the host did not say.
+	ActorID int64
+	At      time.Time
 }
 
 // isRefusedActor reports whether a login is a placeholder or a bot. Record

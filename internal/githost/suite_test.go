@@ -54,6 +54,15 @@ type world struct {
 	// labelAs and unlabelAs change a label as a person on the host would.
 	// An empty actor leaves the event without an actor.
 	labelAs, unlabelAs func(n int, label, actor string)
+	// idOf is the numeric id the host has for a login.
+	idOf func(login string) int64
+	// labelAsID changes a label as a user with an explicit numeric id.
+	labelAsID    func(n int, label string, who Identity, add bool)
+	editBody     func(n int, body string)
+	renameTitle  func(n int, title string)
+	setParentRef func(n int, ref IssueRef)
+	closeIssue   func(n int)
+	setKind      func(login string, kind AccountKind)
 	// seedPR opens a pull request as any user. The branches must exist.
 	seedPR func(author, head, base string) int
 	// repo is a local git repository with two unrelated commits, c1 and c2.
@@ -873,9 +882,14 @@ func runSuite(t *testing.T, mk func(t *testing.T) *world) {
 					_, err := w.noAccept.Claim(ctx, 2, "m", "r", time.Hour, trust(t, w.noAccept))
 					return err
 				},
-				"Self":     func() error { _, err := w.noAccept.Self(ctx); return err },
-				"HostTime": func() error { _, err := w.noAccept.HostTime(ctx); return err },
-				"Release":  func() error { return w.noAccept.Release(ctx, 2, "m", "r", time.Hour, trust(t, w.noAccept)) },
+				"IssueFacts":       func() error { _, err := w.noAccept.IssueFacts(ctx, 2); return err },
+				"User":             func() error { _, _, err := w.noAccept.User(ctx, "repo-owner"); return err },
+				"CanPush":          func() error { _, err := w.noAccept.CanPush(ctx); return err },
+				"Visibility":       func() error { _, err := w.noAccept.Visibility(ctx); return err },
+				"BranchProtection": func() error { _, err := w.noAccept.BranchProtection(ctx); return err },
+				"Self":             func() error { _, err := w.noAccept.Self(ctx); return err },
+				"HostTime":         func() error { _, err := w.noAccept.HostTime(ctx); return err },
+				"Release":          func() error { return w.noAccept.Release(ctx, 2, "m", "r", time.Hour, trust(t, w.noAccept)) },
 				"CheckClaim": func() error {
 					_, err := w.noAccept.CheckClaim(ctx, 2, "m", "r", time.Hour, trust(t, w.noAccept))
 					return err

@@ -65,6 +65,12 @@ type fakeItem struct {
 	pr       *fakePR
 	comments []rawComment
 	events   []labelEvent
+	// created is when the issue was made, by the host's time.
+	created time.Time
+	// bodyEdited is true after a body edit; Issue.BodyEditedAt is then its time.
+	bodyEdited bool
+	// titleChanges are the times of the title changes, oldest first.
+	titleChanges []time.Time
 }
 
 type fakePR struct {
@@ -100,6 +106,14 @@ type fakeState struct {
 	userIDs       map[string]int64   // lowercase login -> numeric id
 	truncated     map[int]int        // issue number -> comments kept; the list is then cut short
 	onSettle      func()             // runs at the claim settle time, between the two reads
+	parentRefs    map[int]IssueRef   // issue number -> parent, in this repository or another
+	userKinds     map[string]AccountKind
+	factsCut      map[int]string // issue number -> what the one response cuts short
+	visibility    Visibility
+	pushKnown     bool // the host says whether the user may push
+	canPush       bool
+	protection    ProtectionFacts
+	protectionErr error // an error the protection read fails with
 }
 
 // Fake is an in memory git host that follows the same rules as the real one,
@@ -153,7 +167,7 @@ func (s *fakeState) newItem(title, body, author, assoc string) *fakeItem {
 	it := &fakeItem{Issue: Issue{
 		Number: s.next, ID: int64(1000 + s.next), Title: title, Body: body, State: "open",
 		Author: author, Association: assoc, BodyEditedAt: s.hostNow(),
-	}}
+	}, created: s.hostNow()}
 	s.items[s.next] = it
 	return it
 }
@@ -165,6 +179,15 @@ func (s *fakeState) newItem(title, body, author, assoc string) *fakeItem {
 // user cannot take over an add by repeating it. Removing one that is not there
 // does nothing. An empty actor records an event with no actor name.
 func (s *fakeState) setLabel(it *fakeItem, label, actor string, add bool) {
+	id := int64(0)
+	if actor != "" {
+		id = s.idFor(actor)
+	}
+	s.setLabelID(it, label, actor, id, add)
+}
+
+// setLabelID is setLabel with the actor's numeric id given.
+func (s *fakeState) setLabelID(it *fakeItem, label, actor string, actorID int64, add bool) {
 	if hasLabelFold(it.Labels, label) == add {
 		return
 	}
@@ -180,7 +203,7 @@ func (s *fakeState) setLabel(it *fakeItem, label, actor string, add bool) {
 		it.Labels = keep
 	}
 	s.nextEvent++
-	it.events = append(it.events, labelEvent{ID: s.nextEvent, Added: add, Label: label, Actor: actor, At: s.hostNow()})
+	it.events = append(it.events, labelEvent{ID: s.nextEvent, Added: add, Label: label, Actor: actor, ActorID: actorID, At: s.hostNow()})
 }
 
 // hostNow is the host's time: the clock plus the offset a test set. Every
@@ -378,6 +401,7 @@ func (f *Fake) SeedSubIssue(goal int, title, body, author, assoc string) int {
 	defer f.mu.Unlock()
 	it := f.newItem(title, body, author, assoc)
 	f.parents[it.Number] = goal
+	f.setParentRef(it.Number, IssueRef{Owner: f.repo.Owner, Name: f.repo.Name, Number: goal})
 	return it.Number
 }
 
@@ -500,7 +524,8 @@ type failure struct {
 // reports a failure, as a host does when its answer is lost. op is a method
 // name: PostComment, PostAnswer, PostConsequenceAnswer, AddLabel,
 // RemoveLabel, Claim and Release (the post of the marker), MergeStaging, CreateSubIssues, OpenPullRequest, PushBranch,
-// PushStaging, and the reads DefaultBranch, LabelActor, ListAgentPullRequests
+// PushStaging, and the reads DefaultBranch, IssueFacts, User, CanPush,
+// Visibility, BranchProtection, LabelActor, ListAgentPullRequests
 // and GetPullRequest (a read writes nothing, so afterWrite changes nothing for
 // it). A call that breaks a rule, or that the host would answer with
 // a 404 or a 422, gets that answer first and does not use up the planned
@@ -541,6 +566,7 @@ func (f *Fake) EditIssueBody(number int, body string) {
 	if it, err := f.get(number); err == nil {
 		it.Body = body
 		it.BodyEditedAt = f.hostNow()
+		it.bodyEdited = true
 	}
 }
 
@@ -1090,3 +1116,115 @@ func (f *Fake) Self(context.Context) (Identity, error) {
 	defer f.mu.Unlock()
 	return Identity{Login: f.self(), ID: f.idFor(f.self())}, nil
 }
+
+// UserID is the numeric id the fake gives a login. A login the fake has not
+// seen gets a made-up id and is then known.
+func (f *Fake) UserID(login string) int64 {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.idFor(login)
+}
+
+// SetUserKind sets what kind of account a login is. The default is a user.
+func (f *Fake) SetUserKind(login string, kind AccountKind) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.idFor(login)
+	if f.userKinds == nil {
+		f.userKinds = map[string]AccountKind{}
+	}
+	f.userKinds[asciiLower(login)] = kind
+}
+
+func (s *fakeState) kindOf(login string) AccountKind {
+	if k, ok := s.userKinds[asciiLower(login)]; ok {
+		return k
+	}
+	return AccountUser
+}
+
+// SimulateLabelAs puts a label on an issue as a user with a given login and
+// numeric id, as a person on the host would. It is SimulateLabel with an id
+// that need not be the one the fake gives the login, so a renamed account
+// whose login was reused can be played.
+func (f *Fake) SimulateLabelAs(number int, label string, actor Identity) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if it, err := f.get(number); err == nil {
+		f.setLabelID(it, label, actor.Login, actor.ID, true)
+	}
+}
+
+// SimulateUnlabelAs takes a label off an issue as a user with a given login
+// and numeric id.
+func (f *Fake) SimulateUnlabelAs(number int, label string, actor Identity) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if it, err := f.get(number); err == nil {
+		f.setLabelID(it, label, actor.Login, actor.ID, false)
+	}
+}
+
+// RenameIssue changes the title of an issue, as a person would, and records
+// the time of the change.
+func (f *Fake) RenameIssue(number int, title string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if it, err := f.get(number); err == nil {
+		it.Title = title
+		it.titleChanges = append(it.titleChanges, f.hostNow())
+	}
+}
+
+// SetParentRef makes ref the parent issue of an issue. The parent may be in
+// another repository.
+func (f *Fake) SetParentRef(number int, ref IssueRef) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.setParentRef(number, ref)
+}
+
+func (s *fakeState) setParentRef(number int, ref IssueRef) {
+	if s.parentRefs == nil {
+		s.parentRefs = map[int]IssueRef{}
+	}
+	s.parentRefs[number] = ref
+	if ref.SameRepository(s.repo) {
+		s.parents[number] = ref.Number
+	} else {
+		delete(s.parents, number)
+	}
+}
+
+// SimulateCutIssueFacts makes the one response of IssueFacts for an issue
+// hold a cut list (what is "labels", "events" or "timeline"), so the read
+// fails with a *TruncatedError, as when the host's page is not the whole list.
+// An empty what ends it.
+func (f *Fake) SimulateCutIssueFacts(number int, what string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if what == "" {
+		delete(f.factsCut, number)
+		return
+	}
+	if f.factsCut == nil {
+		f.factsCut = map[int]string{}
+	}
+	f.factsCut[number] = what
+}
+
+// SetVisibility sets what the repository read says. The zero value makes the
+// host not say, which Visibility reports as an error.
+func (f *Fake) SetVisibility(v Visibility) { f.mu.Lock(); f.visibility = v; f.mu.Unlock() }
+
+// SetPushAccess sets whether the propose user may push. Before it is called
+// the host does not say, which CanPush reports as an error.
+func (f *Fake) SetPushAccess(can bool) {
+	f.mu.Lock()
+	f.pushKnown, f.canPush = true, can
+	f.mu.Unlock()
+}
+
+// SetProtectionFacts sets what the protection read gives. Set
+// ProtectionFacts{} (Readable false) for rules the token cannot read.
+func (f *Fake) SetProtectionFacts(p ProtectionFacts) { f.mu.Lock(); f.protection = p; f.mu.Unlock() }

@@ -420,6 +420,29 @@ type Proposer interface {
 	// Self reads the identity the propose token acts as, from the host's user
 	// read: the login and the numeric id.
 	Self(ctx context.Context) (Identity, error)
+	// IssueFacts reads one issue in ONE response of the host (record 0003):
+	// state, title, body, author, the times of the creation, the last body edit
+	// and the last title change, the labels, the label events with their actors'
+	// ids, and the parent. It returns facts only when the response was whole.
+	// A cut list or page (*TruncatedError), a partial GraphQL error, a null
+	// where a value is needed, an event of a factory label with no actor, a
+	// repository name that is not the configured one (ErrRepositoryMoved), and
+	// an issue that is not there (ErrNotFound) are errors and give no facts.
+	IssueFacts(ctx context.Context, number int) (IssueFacts, error)
+	// User reads a user by login: the login and the numeric id, and what kind
+	// of account it is. A user that is not there is ErrNotFound. An answer
+	// for another login than the one asked is an error.
+	User(ctx context.Context, login string) (Identity, AccountKind, error)
+	// CanPush says whether the propose token's user may push to the repository,
+	// as the host says it. An answer that does not say is an error, never false.
+	CanPush(ctx context.Context) (bool, error)
+	// Visibility reads the repository's visibility. A repository whose
+	// visibility the host does not say is an error.
+	Visibility(ctx context.Context) (Visibility, error)
+	// BranchProtection reads the classic protection rules of the default branch
+	// as far as the propose token can read them. A 403 or 404 on the rules is
+	// not an error: it gives facts with Readable false.
+	BranchProtection(ctx context.Context) (ProtectionFacts, error)
 	// Claim claims a ticket for a run (record 0003, "Claims"). It posts the
 	// claim, reads, waits ClaimSettle, and reads again. A claim counts only
 	// when it is the factory's own, unedited, not released and not older than

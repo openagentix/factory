@@ -1,0 +1,356 @@
+package githost
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"net/url"
+	"strings"
+	"time"
+)
+
+// issueFactsQuery is the one GraphQL query of IssueFacts. It holds no text
+// from outside: the repository and the issue number go in as variables.
+//
+// A page holds at most 100 items. A list with more is cut, and the read fails
+// (record 0003): the host is asked for the first 100 and says whether more
+// exist, and the totals are compared with what came.
+const issueFactsQuery = `query($owner: String!, $name: String!, $number: Int!) {
+  repository(owner: $owner, name: $name) {
+    nameWithOwner
+    issue(number: $number) {
+      number
+      state
+      title
+      body
+      createdAt
+      lastEditedAt
+      repository { nameWithOwner }
+      author { ...Who }
+      labels(first: 100) { totalCount pageInfo { hasNextPage } nodes { name } }
+      parent { number repository { nameWithOwner } }
+      timelineItems(first: 100, itemTypes: [LABELED_EVENT, UNLABELED_EVENT, RENAMED_TITLE_EVENT]) {
+        totalCount
+        pageInfo { hasNextPage }
+        nodes {
+          __typename
+          ... on LabeledEvent { id createdAt actor { ...Who } label { name } }
+          ... on UnlabeledEvent { id createdAt actor { ...Who } label { name } }
+          ... on RenamedTitleEvent { id createdAt }
+        }
+      }
+    }
+  }
+}
+fragment Who on Actor {
+  __typename
+  login
+  ... on User { databaseId }
+  ... on Bot { databaseId }
+  ... on Organization { databaseId }
+}`
+
+// graphqlURL is the GraphQL address for the REST base address: the base
+// with /graphql added, or, for a base that ends in /api/v3 (an enterprise
+// server), /api/graphql.
+func (g *GitHub) graphqlURL() string {
+	u := *g.base
+	p := strings.TrimRight(u.Path, "/")
+	if strings.HasSuffix(p, "/api/v3") {
+		u.Path = strings.TrimSuffix(p, "/v3") + "/graphql"
+	} else {
+		u.Path = p + "/graphql"
+	}
+	return u.String()
+}
+
+// gqlQuery sends one GraphQL request and returns the "data" member. It takes
+// only a 200 with a body. Any "errors" member fails the whole call, even when
+// data came with it: a partial answer is never facts.
+func (g *GitHub) gqlQuery(ctx context.Context, query string, vars map[string]any) (json.RawMessage, error) {
+	var out struct {
+		Data   json.RawMessage `json:"data"`
+		Errors []struct {
+			Type    string `json:"type"`
+			Message string `json:"message"`
+		} `json:"errors"`
+	}
+	_, status, _, err := g.doStatusH(ctx, g.propose, http.MethodPost, g.graphqlURL(),
+		map[string]any{"query": query, "variables": vars}, &out, g.maxBytes, map[string]string{"GraphQL-Features": "sub_issues"})
+	if errors.Is(err, errTooLarge) {
+		return nil, &TruncatedError{Reason: "the answer is larger than the size limit"}
+	}
+	if err != nil {
+		return nil, err
+	}
+	if status != http.StatusOK {
+		return nil, errOddAnswer
+	}
+	if len(out.Errors) > 0 {
+		e := out.Errors[0]
+		ge := &GraphQLError{Type: clip(redactLine(g.redact(e.Type)), 40), Message: clip(redactLine(g.redact(e.Message)), 200)}
+		if e.Type == "RATE_LIMITED" {
+			return nil, &RateLimitError{}
+		}
+		return nil, ge
+	}
+	if len(out.Data) == 0 || string(out.Data) == "null" {
+		return nil, oddFacts("no data")
+	}
+	return out.Data, nil
+}
+
+type gqlActor struct {
+	Typename   string `json:"__typename"`
+	Login      *string
+	DatabaseID *int64 `json:"databaseId"`
+}
+
+type gqlConn struct {
+	TotalCount *int `json:"totalCount"`
+	PageInfo   *struct {
+		HasNextPage *bool `json:"hasNextPage"`
+	} `json:"pageInfo"`
+}
+
+// complete checks a connection: the totals are there, there is no next page,
+// and the number of nodes read equals the total. Anything else is a cut list.
+func (c gqlConn) complete(what string, got int) error {
+	if c.TotalCount == nil || c.PageInfo == nil || c.PageInfo.HasNextPage == nil {
+		return oddFacts(what + " has no totals")
+	}
+	if *c.PageInfo.HasNextPage || *c.TotalCount != got {
+		return &TruncatedError{Read: got, Reason: what + " hold more than one response"}
+	}
+	return nil
+}
+
+// who turns an actor of the answer into an identity. Both the login and the
+// numeric id must be there, and the login must be a valid one.
+func (a *gqlActor) who(what string) (Identity, AccountKind, error) {
+	if a == nil || a.Login == nil || a.DatabaseID == nil || *a.DatabaseID <= 0 {
+		return Identity{}, 0, oddFacts(what + " has no login and numeric id")
+	}
+	if !loginRE.MatchString(*a.Login) {
+		return Identity{}, 0, oddFacts(what + " has a login that is not valid")
+	}
+	var kind AccountKind
+	switch a.Typename {
+	case "User":
+		kind = AccountUser
+	case "Bot":
+		kind = AccountBot
+	case "Organization":
+		kind = AccountOrganization
+	default:
+		return Identity{}, 0, oddFacts(what + " is an account of a kind that is not known")
+	}
+	return Identity{Login: *a.Login, ID: *a.DatabaseID}, kind, nil
+}
+
+func parseGQLTime(s *string, what string) (time.Time, error) {
+	if s == nil {
+		return time.Time{}, oddFacts(what + " is missing")
+	}
+	t, err := time.Parse(time.RFC3339, *s)
+	if err != nil || t.Year() < 2000 {
+		return time.Time{}, oddFacts(what + " is not a time")
+	}
+	return t.UTC(), nil
+}
+
+func (g *GitHub) IssueFacts(ctx context.Context, number int) (IssueFacts, error) {
+	if number <= 0 {
+		return IssueFacts{}, refuse("an issue number must be above 0")
+	}
+	data, err := g.gqlQuery(ctx, issueFactsQuery, map[string]any{"owner": g.repo.Owner, "name": g.repo.Name, "number": number})
+	if err != nil {
+		return IssueFacts{}, err
+	}
+	var d struct {
+		Repository *struct {
+			NameWithOwner *string `json:"nameWithOwner"`
+			Issue         *struct {
+				Number       *int    `json:"number"`
+				State        *string `json:"state"`
+				Title        *string `json:"title"`
+				Body         *string `json:"body"`
+				CreatedAt    *string `json:"createdAt"`
+				LastEditedAt *string `json:"lastEditedAt"`
+				Repository   *struct {
+					NameWithOwner *string `json:"nameWithOwner"`
+				} `json:"repository"`
+				Author *gqlActor `json:"author"`
+				Labels *struct {
+					gqlConn
+					Nodes []*struct {
+						Name *string `json:"name"`
+					} `json:"nodes"`
+				} `json:"labels"`
+				Parent *struct {
+					Number     *int `json:"number"`
+					Repository *struct {
+						NameWithOwner *string `json:"nameWithOwner"`
+					} `json:"repository"`
+				} `json:"parent"`
+				TimelineItems *struct {
+					gqlConn
+					Nodes []*struct {
+						Typename  string    `json:"__typename"`
+						ID        *string   `json:"id"`
+						CreatedAt *string   `json:"createdAt"`
+						Actor     *gqlActor `json:"actor"`
+						Label     *struct {
+							Name *string `json:"name"`
+						} `json:"label"`
+					} `json:"nodes"`
+				} `json:"timelineItems"`
+			} `json:"issue"`
+		} `json:"repository"`
+	}
+	if err := json.Unmarshal(data, &d); err != nil {
+		return IssueFacts{}, oddFacts("the data is not the expected shape")
+	}
+	if d.Repository == nil || d.Repository.NameWithOwner == nil {
+		return IssueFacts{}, oddFacts("no repository")
+	}
+	if !g.sameRepo(*d.Repository.NameWithOwner) {
+		return IssueFacts{}, movedError("the issue read", *d.Repository.NameWithOwner)
+	}
+	is := d.Repository.Issue
+	if is == nil {
+		return IssueFacts{}, &APIError{Status: 404, Message: "issue not found"}
+	}
+	if is.Repository == nil || is.Repository.NameWithOwner == nil {
+		return IssueFacts{}, oddFacts("the issue names no repository")
+	}
+	if !g.sameRepo(*is.Repository.NameWithOwner) {
+		return IssueFacts{}, movedError("the issue", *is.Repository.NameWithOwner)
+	}
+	if is.Number == nil || *is.Number != number {
+		return IssueFacts{}, oddFacts("the issue number is not the one asked for")
+	}
+	f := IssueFacts{Number: number}
+	if is.State == nil {
+		return IssueFacts{}, oddFacts("no state")
+	}
+	switch *is.State {
+	case "OPEN":
+		f.State = "open"
+	case "CLOSED":
+		f.State = "closed"
+	default:
+		return IssueFacts{}, oddFacts("a state that is not known")
+	}
+	if is.Title == nil || is.Body == nil {
+		return IssueFacts{}, oddFacts("no title or body")
+	}
+	f.Title, f.Body = *is.Title, *is.Body
+	if f.Created, err = parseGQLTime(is.CreatedAt, "the creation time"); err != nil {
+		return IssueFacts{}, err
+	}
+	f.BodyEditedAt = f.Created
+	if is.LastEditedAt != nil {
+		t, err := parseGQLTime(is.LastEditedAt, "the time of the last edit")
+		if err != nil {
+			return IssueFacts{}, err
+		}
+		if t.Before(f.Created) {
+			return IssueFacts{}, oddFacts("the last edit is before the creation")
+		}
+		f.BodyEdited, f.BodyEditedAt = true, t
+	}
+	if f.Author, f.AuthorKind, err = is.Author.who("the author"); err != nil {
+		return IssueFacts{}, err
+	}
+
+	if is.Labels == nil {
+		return IssueFacts{}, oddFacts("no labels")
+	}
+	f.Labels = []string{}
+	for _, n := range is.Labels.Nodes {
+		if n == nil || n.Name == nil {
+			return IssueFacts{}, oddFacts("a label with no name")
+		}
+		if c, ok := canonicalFactoryLabel(*n.Name); ok {
+			f.Labels = append(f.Labels, c)
+		} else {
+			f.Labels = append(f.Labels, *n.Name)
+		}
+	}
+	if err := is.Labels.complete("the labels", len(is.Labels.Nodes)); err != nil {
+		return IssueFacts{}, err
+	}
+
+	if p := is.Parent; p != nil {
+		if p.Number == nil || *p.Number <= 0 || p.Repository == nil || p.Repository.NameWithOwner == nil {
+			return IssueFacts{}, oddFacts("the parent has no number or repository")
+		}
+		owner, name, ok := strings.Cut(*p.Repository.NameWithOwner, "/")
+		if !ok || owner == "" || name == "" || strings.Contains(name, "/") {
+			return IssueFacts{}, oddFacts("the parent's repository name is not owner/name")
+		}
+		f.Parent = &IssueRef{Owner: owner, Name: name, Number: *p.Number}
+	}
+
+	if is.TimelineItems == nil {
+		return IssueFacts{}, oddFacts("no timeline")
+	}
+	f.TitleChangedAt = f.Created
+	seen := map[string]bool{}
+	var prev time.Time
+	for _, n := range is.TimelineItems.Nodes {
+		if n == nil || n.ID == nil || *n.ID == "" || n.CreatedAt == nil {
+			return IssueFacts{}, oddFacts("a timeline item with no id or time")
+		}
+		at, err := parseGQLTime(n.CreatedAt, "the time of a timeline item")
+		if err != nil {
+			return IssueFacts{}, err
+		}
+		if at.Before(prev) {
+			return IssueFacts{}, oddFacts("timeline items out of order")
+		}
+		prev = at
+		if seen[*n.ID] {
+			return IssueFacts{}, oddFacts("a timeline item twice")
+		}
+		seen[*n.ID] = true
+		switch n.Typename {
+		case "RenamedTitleEvent":
+			f.TitleChanged, f.TitleChangedAt = true, at
+		case "LabeledEvent", "UnlabeledEvent":
+			if n.Label == nil || n.Label.Name == nil {
+				return IssueFacts{}, oddFacts("a label event with no label")
+			}
+			label, factory := canonicalFactoryLabel(*n.Label.Name)
+			if !factory {
+				continue // not the factory's label: no event is taken
+			}
+			who, kind, err := n.Actor.who("the actor of a label event")
+			if err != nil {
+				return IssueFacts{}, err
+			}
+			f.LabelEvents = append(f.LabelEvents, LabelEvent{ID: *n.ID, Added: n.Typename == "LabeledEvent", Label: label, Actor: who, ActorKind: kind, At: at})
+		default:
+			return IssueFacts{}, oddFacts("a timeline item of a kind that was not asked for")
+		}
+	}
+	if err := is.TimelineItems.complete("the timeline items", len(is.TimelineItems.Nodes)); err != nil {
+		return IssueFacts{}, err
+	}
+	f.Complete = true
+	return f, nil
+}
+
+var errNotBuilt = errors.New("githost: not built")
+
+func (g *GitHub) User(ctx context.Context, login string) (Identity, AccountKind, error) {
+	_ = url.PathEscape
+	return Identity{}, 0, errNotBuilt
+}
+func (g *GitHub) CanPush(ctx context.Context) (bool, error)          { return false, errNotBuilt }
+func (g *GitHub) Visibility(ctx context.Context) (Visibility, error) { return 0, errNotBuilt }
+func (g *GitHub) BranchProtection(ctx context.Context) (ProtectionFacts, error) {
+	return ProtectionFacts{}, errNotBuilt
+}

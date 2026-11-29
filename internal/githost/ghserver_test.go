@@ -3,6 +3,7 @@ package githost
 import (
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -49,6 +50,23 @@ type ghServer struct {
 	// hidden lists comment ids the comment list leaves out.
 	hidden map[int64]bool
 
+	// kinds maps a login to its GraphQL type name. Default User.
+	kinds map[string]string
+	// gqlRequests holds the raw body of every GraphQL request.
+	gqlRequests []string
+	// gqlCap cuts every list of a GraphQL answer to this many items and says
+	// there is a next page. 0 means no cut.
+	gqlCap int
+	// repoVisibility and repoPush are what the repository read says.
+	repoVisibility string
+	repoPush       *bool
+	// protection is the body the protection read answers with, and
+	// protectionStatus its status (0 means 200).
+	protection       map[string]any
+	protectionStatus int
+	// users maps a login to its user record; a login not listed is 404.
+	users map[string]map[string]any
+
 	// Requests that used a token for something it must not do.
 	mergesByPropose int
 	requests        []string
@@ -70,6 +88,9 @@ type srvItem struct {
 	mergedBy     string
 	parent       int
 	headRepo     string
+	created      time.Time
+	lastEdited   string // "" = never edited
+	parentRepo   string // "" means the same repository
 }
 
 func loginFor(auth string) string {
@@ -83,7 +104,8 @@ func loginFor(auth string) string {
 }
 
 func newGHServer(t *testing.T, git gitFixture, clock *testClock, fx Fixture) *ghServer {
-	s := &ghServer{t: t, git: git, clock: clock, items: map[int]*srvItem{}, statuses: map[string]map[string]any{}, perms: map[string]string{}}
+	s := &ghServer{t: t, git: git, clock: clock, items: map[int]*srvItem{}, statuses: map[string]map[string]any{}, perms: map[string]string{},
+		kinds: map[string]string{}, users: map[string]map[string]any{}}
 	for k, v := range fx.Permissions {
 		s.perms[k] = v
 	}
@@ -123,8 +145,32 @@ func newGHServer(t *testing.T, git gitFixture, clock *testClock, fx Fixture) *gh
 		writeJSON(w, 200, map[string]any{"login": login, "id": srvUserID(login)})
 	})
 	h("GET "+R, func(w http.ResponseWriter, r *http.Request, _ string) {
-		writeJSON(w, 200, map[string]any{"default_branch": s.defaultName(), "full_name": "demo/demo"})
+		m := map[string]any{"default_branch": s.defaultName(), "full_name": "demo/demo"}
+		if s.repoVisibility != "" {
+			m["visibility"] = s.repoVisibility
+			m["private"] = s.repoVisibility != "public"
+		}
+		if s.repoPush != nil {
+			m["permissions"] = map[string]any{"admin": false, "maintain": false, "push": *s.repoPush, "triage": *s.repoPush, "pull": true}
+		}
+		writeJSON(w, 200, m)
 	})
+	h("GET /users/{user}", func(w http.ResponseWriter, r *http.Request, _ string) {
+		u, ok := s.users[r.PathValue("user")]
+		if !ok {
+			writeJSON(w, 404, map[string]any{"message": "Not Found"})
+			return
+		}
+		writeJSON(w, 200, u)
+	})
+	h("GET "+R+"/branches/{branch}/protection", func(w http.ResponseWriter, r *http.Request, _ string) {
+		if s.protectionStatus != 0 {
+			writeJSON(w, s.protectionStatus, map[string]any{"message": "Not Found"})
+			return
+		}
+		writeJSON(w, 200, s.protection)
+	})
+	h("POST /graphql", s.graphql)
 	h("GET "+R+"/branches/{branch}", func(w http.ResponseWriter, r *http.Request, _ string) {
 		sha := s.git.head(r.PathValue("branch"))
 		if sha == "" {
@@ -313,6 +359,11 @@ func (s *ghServer) defaultName() string {
 // repeat add (in any case) or a removal of a label that is not there does
 // nothing and records no event. An empty actor writes an event with no actor.
 func (s *ghServer) setLabel(it *srvItem, label, actor string, add bool) {
+	s.setLabelID(it, label, actor, srvUserID(actor), add)
+}
+
+// setLabelID is setLabel with the numeric id of the actor given.
+func (s *ghServer) setLabelID(it *srvItem, label, actor string, actorID int64, add bool) {
 	has := hasLabelFold(it.labels, label)
 	if has == add {
 		return
@@ -335,7 +386,7 @@ func (s *ghServer) setLabel(it *srvItem, label, actor string, add bool) {
 	}
 	var who any
 	if actor != "" {
-		who = map[string]any{"login": actor}
+		who = map[string]any{"login": actor, "id": actorID}
 	}
 	it.events = append(it.events, map[string]any{
 		"id": s.nextEvent, "event": kind, "actor": who, "label": map[string]any{"name": label},
@@ -353,7 +404,7 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 
 func (s *ghServer) newItem(title, body, login, assoc string) *srvItem {
 	s.next++
-	it := &srvItem{number: s.next, id: int64(1000 + s.next), title: title, body: body, state: "open", login: login, assoc: assoc}
+	it := &srvItem{number: s.next, id: int64(1000 + s.next), title: title, body: body, state: "open", login: login, assoc: assoc, created: s.clock.Now().UTC()}
 	s.items[it.number] = it
 	return it
 }
@@ -470,4 +521,112 @@ func srvUserID(login string) int64 {
 		n = (n*31 + int64(r)) % 1000000007
 	}
 	return n
+}
+
+// rename records a title change, as the host does: an event on the timeline.
+func (s *ghServer) rename(it *srvItem, title string) {
+	it.title = title
+	s.nextEvent++
+	it.events = append(it.events, map[string]any{
+		"id": s.nextEvent, "event": "renamed", "actor": map[string]any{"login": it.login, "id": srvUserID(it.login)},
+		"created_at": s.clock.Now().UTC().Format(time.RFC3339),
+	})
+}
+
+func (s *ghServer) gqlActor(who any) any {
+	m, ok := who.(map[string]any)
+	if !ok {
+		return nil
+	}
+	login, _ := m["login"].(string)
+	kind := s.kinds[login]
+	if kind == "" {
+		kind = "User"
+	}
+	return map[string]any{"__typename": kind, "login": login, "databaseId": m["id"]}
+}
+
+func (s *ghServer) gqlConn(nodes []any) map[string]any {
+	if nodes == nil {
+		nodes = []any{}
+	}
+	total := len(nodes)
+	next := false
+	if s.gqlCap > 0 && len(nodes) > s.gqlCap {
+		nodes, next = nodes[:s.gqlCap], true
+	}
+	return map[string]any{"totalCount": total, "pageInfo": map[string]any{"hasNextPage": next}, "nodes": nodes}
+}
+
+// graphql answers the one issue read of the factory with the shapes GitHub's
+// GraphQL API uses. Like the real one, it answers 200 with an errors list for
+// an issue that is not there.
+func (s *ghServer) graphql(w http.ResponseWriter, r *http.Request, _ string) {
+	raw, _ := io.ReadAll(r.Body)
+	s.gqlRequests = append(s.gqlRequests, string(raw))
+	var in struct {
+		Query     string `json:"query"`
+		Variables struct {
+			Owner  string `json:"owner"`
+			Name   string `json:"name"`
+			Number int    `json:"number"`
+		} `json:"variables"`
+	}
+	_ = json.Unmarshal(raw, &in)
+	it := s.items[in.Variables.Number]
+	if in.Variables.Owner != "demo" || in.Variables.Name != "demo" || it == nil || it.pr {
+		writeJSON(w, 200, map[string]any{
+			"data":   map[string]any{"repository": map[string]any{"nameWithOwner": "demo/demo", "issue": nil}},
+			"errors": []any{map[string]any{"type": "NOT_FOUND", "message": "Could not resolve to an Issue with the number " + strconv.Itoa(in.Variables.Number) + "."}},
+		})
+		return
+	}
+	var labels, timeline []any
+	for _, l := range it.labels {
+		labels = append(labels, map[string]any{"name": l})
+	}
+	for _, e := range it.events {
+		at := e["created_at"]
+		id := "EV_" + strconv.FormatInt(e["id"].(int64), 10)
+		switch e["event"] {
+		case "labeled", "unlabeled":
+			t := "LabeledEvent"
+			if e["event"] == "unlabeled" {
+				t = "UnlabeledEvent"
+			}
+			timeline = append(timeline, map[string]any{"__typename": t, "id": id, "createdAt": at, "actor": s.gqlActor(e["actor"]), "label": e["label"]})
+		case "renamed":
+			timeline = append(timeline, map[string]any{"__typename": "RenamedTitleEvent", "id": id, "createdAt": at})
+		}
+	}
+	var body any
+	if it.body != "" {
+		body = it.body
+	} else {
+		body = ""
+	}
+	var lastEdited any
+	if it.lastEdited != "" {
+		lastEdited = it.lastEdited
+	}
+	var parent any
+	if it.parent != 0 {
+		repo := it.parentRepo
+		if repo == "" {
+			repo = "demo/demo"
+		}
+		parent = map[string]any{"number": it.parent, "repository": map[string]any{"nameWithOwner": repo}}
+	}
+	state := "OPEN"
+	if it.state == "closed" {
+		state = "CLOSED"
+	}
+	issue := map[string]any{
+		"number": it.number, "state": state, "title": it.title, "body": body,
+		"createdAt": it.created.Format(time.RFC3339), "lastEditedAt": lastEdited,
+		"repository": map[string]any{"nameWithOwner": "demo/demo"},
+		"author":     s.gqlActor(map[string]any{"login": it.login, "id": srvUserID(it.login)}),
+		"labels":     s.gqlConn(labels), "timelineItems": s.gqlConn(timeline), "parent": parent,
+	}
+	writeJSON(w, 200, map[string]any{"data": map[string]any{"repository": map[string]any{"nameWithOwner": "demo/demo", "issue": issue}}})
 }

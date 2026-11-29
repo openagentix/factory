@@ -73,6 +73,34 @@ func newGitHubWorld(t *testing.T) *world {
 			srv.setLabel(srv.items[n], label, actor, false)
 			srv.mu.Unlock()
 		},
+		idOf: srvUserID,
+		labelAsID: func(n int, label string, who Identity, add bool) {
+			srv.mu.Lock()
+			srv.setLabelID(srv.items[n], label, who.Login, who.ID, add)
+			srv.mu.Unlock()
+		},
+		editBody: func(n int, body string) {
+			srv.mu.Lock()
+			srv.items[n].body, srv.items[n].lastEdited = body, clock.Now().UTC().Format(time.RFC3339)
+			srv.mu.Unlock()
+		},
+		renameTitle: func(n int, title string) { srv.mu.Lock(); srv.rename(srv.items[n], title); srv.mu.Unlock() },
+		setParentRef: func(n int, ref IssueRef) {
+			srv.mu.Lock()
+			defer srv.mu.Unlock()
+			srv.items[n].parent = ref.Number
+			if ref.SameRepository(Repo{"demo", "demo"}) {
+				srv.items[n].parentRepo = ""
+			} else {
+				srv.items[n].parentRepo = ref.Owner + "/" + ref.Name
+			}
+		},
+		setKind: func(login string, kind AccountKind) {
+			srv.mu.Lock()
+			srv.kinds[login] = map[AccountKind]string{AccountUser: "User", AccountBot: "Bot", AccountOrganization: "Organization"}[kind]
+			srv.mu.Unlock()
+		},
+		closeIssue: func(n int) { srv.mu.Lock(); srv.items[n].state = "closed"; srv.mu.Unlock() },
 		seedPR: func(author, head, base string) int {
 			srv.mu.Lock()
 			defer srv.mu.Unlock()
@@ -122,6 +150,8 @@ func newGitHubWorld(t *testing.T) *world {
 }
 
 func TestGitHubSuite(t *testing.T) { runSuite(t, newGitHubWorld) }
+
+func TestGitHubFacts(t *testing.T) { runFactsSuite(t, newGitHubWorld) }
 
 func testGH(t *testing.T, h http.HandlerFunc) (*GitHub, *httptest.Server) {
 	t.Helper()

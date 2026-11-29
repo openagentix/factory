@@ -194,6 +194,12 @@ var errOddAnswer = errors.New("githost: the host answered a read with a status o
 
 // doStatus is do that also returns the status code.
 func (g *GitHub) doStatus(ctx context.Context, token, method, target string, body, out any, limit int) (http.Header, int, int, error) {
+	return g.doStatusH(ctx, token, method, target, body, out, limit, nil)
+}
+
+// doStatusH is doStatus with extra request headers. The headers must never
+// hold a secret: the token goes only in the Authorization header.
+func (g *GitHub) doStatusH(ctx context.Context, token, method, target string, body, out any, limit int, extra map[string]string) (http.Header, int, int, error) {
 	var rd io.Reader
 	if body != nil {
 		b, err := json.Marshal(body)
@@ -212,6 +218,9 @@ func (g *GitHub) doStatus(ctx context.Context, token, method, target string, bod
 	req.Header.Set("User-Agent", "oxf-factory")
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")
+	}
+	for k, v := range extra {
+		req.Header.Set(k, v)
 	}
 	resp, err := g.hc.Do(req)
 	if err != nil {

@@ -156,7 +156,13 @@ func newGHServer(t *testing.T, git gitFixture, clock *testClock, fx Fixture) *gh
 		writeJSON(w, 200, m)
 	})
 	h("GET /users/{user}", func(w http.ResponseWriter, r *http.Request, _ string) {
-		u, ok := s.users[r.PathValue("user")]
+		var u map[string]any
+		ok := false
+		for k, v := range s.users { // the host finds logins in any ASCII letter case
+			if asciiEqualFold(k, r.PathValue("user")) {
+				u, ok = v, true
+			}
+		}
 		if !ok {
 			writeJSON(w, 404, map[string]any{"message": "Not Found"})
 			return
@@ -164,6 +170,10 @@ func newGHServer(t *testing.T, git gitFixture, clock *testClock, fx Fixture) *gh
 		writeJSON(w, 200, u)
 	})
 	h("GET "+R+"/branches/{branch}/protection", func(w http.ResponseWriter, r *http.Request, _ string) {
+		if s.protection == nil && s.protectionStatus == 0 {
+			writeJSON(w, 404, map[string]any{"message": "Branch not protected"})
+			return
+		}
 		if s.protectionStatus != 0 {
 			writeJSON(w, s.protectionStatus, map[string]any{"message": "Not Found"})
 			return

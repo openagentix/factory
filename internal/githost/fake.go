@@ -113,7 +113,7 @@ type fakeState struct {
 	pushKnown     bool // the host says whether the user may push
 	canPush       bool
 	protection    ProtectionFacts
-	protectionErr error // an error the protection read fails with
+	userNames     map[string]string // lowercase login -> the spelling the host keeps
 }
 
 // Fake is an in memory git host that follows the same rules as the real one,
@@ -221,6 +221,10 @@ func (s *fakeState) idFor(login string) int64 {
 	if !ok {
 		id = 9000 + int64(len(s.userIDs))
 		s.userIDs[k] = id
+		if s.userNames == nil {
+			s.userNames = map[string]string{}
+		}
+		s.userNames[k] = login
 	}
 	return id
 }
@@ -248,6 +252,7 @@ func (f *Fake) AsUser(login string, id int64) *Fake {
 	if f.userIDs == nil {
 		f.userIDs = map[string]int64{}
 	}
+	f.idFor(login)
 	f.userIDs[asciiLower(login)] = id
 	return &Fake{fakeState: f.fakeState, login: login}
 }

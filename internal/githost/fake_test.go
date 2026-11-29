@@ -28,6 +28,13 @@ func newFakeWorld(t *testing.T) *world {
 		setParentRef: f.SetParentRef,
 		closeIssue:   f.CloseIssue,
 		setKind:      f.SetUserKind,
+		addUser: func(id Identity, kind AccountKind) {
+			f.SetUserID(id.Login, id.ID)
+			f.SetUserKind(id.Login, kind)
+		},
+		setPush:       f.SetPushAccess,
+		setVisibility: f.SetVisibility,
+		setProtection: f.SetProtectionFacts,
 		seedPR: func(author, head, base string) int {
 			n, err := f.SeedPullRequest(author, head, base)
 			if err != nil {
@@ -57,3 +64,5 @@ func fakeCommits() (string, string) {
 func TestFakeSuite(t *testing.T) { runSuite(t, newFakeWorld) }
 
 func TestFakeFacts(t *testing.T) { runFactsSuite(t, newFakeWorld) }
+
+func TestFakeRepositoryFacts(t *testing.T) { runRepoFactsSuite(t, newFakeWorld) }

@@ -2,6 +2,7 @@ package githost
 
 import (
 	"context"
+	"errors"
 	"strconv"
 )
 
@@ -63,12 +64,51 @@ func (f *Fake) IssueFacts(_ context.Context, number int) (IssueFacts, error) {
 }
 
 func itoa(n int64) string { return strconv.FormatInt(n, 10) }
-func (f *Fake) User(ctx context.Context, login string) (Identity, AccountKind, error) {
-	return Identity{}, 0, errNotBuilt
+func (f *Fake) User(_ context.Context, login string) (Identity, AccountKind, error) {
+	if err := checkUserLogin(login); err != nil {
+		return Identity{}, 0, err
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	k := asciiLower(login)
+	_, seen := f.userIDs[k]
+	_, hasPerm := f.permissions[k]
+	if !seen && !hasPerm && !isFactoryLogin(login, f.factoryLogin) && !isFactoryLogin(login, f.acceptLogin) {
+		return Identity{}, 0, &APIError{Status: 404, Message: "Not Found"}
+	}
+	f.idFor(login) // makes sure the spelling is kept
+	// The host answers with its own spelling of the login.
+	return Identity{Login: f.userNames[k], ID: f.idFor(login)}, f.kindOf(login), nil
 }
 
-func (f *Fake) CanPush(ctx context.Context) (bool, error)          { return false, errNotBuilt }
-func (f *Fake) Visibility(ctx context.Context) (Visibility, error) { return 0, errNotBuilt }
-func (f *Fake) BranchProtection(ctx context.Context) (ProtectionFacts, error) {
-	return ProtectionFacts{}, errNotBuilt
+func (f *Fake) CanPush(context.Context) (bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if !f.pushKnown {
+		return false, errors.New("githost: the host did not say whether the token's user may push")
+	}
+	return f.canPush, nil
+}
+
+func (f *Fake) Visibility(context.Context) (Visibility, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.visibility == 0 {
+		return 0, errors.New("githost: the host did not say whether the repository is public")
+	}
+	return f.visibility, nil
+}
+
+func (f *Fake) BranchProtection(context.Context) (ProtectionFacts, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if fail, _ := f.takeFailure("BranchProtection"); fail {
+		return ProtectionFacts{}, errFakeFailure
+	}
+	if !f.protection.Readable {
+		return ProtectionFacts{}, nil
+	}
+	p := f.protection
+	p.Branch = f.defaultBranch
+	return p, nil
 }

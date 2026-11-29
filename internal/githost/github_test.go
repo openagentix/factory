@@ -100,6 +100,27 @@ func newGitHubWorld(t *testing.T) *world {
 			srv.kinds[login] = map[AccountKind]string{AccountUser: "User", AccountBot: "Bot", AccountOrganization: "Organization"}[kind]
 			srv.mu.Unlock()
 		},
+		addUser: func(id Identity, kind AccountKind) {
+			srv.mu.Lock()
+			srv.users[id.Login] = map[string]any{"login": id.Login, "id": id.ID,
+				"type": map[AccountKind]string{AccountUser: "User", AccountBot: "Bot", AccountOrganization: "Organization"}[kind]}
+			srv.mu.Unlock()
+		},
+		setPush: func(can bool) { srv.mu.Lock(); srv.repoPush = &can; srv.mu.Unlock() },
+		setVisibility: func(v Visibility) {
+			srv.mu.Lock()
+			srv.repoVisibility = v.String()
+			srv.mu.Unlock()
+		},
+		setProtection: func(p ProtectionFacts) {
+			srv.mu.Lock()
+			defer srv.mu.Unlock()
+			if !p.Readable {
+				srv.protectionStatus = 403
+				return
+			}
+			srv.protectionStatus, srv.protection = 0, protectionJSON(p)
+		},
 		closeIssue: func(n int) { srv.mu.Lock(); srv.items[n].state = "closed"; srv.mu.Unlock() },
 		seedPR: func(author, head, base string) int {
 			srv.mu.Lock()
@@ -152,6 +173,8 @@ func newGitHubWorld(t *testing.T) *world {
 func TestGitHubSuite(t *testing.T) { runSuite(t, newGitHubWorld) }
 
 func TestGitHubFacts(t *testing.T) { runFactsSuite(t, newGitHubWorld) }
+
+func TestGitHubRepositoryFacts(t *testing.T) { runRepoFactsSuite(t, newGitHubWorld) }
 
 func testGH(t *testing.T, h http.HandlerFunc) (*GitHub, *httptest.Server) {
 	t.Helper()

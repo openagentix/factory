@@ -64,3 +64,19 @@ func TestFakeOwnLabelCallsRecordTheFactoryID(t *testing.T) {
 		t.Fatalf("events = %+v", got.LabelEvents)
 	}
 }
+
+func TestFakeRepositoryFactsFailAndDefaultToUnknown(t *testing.T) {
+	ctx := context.Background()
+	f := NewFake(DemoFixture(), newTestClock().Now)
+	if p, err := f.BranchProtection(ctx); err != nil || p.Readable {
+		t.Fatalf("unset protection: %+v %v", p, err)
+	}
+	f.SetProtectionFacts(ProtectionFacts{Readable: true, ApprovalsRequired: 1})
+	f.FailNext("BranchProtection", false)
+	if p, err := f.BranchProtection(ctx); err == nil || p.Readable {
+		t.Fatalf("planned failure: %+v %v", p, err)
+	}
+	if p, err := f.BranchProtection(ctx); err != nil || !p.Readable || p.Branch != f.DefaultBranchName() {
+		t.Fatalf("after: %+v %v", p, err)
+	}
+}

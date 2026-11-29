@@ -63,6 +63,13 @@ type world struct {
 	setParentRef func(n int, ref IssueRef)
 	closeIssue   func(n int)
 	setKind      func(login string, kind AccountKind)
+	// addUser makes a user the host knows, with an id and a kind.
+	addUser func(id Identity, kind AccountKind)
+	// setPush, setVisibility and setProtection set what the repository reads say.
+	// An unreadable protection is ProtectionFacts{} (Readable false).
+	setPush       func(can bool)
+	setVisibility func(v Visibility)
+	setProtection func(p ProtectionFacts)
 	// seedPR opens a pull request as any user. The branches must exist.
 	seedPR func(author, head, base string) int
 	// repo is a local git repository with two unrelated commits, c1 and c2.

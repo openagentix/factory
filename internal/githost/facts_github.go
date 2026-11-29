@@ -343,14 +343,193 @@ func (g *GitHub) IssueFacts(ctx context.Context, number int) (IssueFacts, error)
 	return f, nil
 }
 
-var errNotBuilt = errors.New("githost: not built")
+// checkUserLogin allows only a login the host can have: 1 to 39 ASCII letters,
+// digits and "-", not starting or ending with "-" and with no "--", or such a
+// name with "[bot]" at the end. Nothing else is put in a request path.
+func checkUserLogin(login string) error {
+	base := strings.TrimSuffix(login, "[bot]")
+	if !loginRE.MatchString(login) || base == "" || strings.HasSuffix(base, "-") || strings.Contains(login, "--") {
+		return refuse("not a valid login")
+	}
+	return nil
+}
+
+func accountKindOf(typ string) (AccountKind, bool) {
+	switch typ {
+	case "User":
+		return AccountUser, true
+	case "Bot":
+		return AccountBot, true
+	case "Organization":
+		return AccountOrganization, true
+	}
+	return 0, false
+}
 
 func (g *GitHub) User(ctx context.Context, login string) (Identity, AccountKind, error) {
-	_ = url.PathEscape
-	return Identity{}, 0, errNotBuilt
+	if err := checkUserLogin(login); err != nil {
+		return Identity{}, 0, err
+	}
+	var u struct {
+		Login *string `json:"login"`
+		ID    *int64  `json:"id"`
+		Type  string  `json:"type"`
+	}
+	_, status, _, err := g.doStatus(ctx, g.propose, http.MethodGet, g.base.String()+"/users/"+url.PathEscape(login), nil, &u, maxBody)
+	if err != nil {
+		return Identity{}, 0, err
+	}
+	if status != http.StatusOK {
+		return Identity{}, 0, errOddAnswer
+	}
+	if u.Login == nil || u.ID == nil || *u.ID <= 0 {
+		return Identity{}, 0, errors.New("githost: the host did not give a login and a numeric id for the user")
+	}
+	// A renamed account is answered with a redirect to the new one. The login
+	// asked for is not the account that answered.
+	if !asciiEqualFold(*u.Login, login) {
+		return Identity{}, 0, errors.New("githost: the host answered for another login than the one asked")
+	}
+	kind, ok := accountKindOf(u.Type)
+	if !ok {
+		return Identity{}, 0, errors.New("githost: the host did not say what kind of account the user is")
+	}
+	return Identity{Login: *u.Login, ID: *u.ID}, kind, nil
 }
-func (g *GitHub) CanPush(ctx context.Context) (bool, error)          { return false, errNotBuilt }
-func (g *GitHub) Visibility(ctx context.Context) (Visibility, error) { return 0, errNotBuilt }
+
+// repoFacts is the repository read: the default branch, the full name, the
+// visibility and the token user's permissions.
+type repoFacts struct {
+	DefaultBranch string  `json:"default_branch"`
+	FullName      string  `json:"full_name"`
+	Visibility    *string `json:"visibility"`
+	Private       *bool   `json:"private"`
+	Permissions   *struct {
+		Push *bool `json:"push"`
+	} `json:"permissions"`
+}
+
+func (g *GitHub) readRepo(ctx context.Context) (repoFacts, error) {
+	var r repoFacts
+	_, status, _, err := g.doStatus(ctx, g.propose, http.MethodGet, g.base.String()+g.path(""), nil, &r, maxBody)
+	if err != nil {
+		return repoFacts{}, err
+	}
+	if status != http.StatusOK {
+		return repoFacts{}, errOddAnswer
+	}
+	if r.FullName == "" {
+		return repoFacts{}, errors.New("githost: the host did not name the repository")
+	}
+	if !g.sameRepo(r.FullName) {
+		return repoFacts{}, movedError("the repository answer", r.FullName)
+	}
+	return r, nil
+}
+
+func (g *GitHub) CanPush(ctx context.Context) (bool, error) {
+	r, err := g.readRepo(ctx)
+	if err != nil {
+		return false, err
+	}
+	if r.Permissions == nil || r.Permissions.Push == nil {
+		return false, errors.New("githost: the host did not say whether the token's user may push")
+	}
+	return *r.Permissions.Push, nil
+}
+
+func (g *GitHub) Visibility(ctx context.Context) (Visibility, error) {
+	r, err := g.readRepo(ctx)
+	if err != nil {
+		return 0, err
+	}
+	var v Visibility
+	if r.Visibility != nil {
+		switch asciiLower(*r.Visibility) {
+		case "public":
+			v = VisibilityPublic
+		case "private":
+			v = VisibilityPrivate
+		case "internal":
+			v = VisibilityInternal
+		default:
+			return 0, errors.New("githost: the host gave a visibility that is not known")
+		}
+	}
+	if r.Private != nil {
+		// The two must agree. "internal" is private as far as this flag goes.
+		if v != 0 && *r.Private == (v == VisibilityPublic) {
+			return 0, errors.New("githost: the visibility and the private flag of the repository do not agree")
+		}
+		if v == 0 {
+			v = VisibilityPublic
+			if *r.Private {
+				v = VisibilityPrivate
+			}
+		}
+	}
+	if v == 0 {
+		return 0, errors.New("githost: the host did not say whether the repository is public")
+	}
+	return v, nil
+}
+
 func (g *GitHub) BranchProtection(ctx context.Context) (ProtectionFacts, error) {
-	return ProtectionFacts{}, errNotBuilt
+	r, err := g.readRepo(ctx)
+	if err != nil {
+		return ProtectionFacts{}, err
+	}
+	if r.DefaultBranch == "" {
+		return ProtectionFacts{}, errors.New("githost: the host did not name the default branch")
+	}
+	if err := checkStagingPush(r.DefaultBranch); err != nil {
+		return ProtectionFacts{}, err
+	}
+	if err := checkBranchName(r.DefaultBranch); err != nil {
+		return ProtectionFacts{}, err
+	}
+	var b struct {
+		Reviews *struct {
+			Dismiss  *bool `json:"dismiss_stale_reviews"`
+			Count    *int  `json:"required_approving_review_count"`
+			LastPush *bool `json:"require_last_push_approval"`
+			Bypass   *struct {
+				Users []json.RawMessage `json:"users"`
+				Teams []json.RawMessage `json:"teams"`
+				Apps  []json.RawMessage `json:"apps"`
+			} `json:"bypass_pull_request_allowances"`
+		} `json:"required_pull_request_reviews"`
+		Admins *struct {
+			Enabled *bool `json:"enabled"`
+		} `json:"enforce_admins"`
+	}
+	_, status, _, err := g.doStatus(ctx, g.propose, http.MethodGet,
+		g.base.String()+g.path("/branches/"+url.PathEscape(r.DefaultBranch)+"/protection"), nil, &b, maxBody)
+	var ae *APIError
+	if errors.As(err, &ae) && (ae.Status == 403 || ae.Status == 404) {
+		return ProtectionFacts{}, nil // the token cannot read the rules: never "protected"
+	}
+	if err != nil {
+		return ProtectionFacts{}, err
+	}
+	if status != http.StatusOK {
+		return ProtectionFacts{}, errOddAnswer
+	}
+	if b.Admins == nil || b.Admins.Enabled == nil {
+		return ProtectionFacts{}, errors.New("githost: the protection answer does not say whether administrators are held to the rules")
+	}
+	p := ProtectionFacts{Readable: true, Branch: r.DefaultBranch, EnforceAdmins: *b.Admins.Enabled}
+	if rv := b.Reviews; rv != nil {
+		if rv.Count == nil || *rv.Count < 0 {
+			return ProtectionFacts{}, errors.New("githost: the protection answer does not say how many approvals are required")
+		}
+		p.ApprovalsRequired = *rv.Count
+		// A field the host leaves out reads as the strict value: false.
+		p.DismissStale = rv.Dismiss != nil && *rv.Dismiss
+		p.LastPushApproval = rv.LastPush != nil && *rv.LastPush
+		if rv.Bypass != nil {
+			p.ReviewBypass = len(rv.Bypass.Users)+len(rv.Bypass.Teams)+len(rv.Bypass.Apps) > 0
+		}
+	}
+	return p, nil
 }

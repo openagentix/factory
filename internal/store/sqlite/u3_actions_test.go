@@ -3,6 +3,7 @@ package sqlite
 import (
 	"context"
 	"errors"
+	"fmt"
 	"sync"
 	"testing"
 	"time"
@@ -14,6 +15,17 @@ func plan(key string, ticket int, kind string, removal int64) store.TicketAction
 	return store.TicketActionPlan{Key: key, Ticket: ticket, Kind: kind, Removal: removal}
 }
 
+// noteN notes n removals for a ticket, so the numbers 1 to n exist.
+func noteN(t *testing.T, s *Store, ticket, n int) {
+	t.Helper()
+	for i := 1; i <= n; i++ {
+		got, err := s.NoteRemoval(context.Background(), ticket, fmt.Sprintf("LUE_%d_%d", ticket, i), t0.Add(time.Duration(i)*time.Minute))
+		if err != nil || got != int64(i) {
+			t.Fatalf("NoteRemoval %d = %d, %v", i, got, err)
+		}
+	}
+}
+
 func TestTicketActionLifecycle(t *testing.T) {
 	ctx := context.Background()
 	s := openTemp(t)
@@ -22,6 +34,7 @@ func TestTicketActionLifecycle(t *testing.T) {
 	if _, err := s.GetTicketAction(ctx, "needs_human/5/9/x"); !errors.Is(err, store.ErrNotFound) {
 		t.Fatalf("missing: %v", err)
 	}
+	noteN(t, s, 5, 10)
 	p := plan("needs_human/5/9/attempts/comment", 5, store.ActionNeedsHumanComment, 9)
 	if err := s.PlanTicketAction(ctx, p); err != nil {
 		t.Fatal(err)
@@ -68,6 +81,8 @@ func TestTicketActionLifecycle(t *testing.T) {
 func TestTicketActionRefusals(t *testing.T) {
 	ctx := context.Background()
 	s := openTemp(t)
+	noteN(t, s, 5, 10)
+	noteN(t, s, 6, 1)
 	p := plan("k/1", 5, store.ActionPutBackComment, 9)
 	if err := s.PlanTicketAction(ctx, p); err != nil {
 		t.Fatal(err)
@@ -82,14 +97,18 @@ func TestTicketActionRefusals(t *testing.T) {
 		}
 	}
 	for name, o := range map[string]store.TicketActionPlan{
-		"no key":      plan("", 5, "put_back_comment", 0),
-		"key space":   plan("a b", 5, "put_back_comment", 0),
-		"long key":    plan(string(make([]byte, 201)), 5, "put_back_comment", 0),
-		"ticket 0":    plan("k/2", 0, "put_back_comment", 0),
-		"no kind":     plan("k/2", 5, "", 0),
-		"kind shape":  plan("k/2", 5, "Put Back", 0),
-		"long kind":   plan("k/2", 5, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", 0),
-		"removal < 0": plan("k/2", 5, "put_back_comment", -1),
+		"no key":                        plan("", 5, "put_back_comment", 0),
+		"key space":                     plan("a b", 5, "put_back_comment", 0),
+		"long key":                      plan(string(make([]byte, 201)), 5, "put_back_comment", 0),
+		"ticket 0":                      plan("k/2", 0, "put_back_comment", 0),
+		"no kind":                       plan("k/2", 5, "", 0),
+		"kind shape":                    plan("k/2", 5, "Put Back", 0),
+		"long kind":                     plan("k/2", 5, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", 0),
+		"removal < 0":                   plan("k/2", 5, "put_back_comment", -1),
+		"removal 0 for a put-back":      plan("k/2", 5, store.ActionPutBackComment, 0),
+		"removal 0 for an unknown kind": plan("k/2", 5, "something_else", 0),
+		"removal never noted":           plan("k/2", 5, store.ActionPutBackComment, 11),
+		"removal of another ticket":     plan("k/2", 6, store.ActionPutBackComment, 2),
 	} {
 		if err := s.PlanTicketAction(ctx, o); !errors.Is(err, store.ErrBadAction) {
 			t.Errorf("%s: %v, want ErrBadAction", name, err)
@@ -118,11 +137,13 @@ func TestTicketActionRefusals(t *testing.T) {
 func TestTicketActionListsAndLatestRemoval(t *testing.T) {
 	ctx := context.Background()
 	s := openTemp(t)
+	noteN(t, s, 5, 10)
+	noteN(t, s, 6, 50)
 	if l, err := s.ListTicketActions(ctx, 5); err != nil || l == nil || len(l) != 0 {
 		t.Errorf("empty list = %v, %v", l, err)
 	}
-	if n, err := s.LatestDoneRemoval(ctx, 5, store.ActionPutBackComment); err != nil || n != 0 {
-		t.Errorf("none = %d, %v", n, err)
+	if n, found, err := s.LatestDoneRemoval(ctx, 5, store.ActionPutBackComment); err != nil || n != 0 || found {
+		t.Errorf("none = %d, %v, %v", n, found, err)
 	}
 	for i, r := range []int64{4, 9, 7} {
 		k := "put_back/5/" + string(rune('a'+i))
@@ -137,14 +158,23 @@ func TestTicketActionListsAndLatestRemoval(t *testing.T) {
 	if err != nil || len(l) != 3 || l[0].Removal != 4 || l[1].Removal != 9 || l[2].Removal != 7 {
 		t.Errorf("list = %+v, %v", l, err)
 	}
-	if n, _ := s.LatestDoneRemoval(ctx, 5, store.ActionPutBackComment); n != 7 {
-		t.Errorf("latest done removal = %d, want 7 (9 is only planned)", n)
+	if n, found, _ := s.LatestDoneRemoval(ctx, 5, store.ActionPutBackComment); n != 7 || !found {
+		t.Errorf("latest done removal = %d, %v, want 7 (9 is only planned)", n, found)
 	}
-	if n, _ := s.LatestDoneRemoval(ctx, 5, store.ActionNeedsHumanComment); n != 0 {
-		t.Errorf("other kind = %d", n)
+	if n, found, _ := s.LatestDoneRemoval(ctx, 5, store.ActionNeedsHumanComment); n != 0 || found {
+		t.Errorf("other kind = %d, %v", n, found)
 	}
-	if _, err := s.ListTicketActions(ctx, 0); err == nil {
-		t.Error("ticket 0 accepted")
+	// A needs-human comment with no removal is not "a removal".
+	s.PlanTicketAction(ctx, plan("nh0", 5, store.ActionNeedsHumanComment, 0))
+	s.MarkTicketActionDone(ctx, "nh0", "55")
+	if n, found, _ := s.LatestDoneRemoval(ctx, 5, store.ActionNeedsHumanComment); n != 0 || found {
+		t.Errorf("a done action with no removal = %d, %v", n, found)
+	}
+	if done, _ := s.TicketActionDone(ctx, 5, store.ActionNeedsHumanComment, 0); !done {
+		t.Error("the needs-human comment with no removal reads as not done")
+	}
+	if _, err := s.ListTicketActions(ctx, 0); !errors.Is(err, store.ErrBadArgument) {
+		t.Errorf("ticket 0: %v, want ErrBadArgument", err)
 	}
 }
 

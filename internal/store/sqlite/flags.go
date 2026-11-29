@@ -7,20 +7,24 @@ import (
 	"fmt"
 	"time"
 
-	"github.com/openagentix/factory/internal/githost"
 	"github.com/openagentix/factory/internal/store"
 )
 
 // GetPaused returns the pause flag. An unset flag is (false, false, nil) and
-// the caller must hold: see store.Store.
+// the caller must hold: see store.Store. A value that is not 0 or 1, or a bad
+// time, is damage.
 func (s *Store) GetPaused(ctx context.Context) (bool, bool, error) {
 	var p int
-	err := s.db.QueryRowContext(ctx, "SELECT paused FROM pause_state WHERE id = 1").Scan(&p)
+	var at string
+	err := s.db.QueryRowContext(ctx, "SELECT paused, at FROM pause_state WHERE id = 1").Scan(&p, &at)
 	if errors.Is(err, sql.ErrNoRows) {
 		return false, false, nil
 	}
 	if err != nil {
 		return false, false, fmt.Errorf("store: read pause flag: %w", err)
+	}
+	if _, perr := time.Parse(timeFormat, at); (p != 0 && p != 1) || perr != nil {
+		return false, false, fmt.Errorf("%w: the pause flag does not read", store.ErrDamaged)
 	}
 	return p == 1, true, nil
 }
@@ -67,28 +71,27 @@ func (s *Store) PauseLog(ctx context.Context) ([]store.PauseChange, error) {
 			return nil, fmt.Errorf("store: pause log: %w", err)
 		}
 		t, err := time.Parse(timeFormat, at)
-		if err != nil {
-			return nil, fmt.Errorf("%w: pause log time", store.ErrDamaged)
+		if err != nil || (p != 0 && p != 1) {
+			return nil, fmt.Errorf("%w: a pause log line does not read", store.ErrDamaged)
 		}
 		out = append(out, store.PauseChange{Time: t, Paused: p == 1})
 	}
 	return out, rows.Err()
 }
 
-// checkLabelIDs requires exactly the fixed names, each with a distinct id.
+// checkLabelIDs checks the shape only: at least one name, valid names and
+// ids, and no id twice. The names come from the caller.
 func checkLabelIDs(ids map[string]string) error {
-	names := githost.FixedLabels()
-	if len(ids) != len(names) {
-		return fmt.Errorf("%w: need exactly the %d fixed label names", store.ErrBadLabelIDs, len(names))
+	if len(ids) == 0 {
+		return fmt.Errorf("%w: no labels", store.ErrBadLabelIDs)
 	}
 	seen := map[string]bool{}
-	for _, n := range names {
-		id, ok := ids[n]
+	for name, id := range ids {
 		switch {
-		case !ok:
-			return fmt.Errorf("%w: a fixed label name is missing", store.ErrBadLabelIDs)
+		case !validHostRef(name):
+			return fmt.Errorf("%w: a label name is not valid", store.ErrBadLabelIDs)
 		case !validHostRef(id):
-			return fmt.Errorf("%w: the id of %q is not a valid id", store.ErrBadLabelIDs, n)
+			return fmt.Errorf("%w: the id of %q is not a valid id", store.ErrBadLabelIDs, name)
 		case seen[id]:
 			return fmt.Errorf("%w: two labels have the same id", store.ErrBadLabelIDs)
 		}
@@ -175,8 +178,17 @@ func (s *Store) ReplaceFixedLabelIDs(ctx context.Context, ids map[string]string)
 	return s.writeLabelIDs(ctx, ids, true)
 }
 
-// GetFixedLabelIDs returns all the ids, or ErrNotFound.
-func (s *Store) GetFixedLabelIDs(ctx context.Context) (map[string]string, error) {
+// GetFixedLabelIDs returns all the stored ids. names are the ones the caller
+// expects.
+func (s *Store) GetFixedLabelIDs(ctx context.Context, names []string) (map[string]string, error) {
+	if len(names) == 0 {
+		return nil, fmt.Errorf("%w: give the label names to expect", store.ErrBadLabelIDs)
+	}
+	for _, n := range names {
+		if !validHostRef(n) {
+			return nil, fmt.Errorf("%w: an expected label name is not valid", store.ErrBadLabelIDs)
+		}
+	}
 	got, err := storedLabelIDs(ctx, s.db)
 	if err != nil {
 		return nil, err
@@ -185,7 +197,12 @@ func (s *Store) GetFixedLabelIDs(ctx context.Context) (map[string]string, error)
 		return nil, fmt.Errorf("%w: label ids", store.ErrNotFound)
 	}
 	if checkLabelIDs(got) != nil {
-		return nil, fmt.Errorf("%w: the stored label ids are not the full set", store.ErrDamaged)
+		return nil, fmt.Errorf("%w: the stored label ids do not read", store.ErrDamaged)
+	}
+	for _, n := range names {
+		if _, ok := got[n]; !ok {
+			return nil, fmt.Errorf("%w: %q", store.ErrLabelNamesMissing, n)
+		}
 	}
 	return got, nil
 }

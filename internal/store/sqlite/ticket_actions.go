@@ -24,6 +24,8 @@ func (s *Store) PlanTicketAction(ctx context.Context, p store.TicketActionPlan) 
 		return fmt.Errorf("%w: kind must be 1 to 40 lower case letters, digits or underscores", store.ErrBadAction)
 	case p.Removal < 0:
 		return fmt.Errorf("%w: removal must be 0 or more", store.ErrBadAction)
+	case p.Removal == 0 && store.KindNeedsRemoval(p.Kind):
+		return fmt.Errorf("%w: an action of kind %q is about a removal, so removal must be 1 or more", store.ErrBadAction, p.Kind)
 	}
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -41,6 +43,15 @@ func (s *Store) PlanTicketAction(ctx context.Context, p store.TicketActionPlan) 
 		return nil
 	case !errors.Is(err, sql.ErrNoRows):
 		return fmt.Errorf("store: plan action: %w", err)
+	}
+	if p.Removal > 0 {
+		noted, err := exists(ctx, tx, "SELECT 1 FROM removals WHERE ticket = ? AND seq = ?", p.Ticket, p.Removal)
+		if err != nil {
+			return fmt.Errorf("store: plan action: %w", err)
+		}
+		if !noted {
+			return fmt.Errorf("%w: the removal number was never noted for the ticket", store.ErrBadAction)
+		}
 	}
 	if _, err := tx.ExecContext(ctx,
 		"INSERT INTO ticket_actions (action, ticket, kind, removal, state, host_ref, created_at) VALUES (?, ?, ?, ?, 'planned', '', ?)",
@@ -155,16 +166,16 @@ func (s *Store) TicketActionDone(ctx context.Context, ticket int, kind string, r
 }
 
 // LatestDoneRemoval returns the highest removal among the done actions.
-func (s *Store) LatestDoneRemoval(ctx context.Context, ticket int, kind string) (int64, error) {
+func (s *Store) LatestDoneRemoval(ctx context.Context, ticket int, kind string) (int64, bool, error) {
 	if err := checkTicket(ticket); err != nil {
-		return 0, err
+		return 0, false, err
 	}
 	var n int64
 	err := s.db.QueryRowContext(ctx,
-		"SELECT COALESCE(MAX(removal), 0) FROM ticket_actions WHERE ticket = ? AND kind = ? AND state = 'done'",
+		"SELECT COALESCE(MAX(removal), 0) FROM ticket_actions WHERE ticket = ? AND kind = ? AND state = 'done' AND removal > 0",
 		ticket, kind).Scan(&n)
 	if err != nil {
-		return 0, fmt.Errorf("store: latest done removal: %w", err)
+		return 0, false, fmt.Errorf("store: latest done removal: %w", err)
 	}
-	return n, nil
+	return n, n > 0, nil
 }

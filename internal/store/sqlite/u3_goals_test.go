@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/openagentix/factory/internal/api"
 	"github.com/openagentix/factory/internal/store"
 )
 
@@ -25,16 +26,16 @@ func TestRecordGoalAndRead(t *testing.T) {
 		t.Fatalf("missing goal: %v, want ErrNotFound", err)
 	}
 	// Lines are kept exactly, in order, even when they look odd.
-	lines := []string{"  odd <b>text</b> ; DROP TABLE goals", "second", "third é"}
-	created, err := s.RecordGoal(ctx, goalOf(40, lines...))
-	if err != nil || !created {
-		t.Fatalf("RecordGoal = %v, %v", created, err)
+	lines := []string{"odd <b>text</b> ; DROP TABLE goals", "second", "third é"}
+	res, err := s.RecordGoal(ctx, goalOf(40, lines...))
+	if err != nil || res != (store.RecordResult{Created: true, Approved: true}) {
+		t.Fatalf("RecordGoal = %+v, %v", res, err)
 	}
 	got, err := s.GetGoal(ctx, 40)
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := store.Goal{Number: 40, Lines: lines, Approved: true, EventID: "LE_made_up_1", EventAt: evAt}
+	want := store.Goal{Number: 40, Lines: lines, Approved: true, EventID: "LE_made_up_1", EventAt: evAt, LatestEventID: "LE_made_up_1", LatestEventAt: evAt}
 	if !reflect.DeepEqual(got, want) {
 		t.Errorf("GetGoal = %+v, want %+v", got, want)
 	}
@@ -48,9 +49,15 @@ func TestRecordGoalSameLinesIsNoop(t *testing.T) {
 	}
 	again := goalOf(40, "a", "b")
 	again.EventID = "LE_made_up_2"
-	created, err := s.RecordGoal(ctx, again)
-	if err != nil || created {
-		t.Fatalf("same lines again = %v, %v; want false, nil", created, err)
+	res, err := s.RecordGoal(ctx, again)
+	if err != nil || res != (store.RecordResult{Created: false, Approved: true}) {
+		t.Fatalf("same lines again = %+v, %v; want not created, approved", res, err)
+	}
+	// After an un-approve the result says so: it is not "approved now".
+	s.UnapproveGoal(ctx, 40)
+	res, err = s.RecordGoal(ctx, again)
+	if err != nil || res != (store.RecordResult{Created: false, Approved: false}) {
+		t.Fatalf("same lines after un-approve = %+v, %v", res, err)
 	}
 	if g, _ := s.GetGoal(ctx, 40); g.EventID != "LE_made_up_1" {
 		t.Errorf("a no-op changed the event id: %q", g.EventID)
@@ -69,7 +76,7 @@ func TestRecordGoalOtherLinesIsRefusedAndNeverLeaksText(t *testing.T) {
 		"more":     {"a", "b", "c"},
 		"reorder":  {"b", "a"},
 		"case":     {"A", "b"},
-		"trailing": {"a", "b "},
+		"trailing": {"a", "b."},
 	} {
 		_, err := s.RecordGoal(ctx, goalOf(40, lines...))
 		if !errors.Is(err, store.ErrGoalConflict) {
@@ -87,7 +94,7 @@ func TestRecordGoalOtherLinesIsRefusedAndNeverLeaksText(t *testing.T) {
 func TestRecordGoalRefusesBadInput(t *testing.T) {
 	ctx := context.Background()
 	s := openTemp(t)
-	long := strings.Repeat("x", store.MaxGoalLineRune+1)
+	long := strings.Repeat("x", api.MaxGoalLineRune+1)
 	tests := map[string]store.Goal{
 		"number 0":       goalOf(0, "a"),
 		"no lines":       goalOf(40),
@@ -109,46 +116,166 @@ func TestRecordGoalRefusesBadInput(t *testing.T) {
 		}
 	}
 	// 200 runes is allowed, counted in runes.
-	if _, err := s.RecordGoal(ctx, goalOf(41, strings.Repeat("é", store.MaxGoalLineRune))); err != nil {
+	if _, err := s.RecordGoal(ctx, goalOf(41, strings.Repeat("é", api.MaxGoalLineRune))); err != nil {
 		t.Errorf("200 runes: %v", err)
 	}
 }
 
-func TestGoalApprovedFlagKeepsLines(t *testing.T) {
+func TestGoalUnapproveAndReapprove(t *testing.T) {
 	ctx := context.Background()
 	s := openTemp(t)
-	if err := s.SetGoalApproved(ctx, 40, false); !errors.Is(err, store.ErrNotFound) {
+	at2 := evAt.Add(time.Hour)
+	if err := s.UnapproveGoal(ctx, 40); !errors.Is(err, store.ErrNotFound) {
 		t.Fatalf("unknown goal: %v", err)
 	}
+	if err := s.ReapproveGoal(ctx, 40, []string{"a", "b"}, "LE_2", at2); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("reapprove unknown goal: %v", err)
+	}
 	s.RecordGoal(ctx, goalOf(40, "a", "b"))
-	if err := s.SetGoalApproved(ctx, 40, false); err != nil {
+	if err := s.UnapproveGoal(ctx, 40); err != nil {
 		t.Fatal(err)
 	}
 	g, _ := s.GetGoal(ctx, 40)
 	if g.Approved || !reflect.DeepEqual(g.Lines, []string{"a", "b"}) {
 		t.Errorf("after un-approve: %+v", g)
 	}
-	// The same lines again do not approve it: only SetGoalApproved does.
+	// Other lines are refused and the text is not in the error.
+	err := s.ReapproveGoal(ctx, 40, []string{"a", "SECRET-LINE"}, "LE_2", at2)
+	if !errors.Is(err, store.ErrGoalConflict) || strings.Contains(err.Error(), "SECRET-LINE") {
+		t.Errorf("other lines: %v", err)
+	}
+	if err := s.ReapproveGoal(ctx, 40, []string{"a"}, "LE_2", at2); !errors.Is(err, store.ErrGoalConflict) {
+		t.Errorf("fewer lines: %v", err)
+	}
+	if err := s.ReapproveGoal(ctx, 40, []string{"a", "b"}, "", at2); !errors.Is(err, store.ErrBadGoal) {
+		t.Errorf("no event: %v", err)
+	}
+	if err := s.ReapproveGoal(ctx, 40, []string{"a", "b"}, "LE_2", time.Time{}); !errors.Is(err, store.ErrBadGoal) {
+		t.Errorf("no time: %v", err)
+	}
+	if g, _ := s.GetGoal(ctx, 40); g.Approved {
+		t.Error("a refused call approved the goal")
+	}
+	// RecordGoal does not approve again, only ReapproveGoal does.
 	s.RecordGoal(ctx, goalOf(40, "a", "b"))
 	if g, _ := s.GetGoal(ctx, 40); g.Approved {
-		t.Error("RecordGoal with the same lines approved a goal again")
+		t.Error("RecordGoal approved a goal again")
 	}
-	if err := s.SetGoalApproved(ctx, 40, true); err != nil {
+	if err := s.ReapproveGoal(ctx, 40, []string{"a", "b"}, "LE_2", at2); err != nil {
 		t.Fatal(err)
 	}
-	if g, _ := s.GetGoal(ctx, 40); !g.Approved {
-		t.Error("not approved again")
+	g, _ = s.GetGoal(ctx, 40)
+	if !g.Approved || g.EventID != "LE_made_up_1" || !g.EventAt.Equal(evAt) || g.LatestEventID != "LE_2" || !g.LatestEventAt.Equal(at2) {
+		t.Errorf("after reapprove: %+v", g)
 	}
-	var n int
-	s.db.QueryRow("SELECT COUNT(*) FROM goal_log WHERE goal = 40").Scan(&n)
-	if n != 2 {
-		t.Errorf("goal log rows = %d, want 2", n)
+	// The same event again is a no-op, even after another un-approve.
+	s.UnapproveGoal(ctx, 40)
+	if err := s.ReapproveGoal(ctx, 40, []string{"a", "b"}, "LE_2", at2); err != nil {
+		t.Errorf("same event again: %v", err)
 	}
-	// Same state again: no log line.
-	s.SetGoalApproved(ctx, 40, true)
-	s.db.QueryRow("SELECT COUNT(*) FROM goal_log WHERE goal = 40").Scan(&n)
-	if n != 2 {
-		t.Errorf("goal log rows after no change = %d, want 2", n)
+	if g, _ := s.GetGoal(ctx, 40); g.Approved {
+		t.Error("a replayed event approved the goal again")
+	}
+	var logs, events int
+	s.db.QueryRow("SELECT COUNT(*) FROM goal_log WHERE goal = 40").Scan(&logs)
+	s.db.QueryRow("SELECT COUNT(*) FROM goal_events WHERE goal = 40").Scan(&events)
+	if logs != 3 || events != 2 {
+		t.Errorf("log rows = %d (want 3), event rows = %d (want 2)", logs, events)
+	}
+	// An event of another goal is refused.
+	s.RecordGoal(ctx, store.Goal{Number: 41, Lines: []string{"x"}, EventID: "LE_other", EventAt: evAt})
+	s.UnapproveGoal(ctx, 41)
+	if err := s.ReapproveGoal(ctx, 41, []string{"x"}, "LE_2", at2); !errors.Is(err, store.ErrGoalConflict) {
+		t.Errorf("event of another goal: %v", err)
+	}
+	if _, err := s.RecordGoal(ctx, store.Goal{Number: 42, Lines: []string{"x"}, EventID: "LE_2", EventAt: evAt}); !errors.Is(err, store.ErrGoalConflict) {
+		t.Errorf("record with an event of another goal: %v", err)
+	}
+}
+
+func TestOneEventIsNotBothApprovalAndRefusal(t *testing.T) {
+	ctx := context.Background()
+	s := openTemp(t)
+	s.RecordGoal(ctx, goalOf(40, "a"))
+	// An approving event cannot be recorded as a refusal.
+	_, err := s.RecordGoalRefusal(ctx, store.GoalRefusal{EventID: "LE_made_up_1", Goal: 40, Reason: store.RefusedUnreadable})
+	if !errors.Is(err, store.ErrGoalConflict) {
+		t.Errorf("refusal of an approving event: %v", err)
+	}
+	// A refusing event cannot approve: new goal, existing goal, and reapprove.
+	s.RecordGoalRefusal(ctx, store.GoalRefusal{EventID: "LE_r", Goal: 41, Reason: store.RefusedUnreadable})
+	if _, err := s.RecordGoal(ctx, store.Goal{Number: 41, Lines: []string{"a"}, EventID: "LE_r", EventAt: evAt}); !errors.Is(err, store.ErrGoalConflict) {
+		t.Errorf("approval by a refused event: %v", err)
+	}
+	if _, err := s.RecordGoal(ctx, store.Goal{Number: 40, Lines: []string{"a"}, EventID: "LE_r", EventAt: evAt}); !errors.Is(err, store.ErrGoalConflict) {
+		t.Errorf("no-op record by a refused event: %v", err)
+	}
+	s.UnapproveGoal(ctx, 40)
+	if err := s.ReapproveGoal(ctx, 40, []string{"a"}, "LE_r", evAt); !errors.Is(err, store.ErrGoalConflict) {
+		t.Errorf("reapprove by a refused event: %v", err)
+	}
+	if _, err := s.GetGoal(ctx, 41); !errors.Is(err, store.ErrNotFound) {
+		t.Errorf("a refused call stored goal 41: %v", err)
+	}
+}
+
+func TestGoalLinesWriteRuleIsStrictReadRuleIsNot(t *testing.T) {
+	ctx := context.Background()
+	s := openTemp(t)
+	if _, err := s.RecordGoal(ctx, goalOf(40, "ok")); err != nil {
+		t.Fatal(err)
+	}
+	s.UnapproveGoal(ctx, 40)
+	for name, l := range map[string]string{
+		"leading space": " a", "trailing space": "a ", "newline": "a\nb", "tab": "a\tb",
+		"zero width": "a\u200bb", "override": "a\u202eb", "comment": "a <!-- b",
+	} {
+		if _, err := s.RecordGoal(ctx, goalOf(41, l)); !errors.Is(err, store.ErrBadGoal) {
+			t.Errorf("%s: %v, want ErrBadGoal", name, err)
+		}
+		if err := s.ReapproveGoal(ctx, 40, []string{l}, "LE_x"+name, evAt); !errors.Is(err, store.ErrBadGoal) {
+			t.Errorf("reapprove %s: %v, want ErrBadGoal", name, err)
+		}
+	}
+	if _, err := s.GetGoal(ctx, 41); !errors.Is(err, store.ErrNotFound) {
+		t.Errorf("a bad line stored a goal: %v", err)
+	}
+	// A row stored with an older, looser rule still reads.
+	s.RecordGoal(ctx, store.Goal{Number: 50, Lines: []string{"fine"}, EventID: "LE_50", EventAt: evAt})
+	s.db.Exec("DROP TRIGGER goal_lines_no_update")
+	if _, err := s.db.Exec("UPDATE goal_lines SET text = ' loose line ' WHERE goal = 50"); err != nil {
+		t.Fatal(err)
+	}
+	if g, err := s.GetGoal(ctx, 50); err != nil || g.Lines[0] != " loose line " {
+		t.Errorf("a row with a loose line = %+v, %v", g, err)
+	}
+}
+
+func TestGoalLineCannotBeReplaced(t *testing.T) {
+	ctx := context.Background()
+	s := openTemp(t)
+	s.RecordGoal(ctx, goalOf(40, "a", "b"))
+	for _, q := range []string{
+		"INSERT OR REPLACE INTO goal_lines (goal, n, text) VALUES (40, 1, 'x')",
+		"INSERT INTO goal_lines (goal, n, text) VALUES (40, 1, 'x') ON CONFLICT (goal, n) DO UPDATE SET text = 'x'",
+		"REPLACE INTO goal_lines (goal, n, text) VALUES (40, 2, 'x')",
+	} {
+		if _, err := s.db.Exec(q); err == nil {
+			t.Errorf("%q was accepted", q)
+		}
+	}
+	if g, _ := s.GetGoal(ctx, 40); !reflect.DeepEqual(g.Lines, []string{"a", "b"}) {
+		t.Errorf("lines = %v", g.Lines)
+	}
+}
+
+func TestGoalApprovedValueDamaged(t *testing.T) {
+	ctx := context.Background()
+	s := openTemp(t)
+	s.RecordGoal(ctx, goalOf(40, "a"))
+	damage(t, s, "UPDATE goals SET approved = 7 WHERE goal = 40")
+	if g, err := s.GetGoal(ctx, 40); !errors.Is(err, store.ErrDamaged) || g.Number != 0 {
+		t.Errorf("approved = 7: %+v, %v; want ErrDamaged", g, err)
 	}
 }
 
@@ -303,7 +430,9 @@ func TestGoalsSurviveReopen(t *testing.T) {
 	s.RecordGoal(ctx, goalOf(40, "a", "b"))
 	s.SetGoalEcho(ctx, 40, 5)
 	s.RecordGoalRefusal(ctx, store.GoalRefusal{EventID: "LE_x", Goal: 40, Reason: store.RefusedChangedLines})
-	s.SetGoalApproved(ctx, 40, false)
+	s.UnapproveGoal(ctx, 40)
+	s.ReapproveGoal(ctx, 40, []string{"a", "b"}, "LE_2", evAt.Add(time.Hour))
+	s.UnapproveGoal(ctx, 40)
 	s.Close()
 	s, err = Open(ctx, path)
 	if err != nil {
@@ -311,7 +440,7 @@ func TestGoalsSurviveReopen(t *testing.T) {
 	}
 	defer s.Close()
 	g, err := s.GetGoal(ctx, 40)
-	want := store.Goal{Number: 40, Lines: []string{"a", "b"}, EventID: "LE_made_up_1", EventAt: evAt, EchoComment: 5}
+	want := store.Goal{Number: 40, Lines: []string{"a", "b"}, EventID: "LE_made_up_1", EventAt: evAt, LatestEventID: "LE_2", LatestEventAt: evAt.Add(time.Hour), EchoComment: 5}
 	if err != nil || !reflect.DeepEqual(g, want) {
 		t.Errorf("after reopen: %+v, %v", g, err)
 	}
@@ -330,11 +459,11 @@ func TestGoalConcurrentRecord(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			ok, err := s.RecordGoal(ctx, goalOf(40, "a", "b"))
+			res, err := s.RecordGoal(ctx, goalOf(40, "a", "b"))
 			if err != nil {
 				t.Error(err)
 			}
-			if ok {
+			if res.Created {
 				mu.Lock()
 				created++
 				mu.Unlock()

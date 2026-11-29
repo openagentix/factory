@@ -4,17 +4,103 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 	"reflect"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/openagentix/factory/internal/api"
-	"github.com/openagentix/factory/internal/githost"
 	"github.com/openagentix/factory/internal/store"
 )
 
-// --- count resets by removal ----------------------------------------------
+// --- removals and count resets ----------------------------------------------
+
+func TestNoteRemoval(t *testing.T) {
+	ctx := context.Background()
+	s := openTemp(t)
+	if n, err := s.LatestRemoval(ctx, 3); err != nil || n != 0 {
+		t.Fatalf("latest before = %d, %v", n, err)
+	}
+	if _, err := s.GetRemoval(ctx, 3, 1); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("missing removal: %v", err)
+	}
+	// Opaque ids with no order: the numbers follow the order of the calls.
+	a, _ := s.NoteRemoval(ctx, 3, "LUE_zzz", t0)
+	b, _ := s.NoteRemoval(ctx, 3, "LUE_aaa", t0.Add(time.Minute))
+	if a != 1 || b != 2 {
+		t.Errorf("numbers = %d, %d; want 1, 2", a, b)
+	}
+	if again, err := s.NoteRemoval(ctx, 3, "LUE_zzz", t0.Add(time.Hour)); err != nil || again != 1 {
+		t.Errorf("same event again = %d, %v; want 1", again, err)
+	}
+	if other, _ := s.NoteRemoval(ctx, 4, "LUE_other", t0); other != 1 {
+		t.Errorf("another ticket starts at 1, got %d", other)
+	}
+	if n, _ := s.LatestRemoval(ctx, 3); n != 2 {
+		t.Errorf("latest = %d, want 2", n)
+	}
+	got, err := s.GetRemoval(ctx, 3, 1)
+	if err != nil || got != (store.Removal{Ticket: 3, Seq: 1, EventID: "LUE_zzz", At: t0}) {
+		t.Errorf("GetRemoval = %+v, %v", got, err)
+	}
+	if _, err := s.GetRemoval(ctx, 4, 2); !errors.Is(err, store.ErrNotFound) {
+		t.Errorf("number of another ticket: %v", err)
+	}
+	if _, err := s.NoteRemoval(ctx, 5, "LUE_zzz", t0); !errors.Is(err, store.ErrRemovalConflict) {
+		t.Errorf("event of another ticket: %v, want ErrRemovalConflict", err)
+	}
+	if n, _ := s.LatestRemoval(ctx, 5); n != 0 {
+		t.Errorf("a refused call gave a number: %d", n)
+	}
+	for name, f := range map[string]func() error{
+		"ticket 0":   func() error { _, e := s.NoteRemoval(ctx, 0, "LUE_1", t0); return e },
+		"empty":      func() error { _, e := s.NoteRemoval(ctx, 3, "", t0); return e },
+		"space":      func() error { _, e := s.NoteRemoval(ctx, 3, "a b", t0); return e },
+		"zero time":  func() error { _, e := s.NoteRemoval(ctx, 3, "LUE_9", time.Time{}); return e },
+		"seq 0":      func() error { _, e := s.GetRemoval(ctx, 3, 0); return e },
+		"latest t 0": func() error { _, e := s.LatestRemoval(ctx, 0); return e },
+	} {
+		if err := f(); !errors.Is(err, store.ErrBadRemoval) && !errors.Is(err, store.ErrBadArgument) {
+			t.Errorf("%s: %v, want a typed bad-argument error", name, err)
+		}
+	}
+}
+
+func TestNoteRemovalConcurrent(t *testing.T) {
+	ctx := context.Background()
+	s := openTemp(t)
+	var wg sync.WaitGroup
+	var mu sync.Mutex
+	seen := map[int64]int{}
+	for i := 0; i < 12; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			// Four events, each noted three times at once.
+			seq, err := s.NoteRemoval(ctx, 3, fmt.Sprintf("LUE_%d", i%4), t0)
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			mu.Lock()
+			seen[seq]++
+			mu.Unlock()
+		}()
+	}
+	wg.Wait()
+	if len(seen) != 4 {
+		t.Errorf("numbers = %v, want 4 distinct", seen)
+	}
+	for seq := range seen {
+		if seq < 1 || seq > 4 {
+			t.Errorf("number %d is not in 1..4", seq)
+		}
+	}
+	if n, _ := s.LatestRemoval(ctx, 3); n != 4 {
+		t.Errorf("latest = %d", n)
+	}
+}
 
 func TestResetCountsForRecordsRemoval(t *testing.T) {
 	ctx := context.Background()
@@ -22,24 +108,36 @@ func TestResetCountsForRecordsRemoval(t *testing.T) {
 	endRun(t, s, "a", 3, api.TaskImplement, api.EndCutOff)
 	endRun(t, s, "b", 3, api.TaskImplement, api.EndClaimLost)
 	endRun(t, s, "c", 3, api.TaskImplement, "check_failed")
+	noteN(t, s, 3, 8)
+	noteN(t, s, 4, 1)
 	if n, err := s.CountsResetFor(ctx, 3); err != nil || n != 0 {
 		t.Fatalf("before = %d, %v", n, err)
 	}
 	for _, bad := range []int64{0, -4} {
-		if _, err := s.ResetCountsFor(ctx, 3, bad); err == nil {
-			t.Errorf("removal %d accepted", bad)
+		if _, err := s.ResetCountsFor(ctx, 3, bad); !errors.Is(err, store.ErrBadRemoval) {
+			t.Errorf("number %d: %v, want ErrBadRemoval", bad, err)
 		}
 	}
-	if _, err := s.ResetCountsFor(ctx, 0, 5); err == nil {
-		t.Error("ticket 0 accepted")
+	if _, err := s.ResetCountsFor(ctx, 0, 5); !errors.Is(err, store.ErrBadArgument) {
+		t.Errorf("ticket 0: %v", err)
+	}
+	// A number that was never noted, for this ticket, is refused.
+	if _, err := s.ResetCountsFor(ctx, 3, 9); !errors.Is(err, store.ErrUnknownRemoval) {
+		t.Errorf("never noted: %v, want ErrUnknownRemoval", err)
+	}
+	if _, err := s.ResetCountsFor(ctx, 4, 2); !errors.Is(err, store.ErrUnknownRemoval) {
+		t.Errorf("noted for another ticket: %v, want ErrUnknownRemoval", err)
+	}
+	if c, _, _ := s.CountCutOffs(ctx, 3); c != 1 {
+		t.Fatalf("a refused call reset the counts: %d", c)
 	}
 	attempts, _, _ := s.CountAttempts(ctx, 3)
-	n, err := s.ResetCountsFor(ctx, 3, 50)
-	if err != nil || n != 2 {
-		t.Fatalf("ResetCountsFor = %d, %v; want 2", n, err)
+	res, err := s.ResetCountsFor(ctx, 3, 5)
+	if err != nil || res != (store.ResetResult{Outcome: store.ResetNow, Runs: 2}) {
+		t.Fatalf("ResetCountsFor = %+v, %v; want now, 2", res, err)
 	}
-	if got, _ := s.CountsResetFor(ctx, 3); got != 50 {
-		t.Errorf("CountsResetFor = %d, want 50", got)
+	if got, _ := s.CountsResetFor(ctx, 3); got != 5 {
+		t.Errorf("CountsResetFor = %d, want 5", got)
 	}
 	if c, d, _ := s.CountCutOffs(ctx, 3); c != 0 || len(d) != 0 {
 		t.Errorf("cut-offs = %d, %v", c, d)
@@ -50,13 +148,14 @@ func TestResetCountsForRecordsRemoval(t *testing.T) {
 	if got, _ := s.CountsResetFor(ctx, 4); got != 0 {
 		t.Errorf("other ticket = %d", got)
 	}
-	// New cut-off, then the same and an older removal change nothing.
+	// New cut-off, then the same and an older number change nothing, and say so.
 	endRun(t, s, "d", 3, api.TaskImplement, api.EndCutOff)
 	var logs int
 	s.db.QueryRow("SELECT COUNT(*) FROM count_resets WHERE ticket = 3").Scan(&logs)
-	for _, id := range []int64{50, 49, 1} {
-		if n, err := s.ResetCountsFor(ctx, 3, id); err != nil || n != 0 {
-			t.Errorf("removal %d again = %d, %v; want 0, nil", id, n, err)
+	for _, id := range []int64{5, 4, 1} {
+		res, err := s.ResetCountsFor(ctx, 3, id)
+		if err != nil || res != (store.ResetResult{Outcome: store.ResetAlready}) {
+			t.Errorf("number %d again = %+v, %v; want already", id, res, err)
 		}
 	}
 	if c, _, _ := s.CountCutOffs(ctx, 3); c != 1 {
@@ -68,14 +167,14 @@ func TestResetCountsForRecordsRemoval(t *testing.T) {
 		t.Errorf("log lines %d -> %d", logs, logs2)
 	}
 	// A newer removal resets again. One with nothing to reset is recorded.
-	if n, _ := s.ResetCountsFor(ctx, 3, 60); n != 1 {
-		t.Errorf("newer removal reset %d, want 1", n)
+	if res, _ := s.ResetCountsFor(ctx, 3, 6); res.Outcome != store.ResetNow || res.Runs != 1 {
+		t.Errorf("newer removal = %+v, want now, 1", res)
 	}
-	if n, err := s.ResetCountsFor(ctx, 3, 70); err != nil || n != 0 {
-		t.Errorf("empty reset = %d, %v", n, err)
+	if res, err := s.ResetCountsFor(ctx, 3, 8); err != nil || res != (store.ResetResult{Outcome: store.ResetNow}) {
+		t.Errorf("empty reset = %+v, %v", res, err)
 	}
-	if got, _ := s.CountsResetFor(ctx, 3); got != 70 {
-		t.Errorf("CountsResetFor = %d, want 70", got)
+	if got, _ := s.CountsResetFor(ctx, 3); got != 8 {
+		t.Errorf("CountsResetFor = %d, want 8", got)
 	}
 }
 
@@ -83,14 +182,15 @@ func TestResetCountsKeepsWorkingAndHasNoRemoval(t *testing.T) {
 	ctx := context.Background()
 	s := openTemp(t)
 	endRun(t, s, "a", 3, api.TaskImplement, api.EndCutOff)
+	noteN(t, s, 3, 5)
 	if n, err := s.ResetCounts(ctx, 3); err != nil || n != 1 {
 		t.Fatalf("ResetCounts = %d, %v", n, err)
 	}
 	if got, _ := s.CountsResetFor(ctx, 3); got != 0 {
 		t.Errorf("CountsResetFor after ResetCounts = %d, want 0", got)
 	}
-	if n, err := s.ResetCountsFor(ctx, 3, 5); err != nil || n != 0 {
-		t.Errorf("= %d, %v", n, err)
+	if res, err := s.ResetCountsFor(ctx, 3, 5); err != nil || res.Outcome != store.ResetNow {
+		t.Errorf("= %+v, %v", res, err)
 	}
 	if got, _ := s.CountsResetFor(ctx, 3); got != 5 {
 		t.Errorf("= %d, want 5", got)
@@ -101,7 +201,8 @@ func TestResetLedgerRuleStillHolds(t *testing.T) {
 	ctx := context.Background()
 	s := openTemp(t)
 	endRun(t, s, "a", 3, api.TaskImplement, api.EndCutOff)
-	if _, err := s.ResetCountsFor(ctx, 3, 5); err != nil {
+	noteN(t, s, 3, 1)
+	if _, err := s.ResetCountsFor(ctx, 3, 1); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := s.GetRun(ctx, "a"); err != nil {
@@ -119,19 +220,20 @@ func TestResetCountsForConcurrent(t *testing.T) {
 	ctx := context.Background()
 	s := openTemp(t)
 	endRun(t, s, "a", 3, api.TaskImplement, api.EndCutOff)
+	noteN(t, s, 3, 8)
 	var wg sync.WaitGroup
 	for i := int64(1); i <= 8; i++ {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			if _, err := s.ResetCountsFor(ctx, 3, i*10); err != nil {
+			if _, err := s.ResetCountsFor(ctx, 3, i); err != nil {
 				t.Error(err)
 			}
 		}()
 	}
 	wg.Wait()
-	if got, _ := s.CountsResetFor(ctx, 3); got != 80 {
-		t.Errorf("CountsResetFor = %d, want 80", got)
+	if got, _ := s.CountsResetFor(ctx, 3); got != 8 {
+		t.Errorf("CountsResetFor = %d, want 8", got)
 	}
 }
 
@@ -189,8 +291,9 @@ func TestOldDatabaseMigratesToLatest(t *testing.T) {
 		t.Errorf("CountsResetFor = %d, %v; want 0", got, err)
 	}
 	endRun(t, s, "new", 3, api.TaskImplement, api.EndCutOff)
-	if n, err := s.ResetCountsFor(ctx, 3, 9); err != nil || n != 1 {
-		t.Errorf("ResetCountsFor = %d, %v", n, err)
+	noteN(t, s, 3, 1)
+	if res, err := s.ResetCountsFor(ctx, 3, 1); err != nil || res.Runs != 1 {
+		t.Errorf("ResetCountsFor = %+v, %v", res, err)
 	}
 	if _, err := s.RecordGoal(ctx, goalOf(40, "a")); err != nil {
 		t.Errorf("new tables missing: %v", err)
@@ -314,34 +417,101 @@ func TestCountStartedSince(t *testing.T) {
 	}
 }
 
-func TestCountStartedSinceNamesDamagedRows(t *testing.T) {
+func TestCountStartedSinceNeverReadsLow(t *testing.T) {
 	ctx := context.Background()
 	s := openTemp(t)
-	h := t0.Add(10 * time.Minute)
-	startedRun(t, s, "good", api.TaskImplement, 1, &h)
-	startedRun(t, s, "bad", api.TaskImplement, 2, &h)
-	if _, err := s.db.Exec("UPDATE runs SET body = 'not json' WHERE id = 'bad'"); err != nil {
-		t.Fatal(err)
+	// A working run with no host time counts, whatever its local time.
+	startedRun(t, s, "nohost", api.TaskImplement, 1, nil)
+	far := t0.Add(1000 * time.Hour)
+	n, d, err := s.CountStartedSince(ctx, api.TaskImplement, far)
+	if err != nil || n != 1 || len(d) != 0 {
+		t.Errorf("working run without host time = %d, %v, %v; want 1", n, d, err)
 	}
-	n, d, err := s.CountStartedSince(ctx, api.TaskImplement, t0)
-	if err != nil || n != 2 || !reflect.DeepEqual(d, []string{"bad"}) {
-		t.Errorf("= %d, %v, %v; want 2 and bad named (counted by its column)", n, d, err)
+	// A queued run never started: not counted.
+	s.CreateRun(ctx, newRun("q", 2))
+	if n, _, _ := s.CountStartedSince(ctx, api.TaskImplement, far); n != 1 {
+		t.Errorf("a queued run was counted: %d", n)
 	}
-	// A damaged row that was ended is counted and no longer named.
+	// A damaged row with a start column, the machine clock far behind the
+	// host cut-off: counted and named.
+	startedRun(t, s, "bad", api.TaskImplement, 3, &t0)
+	s.db.Exec("UPDATE runs SET body = 'not json' WHERE id = 'bad'")
+	n, d, _ = s.CountStartedSince(ctx, api.TaskImplement, far)
+	if n != 2 || !reflect.DeepEqual(d, []string{"bad"}) {
+		t.Errorf("damaged row = %d, %v; want 2 and bad named", n, d)
+	}
+	// A damaged row with a work phase and no start column.
+	startedRun(t, s, "bad2", api.TaskImplement, 4, &t0)
+	s.db.Exec("UPDATE runs SET body = 'not json', started_at = NULL WHERE id = 'bad2'")
+	n, d, _ = s.CountStartedSince(ctx, api.TaskImplement, far)
+	if n != 3 || !reflect.DeepEqual(d, []string{"bad", "bad2"}) {
+		t.Errorf("damaged work row = %d, %v; want 3", n, d)
+	}
+	// Ended by EndDamaged after it started: counted, no longer named.
 	if err := s.EndDamaged(ctx, "bad"); err != nil {
 		t.Fatal(err)
 	}
-	n, d, _ = s.CountStartedSince(ctx, api.TaskImplement, t0)
-	if n != 2 || len(d) != 0 {
-		t.Errorf("after EndDamaged = %d, %v", n, d)
+	n, d, _ = s.CountStartedSince(ctx, api.TaskImplement, far)
+	if n != 3 || !reflect.DeepEqual(d, []string{"bad2"}) {
+		t.Errorf("after EndDamaged = %d, %v; want 3, bad2 only", n, d)
+	}
+	// A damaged row that never started is not counted, but is still named.
+	s.CreateRun(ctx, newRun("badq", 5))
+	s.db.Exec("UPDATE runs SET body = 'not json' WHERE id = 'badq'")
+	n, d, _ = s.CountStartedSince(ctx, api.TaskImplement, far)
+	if n != 3 || !reflect.DeepEqual(d, []string{"bad2", "badq"}) {
+		t.Errorf("damaged queued row = %d, %v", n, d)
+	}
+}
+
+// damage runs statements with the check constraints off, on one connection,
+// the way a hand edit of the database file can.
+func damage(t *testing.T, s *Store, stmts ...string) {
+	t.Helper()
+	ctx := context.Background()
+	c, err := s.db.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	if _, err := c.ExecContext(ctx, "PRAGMA ignore_check_constraints = ON"); err != nil {
+		t.Fatal(err)
+	}
+	for _, q := range stmts {
+		if _, err := c.ExecContext(ctx, q); err != nil {
+			t.Fatalf("%s: %v", q, err)
+		}
+	}
+}
+
+func TestPauseValueDamaged(t *testing.T) {
+	ctx := context.Background()
+	s := openTemp(t)
+	s.SetPaused(ctx, true)
+	damage(t, s, "UPDATE pause_state SET paused = 7")
+	if p, set, err := s.GetPaused(ctx); !errors.Is(err, store.ErrDamaged) || p || set {
+		t.Errorf("paused = 7: %v, %v, %v; want ErrDamaged", p, set, err)
+	}
+	damage(t, s, "UPDATE pause_state SET paused = 1, at = 'yesterday'")
+	if _, _, err := s.GetPaused(ctx); !errors.Is(err, store.ErrDamaged) {
+		t.Errorf("bad time: %v, want ErrDamaged", err)
+	}
+	damage(t, s, "UPDATE pause_state SET at = '"+formatTime(t0)+"'", "INSERT INTO pause_log (paused, at) VALUES (5, '"+formatTime(t0)+"')")
+	if l, err := s.PauseLog(ctx); !errors.Is(err, store.ErrDamaged) || l != nil {
+		t.Errorf("log with paused = 5: %v, %v; want nil, ErrDamaged", l, err)
+	}
+	if _, _, err := s.GetPaused(ctx); err != nil {
+		t.Errorf("a good flag read: %v", err)
 	}
 }
 
 // --- fixed label ids -------------------------------------------------------------
 
+var labelNames = []string{"factory:goal", "factory:planned", "factory:ready", "factory:claimed", "factory:agent", "factory:approved", "factory:needs-human"}
+
 func labelMap(prefix string) map[string]string {
 	m := map[string]string{}
-	for i, name := range githost.FixedLabels() {
+	for i, name := range labelNames {
 		m[name] = prefix + string(rune('a'+i))
 	}
 	return m
@@ -350,14 +520,14 @@ func labelMap(prefix string) map[string]string {
 func TestFixedLabelIDs(t *testing.T) {
 	ctx := context.Background()
 	s := openTemp(t)
-	if m, err := s.GetFixedLabelIDs(ctx); !errors.Is(err, store.ErrNotFound) || m != nil {
+	if m, err := s.GetFixedLabelIDs(ctx, labelNames); !errors.Is(err, store.ErrNotFound) || m != nil {
 		t.Fatalf("unset = %v, %v; want nil, ErrNotFound", m, err)
 	}
 	ids := labelMap("LA_")
 	if err := s.SetFixedLabelIDs(ctx, ids); err != nil {
 		t.Fatal(err)
 	}
-	if got, err := s.GetFixedLabelIDs(ctx); err != nil || !reflect.DeepEqual(got, ids) {
+	if got, err := s.GetFixedLabelIDs(ctx, labelNames); err != nil || !reflect.DeepEqual(got, ids) {
 		t.Errorf("get = %v, %v", got, err)
 	}
 	if err := s.SetFixedLabelIDs(ctx, labelMap("LA_")); err != nil {
@@ -366,19 +536,18 @@ func TestFixedLabelIDs(t *testing.T) {
 	if err := s.SetFixedLabelIDs(ctx, labelMap("LB_")); !errors.Is(err, store.ErrLabelIDsConflict) {
 		t.Errorf("other ids: %v, want ErrLabelIDsConflict", err)
 	}
-	if got, _ := s.GetFixedLabelIDs(ctx); !reflect.DeepEqual(got, ids) {
+	if got, _ := s.GetFixedLabelIDs(ctx, labelNames); !reflect.DeepEqual(got, ids) {
 		t.Errorf("a refused write changed the ids: %v", got)
 	}
-	// The result is a copy.
-	got, _ := s.GetFixedLabelIDs(ctx)
+	got, _ := s.GetFixedLabelIDs(ctx, labelNames)
 	got["x"] = "y"
-	if again, _ := s.GetFixedLabelIDs(ctx); len(again) != len(ids) {
+	if again, _ := s.GetFixedLabelIDs(ctx, labelNames); len(again) != len(ids) {
 		t.Error("the returned map is shared")
 	}
 	if err := s.ReplaceFixedLabelIDs(ctx, labelMap("LB_")); err != nil {
 		t.Fatal(err)
 	}
-	if got, _ := s.GetFixedLabelIDs(ctx); !reflect.DeepEqual(got, labelMap("LB_")) {
+	if got, _ := s.GetFixedLabelIDs(ctx, labelNames); !reflect.DeepEqual(got, labelMap("LB_")) {
 		t.Errorf("after replace: %v", got)
 	}
 	var logs int
@@ -388,25 +557,53 @@ func TestFixedLabelIDs(t *testing.T) {
 	}
 }
 
+func TestFixedLabelIDsNamesComeFromTheCaller(t *testing.T) {
+	ctx := context.Background()
+	s := openTemp(t)
+	// An old set with fewer names: a later version expects one more.
+	old := labelMap("LA_")
+	delete(old, "factory:needs-human")
+	if err := s.SetFixedLabelIDs(ctx, old); err != nil {
+		t.Fatalf("a map of other names: %v", err)
+	}
+	if m, err := s.GetFixedLabelIDs(ctx, labelNames); !errors.Is(err, store.ErrLabelNamesMissing) || m != nil || errors.Is(err, store.ErrDamaged) {
+		t.Errorf("missing name = %v, %v; want nil, ErrLabelNamesMissing and not damage", m, err)
+	}
+	// Extra stored names are returned.
+	if m, err := s.GetFixedLabelIDs(ctx, labelNames[:2]); err != nil || len(m) != len(old) {
+		t.Errorf("fewer expected names = %v, %v; want all %d stored", m, err, len(old))
+	}
+	if _, err := s.GetFixedLabelIDs(ctx, nil); !errors.Is(err, store.ErrBadLabelIDs) {
+		t.Errorf("no expected names: %v", err)
+	}
+	if _, err := s.GetFixedLabelIDs(ctx, []string{""}); !errors.Is(err, store.ErrBadLabelIDs) {
+		t.Errorf("empty expected name: %v", err)
+	}
+	// The grown set replaces the old one on purpose.
+	if err := s.ReplaceFixedLabelIDs(ctx, labelMap("LA_")); err != nil {
+		t.Fatal(err)
+	}
+	if m, err := s.GetFixedLabelIDs(ctx, labelNames); err != nil || len(m) != len(labelNames) {
+		t.Errorf("after growing = %v, %v", m, err)
+	}
+}
+
 func TestFixedLabelIDsRefuseBadMaps(t *testing.T) {
 	ctx := context.Background()
 	s := openTemp(t)
-	good := labelMap("LA_")
 	mut := func(f func(m map[string]string)) map[string]string {
 		m := labelMap("LA_")
 		f(m)
 		return m
 	}
-	first := githost.FixedLabels()[0]
-	second := githost.FixedLabels()[1]
 	tests := map[string]map[string]string{
 		"nil":           nil,
 		"empty":         {},
-		"missing name":  mut(func(m map[string]string) { delete(m, first) }),
-		"extra name":    mut(func(m map[string]string) { m["factory:other"] = "LA_x" }),
-		"empty id":      mut(func(m map[string]string) { m[first] = "" }),
-		"space in id":   mut(func(m map[string]string) { m[first] = "a b" }),
-		"same id twice": mut(func(m map[string]string) { m[second] = m[first] }),
+		"empty name":    mut(func(m map[string]string) { m[""] = "LA_x" }),
+		"space in name": mut(func(m map[string]string) { m["a b"] = "LA_x" }),
+		"empty id":      mut(func(m map[string]string) { m[labelNames[0]] = "" }),
+		"space in id":   mut(func(m map[string]string) { m[labelNames[0]] = "a b" }),
+		"same id twice": mut(func(m map[string]string) { m[labelNames[1]] = m[labelNames[0]] }),
 	}
 	for name, m := range tests {
 		if err := s.SetFixedLabelIDs(ctx, m); !errors.Is(err, store.ErrBadLabelIDs) {
@@ -416,16 +613,8 @@ func TestFixedLabelIDsRefuseBadMaps(t *testing.T) {
 			t.Errorf("replace %s: %v, want ErrBadLabelIDs", name, err)
 		}
 	}
-	if _, err := s.GetFixedLabelIDs(ctx); !errors.Is(err, store.ErrNotFound) {
+	if _, err := s.GetFixedLabelIDs(ctx, labelNames); !errors.Is(err, store.ErrNotFound) {
 		t.Errorf("a refused call stored ids: %v", err)
-	}
-	// A partial set in the table is damage, never a partial map.
-	if err := s.SetFixedLabelIDs(ctx, good); err != nil {
-		t.Fatal(err)
-	}
-	s.db.Exec("DELETE FROM label_ids WHERE name = ?", first)
-	if m, err := s.GetFixedLabelIDs(ctx); !errors.Is(err, store.ErrDamaged) || m != nil {
-		t.Errorf("partial = %v, %v; want nil, ErrDamaged", m, err)
 	}
 	if _, err := s.db.Exec("INSERT INTO label_ids (name, id) VALUES ('x', '')"); err == nil {
 		t.Error("the database took an empty id")
@@ -440,7 +629,7 @@ func TestFixedLabelIDsSurviveReopen(t *testing.T) {
 	s.Close()
 	s, _ = Open(ctx, path)
 	defer s.Close()
-	if got, err := s.GetFixedLabelIDs(ctx); err != nil || !reflect.DeepEqual(got, labelMap("LA_")) {
+	if got, err := s.GetFixedLabelIDs(ctx, labelNames); err != nil || !reflect.DeepEqual(got, labelMap("LA_")) {
 		t.Errorf("after reopen: %v, %v", got, err)
 	}
 }
@@ -476,5 +665,44 @@ func TestEndDamagedSetsWorkedWhenStartedAtIsSet(t *testing.T) {
 	}
 	if n, _, _ := s.CountAttempts(ctx, 4); n != 0 {
 		t.Errorf("a run that never started used an attempt: %d", n)
+	}
+}
+
+// A database made by version 006 (goals, no event log) opens and its goals
+// still read, with the first event as the latest one.
+func TestVersion6DatabaseMigrates(t *testing.T) {
+	ctx := context.Background()
+	path := tempPath(t)
+	db, err := sql.Open("sqlite3", "file:"+path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, m := range migrations[:6] {
+		if _, err := db.Exec(m.sql); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, q := range []string{
+		"INSERT INTO goals (goal, approved, event_id, event_at, echo_comment, at) VALUES (40, 0, 'LE_old', '" + formatTime(evAt) + "', 7, '" + formatTime(t0) + "')",
+		"INSERT INTO goal_lines (goal, n, text) VALUES (40, 1, ' loose old line')",
+		"INSERT INTO count_resets (ticket, at, runs, removal) VALUES (3, '" + formatTime(t0) + "', 0, 99)",
+		"PRAGMA user_version = 6",
+	} {
+		if _, err := db.Exec(q); err != nil {
+			t.Fatal(err)
+		}
+	}
+	db.Close()
+	s, err := Open(ctx, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	g, err := s.GetGoal(ctx, 40)
+	if err != nil || g.Approved || g.EventID != "LE_old" || g.LatestEventID != "LE_old" || g.EchoComment != 7 || g.Lines[0] != " loose old line" {
+		t.Errorf("old goal = %+v, %v", g, err)
+	}
+	if _, err := s.RecordGoalRefusal(ctx, store.GoalRefusal{EventID: "LE_old", Goal: 40, Reason: store.RefusedUnreadable}); !errors.Is(err, store.ErrGoalConflict) {
+		t.Errorf("an old approving event as a refusal: %v", err)
 	}
 }

@@ -9,22 +9,47 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/openagentix/factory/internal/api"
 	"github.com/openagentix/factory/internal/store"
 )
 
-// Goal lines are untrusted text. They are stored as given and never put in
-// an error.
-func validGoalLines(lines []string) bool {
-	if len(lines) < 1 || len(lines) > store.MaxGoalLines {
+// validStoredLines is the READ check of a goal's lines. It is looser than the
+// write check (api.ValidGoalLine), so a row written under an older rule
+// still reads.
+func validStoredLines(lines []string) bool {
+	if len(lines) < 1 || len(lines) > api.MaxGoalLines {
 		return false
 	}
 	for _, l := range lines {
 		n := utf8.RuneCountInString(l)
-		if !utf8.ValidString(l) || n < 1 || n > store.MaxGoalLineRune || strings.ContainsRune(l, 0) {
+		if !utf8.ValidString(l) || n < 1 || n > api.MaxGoalLineRune || strings.ContainsRune(l, 0) {
 			return false
 		}
 	}
 	return true
+}
+
+// checkGoalArgs is the WRITE check. Goal lines are untrusted text, so the
+// errors never hold one.
+func checkGoalArgs(number int, lines []string, eventID string, at time.Time) error {
+	if number < 1 {
+		return fmt.Errorf("%w: number must be 1 or more", store.ErrBadGoal)
+	}
+	if len(lines) < 1 || len(lines) > api.MaxGoalLines {
+		return fmt.Errorf("%w: a goal has 1 to %d lines", store.ErrBadGoal, api.MaxGoalLines)
+	}
+	for i, l := range lines {
+		if !api.ValidGoalLine(l) {
+			return fmt.Errorf("%w: line %d is not a valid line", store.ErrBadGoal, i+1)
+		}
+	}
+	if !validHostRef(eventID) {
+		return fmt.Errorf("%w: the label event id is not valid", store.ErrBadGoal)
+	}
+	if at.IsZero() {
+		return fmt.Errorf("%w: the label event needs a time", store.ErrBadGoal)
+	}
+	return nil
 }
 
 func sameLines(a, b []string) bool {
@@ -37,6 +62,46 @@ func sameLines(a, b []string) bool {
 		}
 	}
 	return true
+}
+
+// exists reports whether a query finds a row.
+func exists(ctx context.Context, q interface {
+	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
+}, query string, args ...any) (bool, error) {
+	var one int
+	err := q.QueryRowContext(ctx, query, args...).Scan(&one)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	return err == nil, err
+}
+
+// checkNotRefusal fails when the label event is stored as a refusal.
+func checkNotRefusal(ctx context.Context, tx *sql.Tx, eventID string) error {
+	refused, err := exists(ctx, tx, "SELECT 1 FROM goal_refusals WHERE event_id = ?", eventID)
+	if err != nil {
+		return fmt.Errorf("store: check label event: %w", err)
+	}
+	if refused {
+		return fmt.Errorf("%w: the label event is stored as a refusal", store.ErrGoalConflict)
+	}
+	return nil
+}
+
+// approvedOf reads the approved column of a goal. Anything but 0 or 1 is damage.
+func approvedOf(ctx context.Context, tx *sql.Tx, number int) (bool, error) {
+	var v int
+	err := tx.QueryRowContext(ctx, "SELECT approved FROM goals WHERE goal = ?", number).Scan(&v)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, fmt.Errorf("%w: goal %d", store.ErrNotFound, number)
+	}
+	if err != nil {
+		return false, fmt.Errorf("store: read goal %d: %w", number, err)
+	}
+	if v != 0 && v != 1 {
+		return false, fmt.Errorf("%w: goal %d has a bad approved value", store.ErrDamaged, number)
+	}
+	return v == 1, nil
 }
 
 func goalLines(ctx context.Context, q queryer, goal int) ([]string, error) {
@@ -60,58 +125,69 @@ func goalLines(ctx context.Context, q queryer, goal int) ([]string, error) {
 	if err := rows.Err(); err != nil {
 		return nil, fmt.Errorf("store: lines of goal %d: %w", goal, err)
 	}
-	if !validGoalLines(lines) {
+	if !validStoredLines(lines) {
 		return nil, fmt.Errorf("%w: lines of goal %d are not 1 to 3 valid lines", store.ErrDamaged, goal)
 	}
 	return lines, nil
 }
 
 // RecordGoal stores an approved goal, or does nothing when the same lines
-// are stored.
-func (s *Store) RecordGoal(ctx context.Context, g store.Goal) (bool, error) {
-	switch {
-	case g.Number < 1:
-		return false, fmt.Errorf("%w: number must be 1 or more", store.ErrBadGoal)
-	case !validGoalLines(g.Lines):
-		return false, fmt.Errorf("%w: a goal has 1 to %d lines of 1 to %d valid characters", store.ErrBadGoal, store.MaxGoalLines, store.MaxGoalLineRune)
-	case !validHostRef(g.EventID):
-		return false, fmt.Errorf("%w: the label event id is not valid", store.ErrBadGoal)
-	case g.EventAt.IsZero():
-		return false, fmt.Errorf("%w: the label event needs a time", store.ErrBadGoal)
+// are stored. The result says what is stored.
+func (s *Store) RecordGoal(ctx context.Context, g store.Goal) (store.RecordResult, error) {
+	if err := checkGoalArgs(g.Number, g.Lines, g.EventID, g.EventAt); err != nil {
+		return store.RecordResult{}, err
 	}
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
-		return false, fmt.Errorf("store: record goal %d: %w", g.Number, err)
+		return store.RecordResult{}, fmt.Errorf("store: record goal %d: %w", g.Number, err)
 	}
 	defer tx.Rollback()
-	var one int
-	err = tx.QueryRowContext(ctx, "SELECT 1 FROM goals WHERE goal = ?", g.Number).Scan(&one)
-	switch {
-	case err == nil:
-		have, err := goalLines(ctx, tx, g.Number)
-		if err != nil {
-			return false, err
-		}
-		if !sameLines(have, g.Lines) {
-			return false, fmt.Errorf("%w: goal %d is stored with other lines", store.ErrGoalConflict, g.Number)
-		}
-		return false, nil
-	case !errors.Is(err, sql.ErrNoRows):
-		return false, fmt.Errorf("store: record goal %d: %w", g.Number, err)
+	if err := checkNotRefusal(ctx, tx, g.EventID); err != nil {
+		return store.RecordResult{}, err
 	}
+	have, err := exists(ctx, tx, "SELECT 1 FROM goals WHERE goal = ?", g.Number)
+	if err != nil {
+		return store.RecordResult{}, fmt.Errorf("store: record goal %d: %w", g.Number, err)
+	}
+	if have {
+		lines, err := goalLines(ctx, tx, g.Number)
+		if err != nil {
+			return store.RecordResult{}, err
+		}
+		if !sameLines(lines, g.Lines) {
+			return store.RecordResult{}, fmt.Errorf("%w: goal %d is stored with other lines", store.ErrGoalConflict, g.Number)
+		}
+		approved, err := approvedOf(ctx, tx, g.Number)
+		if err != nil {
+			return store.RecordResult{}, err
+		}
+		return store.RecordResult{Approved: approved}, nil
+	}
+	taken, err := exists(ctx, tx, "SELECT 1 FROM goal_events WHERE event_id = ?", g.EventID)
+	if err != nil {
+		return store.RecordResult{}, fmt.Errorf("store: record goal %d: %w", g.Number, err)
+	}
+	if taken {
+		return store.RecordResult{}, fmt.Errorf("%w: the label event approved another goal", store.ErrGoalConflict)
+	}
+	now := formatTime(s.now())
 	if _, err := tx.ExecContext(ctx, "INSERT INTO goals (goal, approved, event_id, event_at, at) VALUES (?, 1, ?, ?, ?)",
-		g.Number, g.EventID, formatTime(g.EventAt), formatTime(s.now())); err != nil {
-		return false, fmt.Errorf("store: record goal %d: %w", g.Number, err)
+		g.Number, g.EventID, formatTime(g.EventAt), now); err != nil {
+		return store.RecordResult{}, fmt.Errorf("store: record goal %d: %w", g.Number, err)
+	}
+	if _, err := tx.ExecContext(ctx, "INSERT INTO goal_events (goal, event_id, event_at, at) VALUES (?, ?, ?, ?)",
+		g.Number, g.EventID, formatTime(g.EventAt), now); err != nil {
+		return store.RecordResult{}, fmt.Errorf("store: record goal %d: %w", g.Number, err)
 	}
 	for i, l := range g.Lines {
 		if _, err := tx.ExecContext(ctx, "INSERT INTO goal_lines (goal, n, text) VALUES (?, ?, ?)", g.Number, i+1, l); err != nil {
-			return false, fmt.Errorf("store: record goal %d: %w", g.Number, err)
+			return store.RecordResult{}, fmt.Errorf("store: record goal %d: %w", g.Number, err)
 		}
 	}
 	if err := tx.Commit(); err != nil {
-		return false, fmt.Errorf("store: record goal %d: %w", g.Number, err)
+		return store.RecordResult{}, fmt.Errorf("store: record goal %d: %w", g.Number, err)
 	}
-	return true, nil
+	return store.RecordResult{Created: true, Approved: true}, nil
 }
 
 // GetGoal returns a stored goal.
@@ -124,55 +200,103 @@ func (s *Store) GetGoal(ctx context.Context, number int) (store.Goal, error) {
 		return store.Goal{}, fmt.Errorf("store: get goal %d: %w", number, err)
 	}
 	defer tx.Rollback()
-	g := store.Goal{Number: number}
-	var approved int
-	var at string
-	err = tx.QueryRowContext(ctx, "SELECT approved, event_id, event_at, echo_comment FROM goals WHERE goal = ?", number).
-		Scan(&approved, &g.EventID, &at, &g.EchoComment)
-	if errors.Is(err, sql.ErrNoRows) {
-		return store.Goal{}, fmt.Errorf("%w: goal %d", store.ErrNotFound, number)
+	approved, err := approvedOf(ctx, tx, number)
+	if err != nil {
+		return store.Goal{}, err
 	}
+	g := store.Goal{Number: number, Approved: approved}
+	var at, latestID, latestAt string
+	err = tx.QueryRowContext(ctx, "SELECT event_id, event_at, echo_comment FROM goals WHERE goal = ?", number).Scan(&g.EventID, &at, &g.EchoComment)
 	if err != nil {
 		return store.Goal{}, fmt.Errorf("store: get goal %d: %w", number, err)
+	}
+	err = tx.QueryRowContext(ctx, "SELECT event_id, event_at FROM goal_events WHERE goal = ? ORDER BY seq DESC LIMIT 1", number).Scan(&latestID, &latestAt)
+	if err != nil {
+		return store.Goal{}, fmt.Errorf("%w: goal %d has no approving event", store.ErrDamaged, number)
 	}
 	if g.EventAt, err = time.Parse(timeFormat, at); err != nil || !validHostRef(g.EventID) {
 		return store.Goal{}, fmt.Errorf("%w: goal %d has a bad event", store.ErrDamaged, number)
 	}
+	if g.LatestEventAt, err = time.Parse(timeFormat, latestAt); err != nil || !validHostRef(latestID) {
+		return store.Goal{}, fmt.Errorf("%w: goal %d has a bad event", store.ErrDamaged, number)
+	}
+	g.LatestEventID = latestID
 	if g.Lines, err = goalLines(ctx, tx, number); err != nil {
 		return store.Goal{}, err
 	}
-	g.Approved = approved == 1
 	return g, nil
 }
 
-// SetGoalApproved sets the approved flag and logs a change.
-func (s *Store) SetGoalApproved(ctx context.Context, number int, approved bool) error {
+// setApproved sets the flag and logs a change.
+func (s *Store) setApproved(ctx context.Context, tx *sql.Tx, number int, approved bool) error {
+	have, err := approvedOf(ctx, tx, number)
+	if err != nil || have == approved {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, "UPDATE goals SET approved = ? WHERE goal = ?", b2i(approved), number); err != nil {
+		return fmt.Errorf("store: set goal %d approved: %w", number, err)
+	}
+	if _, err := tx.ExecContext(ctx, "INSERT INTO goal_log (goal, approved, at) VALUES (?, ?, ?)", number, b2i(approved), formatTime(s.now())); err != nil {
+		return fmt.Errorf("store: log goal %d: %w", number, err)
+	}
+	return nil
+}
+
+// UnapproveGoal marks a goal as not approved.
+func (s *Store) UnapproveGoal(ctx context.Context, number int) error {
 	if number < 1 {
 		return fmt.Errorf("%w: number must be 1 or more", store.ErrBadGoal)
 	}
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
-		return fmt.Errorf("store: set goal %d approved: %w", number, err)
+		return fmt.Errorf("store: unapprove goal %d: %w", number, err)
 	}
 	defer tx.Rollback()
-	var have int
-	err = tx.QueryRowContext(ctx, "SELECT approved FROM goals WHERE goal = ?", number).Scan(&have)
-	if errors.Is(err, sql.ErrNoRows) {
-		return fmt.Errorf("%w: goal %d", store.ErrNotFound, number)
+	if err := s.setApproved(ctx, tx, number, false); err != nil {
+		return err
 	}
+	return tx.Commit()
+}
+
+// ReapproveGoal approves a stored goal again, with a new label event.
+func (s *Store) ReapproveGoal(ctx context.Context, number int, lines []string, eventID string, at time.Time) error {
+	if err := checkGoalArgs(number, lines, eventID, at); err != nil {
+		return err
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
-		return fmt.Errorf("store: set goal %d approved: %w", number, err)
+		return fmt.Errorf("store: reapprove goal %d: %w", number, err)
 	}
-	want := b2i(approved)
-	if have == want {
+	defer tx.Rollback()
+	if err := checkNotRefusal(ctx, tx, eventID); err != nil {
+		return err
+	}
+	if _, err := approvedOf(ctx, tx, number); err != nil {
+		return err
+	}
+	have, err := goalLines(ctx, tx, number)
+	if err != nil {
+		return err
+	}
+	if !sameLines(have, lines) {
+		return fmt.Errorf("%w: goal %d is stored with other lines; changed lines need a new goal", store.ErrGoalConflict, number)
+	}
+	var goal int
+	err = tx.QueryRowContext(ctx, "SELECT goal FROM goal_events WHERE event_id = ?", eventID).Scan(&goal)
+	switch {
+	case err == nil && goal == number:
 		return nil
+	case err == nil:
+		return fmt.Errorf("%w: the label event approved another goal", store.ErrGoalConflict)
+	case !errors.Is(err, sql.ErrNoRows):
+		return fmt.Errorf("store: reapprove goal %d: %w", number, err)
 	}
-	now := formatTime(s.now())
-	if _, err := tx.ExecContext(ctx, "UPDATE goals SET approved = ? WHERE goal = ?", want, number); err != nil {
-		return fmt.Errorf("store: set goal %d approved: %w", number, err)
+	if _, err := tx.ExecContext(ctx, "INSERT INTO goal_events (goal, event_id, event_at, at) VALUES (?, ?, ?, ?)",
+		number, eventID, formatTime(at), formatTime(s.now())); err != nil {
+		return fmt.Errorf("store: reapprove goal %d: %w", number, err)
 	}
-	if _, err := tx.ExecContext(ctx, "INSERT INTO goal_log (goal, approved, at) VALUES (?, ?, ?)", number, want, now); err != nil {
-		return fmt.Errorf("store: log goal %d: %w", number, err)
+	if err := s.setApproved(ctx, tx, number, true); err != nil {
+		return err
 	}
 	return tx.Commit()
 }
@@ -238,6 +362,13 @@ func (s *Store) RecordGoalRefusal(ctx context.Context, r store.GoalRefusal) (boo
 		return false, fmt.Errorf("store: record refusal: %w", err)
 	}
 	defer tx.Rollback()
+	approval, err := exists(ctx, tx, "SELECT 1 FROM goal_events WHERE event_id = ?", r.EventID)
+	if err != nil {
+		return false, fmt.Errorf("store: record refusal: %w", err)
+	}
+	if approval {
+		return false, fmt.Errorf("%w: the label event approved a goal", store.ErrGoalConflict)
+	}
 	var goal int
 	var reason string
 	err = tx.QueryRowContext(ctx, "SELECT goal, reason FROM goal_refusals WHERE event_id = ?", r.EventID).Scan(&goal, &reason)

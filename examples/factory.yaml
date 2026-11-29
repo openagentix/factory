@@ -6,6 +6,16 @@ spec:
   repository: acme/widgets
   defaultWorker:
     harness: claude-code
+  # The people whose words count. Required, 1 to 20. A person is matched by
+  # id, never by login alone.
+  trustedLogins:
+    - { login: alice, id: 1001 }
+  # A claim on a ticket lives this long. It must be more than the longest task
+  # deadline plus 30 minutes. This is the default.
+  claimExpiry: 2h
+  # Lock each ticket the factory creates, on a public repository. This is the
+  # default.
+  lockTickets: true
   # The review capacity brake. New changes are held above this.
   maxOpenAgentPullRequests: 3
   pollInterval: 1m

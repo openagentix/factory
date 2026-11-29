@@ -2,6 +2,7 @@ package repo
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -65,6 +66,14 @@ func TestReadFile(t *testing.T) {
 		}
 		if _, err := r.ReadFile(ctx, second, c.path, limit); err == nil || !strings.Contains(err.Error(), c.want) {
 			t.Errorf("%s: err = %v, want it to contain %q", c.name, err, c.want)
+		}
+	}
+	if _, err := r.ReadFile(ctx, second, "acceptance/41/manifest.json", 1000); !errors.Is(err, ErrNoSuchFile) {
+		t.Errorf("a missing file must wrap ErrNoSuchFile: %v", err)
+	}
+	for _, p := range []string{"acceptance/40", "acceptance/40/link", "big.txt"} {
+		if _, err := r.ReadFile(ctx, second, p, 10); errors.Is(err, ErrNoSuchFile) {
+			t.Errorf("%s: a refusal must not look like a missing file: %v", p, err)
 		}
 	}
 	if _, err := r.ReadFile(ctx, "-x", "big.txt", 10); err == nil {

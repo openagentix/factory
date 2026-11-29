@@ -132,3 +132,48 @@ func orRoot(where string) string {
 	}
 	return where
 }
+
+// checkStructure refuses the YAML features that let the decoder read a file
+// differently from the way a person reads it. It runs on the node tree,
+// before anything is trusted, and checks the whole file:
+//
+//   - no explicit tag on any node, key or value, whatever the tag (a key
+//     written !!binary is decoded to another name, and a tag can change what
+//     a value means);
+//   - no anchor, alias or merge key;
+//   - every mapping key is a plain (unquoted) scalar that reads as text. A
+//     mapping, a sequence, null, a bool, a number or a quoted key is refused.
+//
+// A file that does not parse is left to the decoder to report. The error
+// text holds no part of the file.
+func checkStructure(data []byte) error {
+	var doc yaml.Node
+	if err := yaml.Unmarshal(data, &doc); err != nil {
+		return nil
+	}
+	if !plainTree(&doc) {
+		return errors.New("yaml structure: tags, anchors, aliases, merge keys and keys that are not plain text are not allowed")
+	}
+	return nil
+}
+
+func plainTree(n *yaml.Node) bool {
+	if n.Style&yaml.TaggedStyle != 0 || n.Kind == yaml.AliasNode || n.Anchor != "" || n.Tag == "!!merge" {
+		return false
+	}
+	if n.Kind == yaml.MappingNode {
+		for i := 0; i+1 < len(n.Content); i += 2 {
+			k := n.Content[i]
+			quoted := yaml.DoubleQuotedStyle | yaml.SingleQuotedStyle | yaml.LiteralStyle | yaml.FoldedStyle
+			if k.Kind != yaml.ScalarNode || k.Style&quoted != 0 || k.Tag != "!!str" {
+				return false
+			}
+		}
+	}
+	for _, c := range n.Content {
+		if !plainTree(c) {
+			return false
+		}
+	}
+	return true
+}

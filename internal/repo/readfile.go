@@ -2,10 +2,16 @@ package repo
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strconv"
 	"strings"
 )
+
+// ErrNoSuchFile is wrapped by the error ReadFile returns when the path is not
+// in the commit. Every other refusal (a directory, a link, a size over the
+// cap) does not wrap it, so a caller can tell "not there" from "not allowed".
+var ErrNoSuchFile = errors.New("no such file")
 
 // ReadFile returns the bytes of the file at path in a commit. It reads git
 // objects only, so no filter, attribute or hook can run.
@@ -46,7 +52,7 @@ func (r *Repo) ReadFile(ctx context.Context, commit, path string, maxBytes int64
 		}
 	}
 	if found == nil {
-		return nil, fmt.Errorf("read file: no such file %s in the commit", quote(path))
+		return nil, fmt.Errorf("read file: %w %s in the commit", ErrNoSuchFile, quote(path))
 	}
 	if len(found) != 4 {
 		return nil, fmt.Errorf("unexpected git tree output")

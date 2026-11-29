@@ -8,6 +8,7 @@ There is no release yet. While the version is 0.x, minor releases can change int
 
 ### Changed
 
+- Decision record 0003 now has interim rules for the first version on a real repository: a person may write the ticket, building goes ahead while every acceptance line reads "could not confirm", the draft pull request goes into the default branch, and a public repository is allowed only with `lockTickets` off, with the trusted list as the access control. Design only: `oxf run --repo` is not built.
 - The evidence bundle takes the worker's name, version, model and usage from the factory, never from what the worker wrote about itself.
 - A task with no stored level now reads as off and not set. Before, it read as level 2.
 - At start, only a run that was working is cut off. A run that was verifying or publishing is left to be continued.

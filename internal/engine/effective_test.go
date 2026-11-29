@@ -107,3 +107,36 @@ func TestEffectiveLabelState(t *testing.T) {
 		t.Error("no trust must be unknown")
 	}
 }
+
+func TestEffectiveNeedsHumanIgnoresTheFactorysRemoval(t *testing.T) {
+	tr := mustTrust(t)
+	self := tr.Self()
+	const L = "label-needs-human"
+	cases := []struct {
+		name  string
+		facts githost.IssueFacts
+		want  LabelState
+	}{
+		{"the factory adds", factsWith(ev("e1", L, true, self, 1)), LabelOn},
+		{"the factory adds and removes", factsWith(ev("e1", L, true, self, 1), ev("e2", L, false, self, 2)), LabelOn},
+		{"a person removes after the factory added", factsWith(ev("e1", L, true, self, 1), ev("e2", L, false, alice, 2)), LabelOff},
+		{"a person removes, the factory removes again", factsWith(ev("e1", L, true, self, 1), ev("e2", L, false, alice, 2), ev("e3", L, true, self, 3), ev("e4", L, false, self, 4)), LabelOn},
+		{"a stranger removes", factsWith(ev("e1", L, true, self, 1), ev("e2", L, false, mallory, 2)), LabelOn},
+		{"a stranger adds", factsWith(ev("e1", L, true, mallory, 1)), LabelOff},
+		{"only the factory's removal, history cut", func() githost.IssueFacts {
+			f := factsWith(ev("e1", L, false, self, 1))
+			f.EventsCut = true
+			return f
+		}(), LabelUnknown},
+	}
+	for _, c := range cases {
+		if got, _ := EffectiveNeedsHuman(c.facts, L, tr, writers); got != c.want {
+			t.Errorf("%s: got %d, want %d", c.name, got, c.want)
+		}
+	}
+	// Effective itself is unchanged: there the factory's removal counts.
+	f := factsWith(ev("e1", L, true, self, 1), ev("e2", L, false, self, 2))
+	if got, _ := Effective(f, L, tr, writers, false); got != LabelOff {
+		t.Errorf("Effective changed: %d", got)
+	}
+}

@@ -42,6 +42,19 @@ type Permissions map[int64]Permission
 // decide it. Events whose times go back, an empty label id and a nil Trust
 // are LabelUnknown too. With LabelOn, the event returned is that latest add.
 func Effective(f githost.IssueFacts, labelID string, t *Trust, perms Permissions, personOnly bool) (LabelState, githost.LabelEvent) {
+	return effective(f, labelID, t, perms, personOnly, false)
+}
+
+// EffectiveNeedsHuman is Effective for factory:needs-human in the first
+// version on a real repository (record 0003): the factory's own add counts, a
+// removal counts only when a trusted person made it, and a removal by the
+// factory's own account is ignored, because an agent that took the token could
+// make it. Everything else is as in Effective.
+func EffectiveNeedsHuman(f githost.IssueFacts, labelID string, t *Trust, perms Permissions) (LabelState, githost.LabelEvent) {
+	return effective(f, labelID, t, perms, false, true)
+}
+
+func effective(f githost.IssueFacts, labelID string, t *Trust, perms Permissions, personOnly, ignoreFactoryRemoval bool) (LabelState, githost.LabelEvent) {
 	if labelID == "" || t == nil {
 		return LabelUnknown, githost.LabelEvent{}
 	}
@@ -55,6 +68,9 @@ func Effective(f githost.IssueFacts, labelID string, t *Trust, perms Permissions
 			continue
 		}
 		factory := t.IsFactory(e.Actor, e.ActorKind)
+		if factory && !e.Added && ignoreFactoryRemoval {
+			continue
+		}
 		person := false
 		sure := true
 		if !factory && t.IsPerson(e.Actor, e.ActorKind) {

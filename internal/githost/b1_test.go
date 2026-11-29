@@ -955,7 +955,7 @@ var hookedOps = []string{"PostComment", "PostAnswer", "PostConsequenceAnswer", "
 
 // --- ghost and bots ---
 
-var refusedActors = []string{"ghost", "Ghost", "GHOST", "dependabot[bot]", "app[BOT]", "[bot]", "x[Bot]"}
+var refusedActors = []string{"ghost", "Ghost", "GHOST", "some-app[bot]", "app[BOT]", "[bot]", "x[Bot]"}
 
 func TestGhostAndBotActorsAreUnknown_GitHub(t *testing.T) {
 	ctx := context.Background()

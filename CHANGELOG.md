@@ -8,6 +8,7 @@ There is no release yet. While the version is 0.x, minor releases can change int
 
 ### Changed
 
+- The evidence bundle takes the worker's name, version, model and usage from the factory, never from what the worker wrote about itself.
 - A task with no stored level now reads as off and not set. Before, it read as level 2.
 - At start, only a run that was working is cut off. A run that was verifying or publishing is left to be continued.
 - An old database is upgraded when it is opened. An old failed run becomes `bad_result`, or `cut_off` if a restart cut it off. An old held run becomes `read_failed`.
@@ -27,6 +28,9 @@ There is no release yet. While the version is 0.x, minor releases can change int
 
 ### Added
 
+- The factory can load its configuration from one commit: `.factory/factory.yaml`, the task files with the fixed task names, and the prompt each task names. It reads nothing else. A failed read or a file that is not valid stops the whole load. A task whose harness is not installed on the machine, or that the factory cannot serve yet, is loaded and marked as not able to run. Nothing uses the loader yet.
+- `factory.yaml` now has `trustedLogins`, `claimExpiry` and `lockTickets`, as records 0001 and 0003 describe them. `trustedLogins` is required.
+- One place decides which harness programs may start. It uses the program paths from the machine settings. The stub is offered only in the demo, and the demo offers only the stub.
 - The store now holds what the run engine needs, and nothing uses it yet. A run record has a held reason, an end reason, a concurrency key, the commit it was built on, the subject of a review, its claim and the host's start time. At most one unfinished run can hold a key. Publish steps are stored as planned, then done with the host's id. Cut-offs, lost claims, attempts per ticket and per goal are counted, and a damaged row is named, never left out of a count. A goal's acceptance source is stored. Run ids are now time-ordered random ids.
 - The factory can fetch a project's default branch. It fetches that one branch with the propose token into a new temporary repository, with no hooks, no redirects and no submodules, and within a time and a size limit. The head must equal the head the host reports. The history is then checked strictly, kept as one pack inside the size limit, and the factory's mirror moves only if it still has the value the caller read. Git's helper programs are stopped with git at a time limit. Work directories that a crash left are removed by a sweep. Tested with local repositories and a local test server only. Nothing calls it yet.
 - The git host layer can now read the default branch name and head, tell who last put a label on an issue, and list the pull requests the factory opened. A list that is cut short, an answer from a repository that seems to have moved, a look-alike label name, and an actor that is `ghost` or a bot all give "unknown" or an error, never an answer. The fake git host now refuses a pull request whose head or base branch is missing. Built and tested on the fake and on a local test server. Not run against a real host, and nothing uses it yet.

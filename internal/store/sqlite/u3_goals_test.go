@@ -508,3 +508,32 @@ func TestReapproveResultAndOrder(t *testing.T) {
 		t.Errorf("new event = %+v, %v; want approved, changed", res, err)
 	}
 }
+
+func TestListApprovedGoals(t *testing.T) {
+	ctx := context.Background()
+	s := openTemp(t)
+	got, err := s.ListApprovedGoals(ctx)
+	if err != nil || got == nil || len(got) != 0 {
+		t.Fatalf("empty store: %v %v", got, err)
+	}
+	for _, n := range []int{50, 7, 41} {
+		g := goalOf(n, "a")
+		g.EventID = "LE_made_up_" + string(rune('a'+n%26))
+		if _, err := s.RecordGoal(ctx, g); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got, err = s.ListApprovedGoals(ctx); err != nil || !reflect.DeepEqual(got, []int{7, 41, 50}) {
+		t.Fatalf("%v %v", got, err)
+	}
+	if err := s.UnapproveGoal(ctx, 41); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ = s.ListApprovedGoals(ctx); !reflect.DeepEqual(got, []int{7, 50}) {
+		t.Fatalf("after un-approve: %v", got)
+	}
+	s.Close()
+	if _, err := s.ListApprovedGoals(ctx); err == nil {
+		t.Fatal("a closed store listed goals")
+	}
+}

@@ -430,3 +430,24 @@ func (s *Store) GetGoalRefusal(ctx context.Context, eventID string) (store.GoalR
 	}
 	return r, nil
 }
+
+// ListApprovedGoals returns the numbers of the goals held as approved.
+func (s *Store) ListApprovedGoals(ctx context.Context) ([]int, error) {
+	rows, err := s.db.QueryContext(ctx, "SELECT goal FROM goals WHERE approved <> 0 ORDER BY goal")
+	if err != nil {
+		return nil, fmt.Errorf("store: list approved goals: %w", err)
+	}
+	defer rows.Close()
+	out := []int{}
+	for rows.Next() {
+		var n int
+		if err := rows.Scan(&n); err != nil {
+			return nil, fmt.Errorf("store: list approved goals: %w", err)
+		}
+		out = append(out, n)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("store: list approved goals: %w", err)
+	}
+	return out, nil
+}

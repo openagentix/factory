@@ -58,7 +58,11 @@ func hostWithTicket(t *testing.T) (*githost.Fake, int) {
 func TestQuestionsOfStripsTheMarkerAndKeepsOnlyQuestions(t *testing.T) {
 	ctx := context.Background()
 	h, tk := hostWithTicket(t)
-	if _, err := h.Claim(ctx, tk, "m1", "run008", time.Hour); err != nil {
+	me, err := h.Self(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.Claim(ctx, tk, "m1", "run008", time.Hour, []githost.Identity{me}); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := h.PostAnswer(ctx, tk, "yes"); err != nil {

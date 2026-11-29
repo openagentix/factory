@@ -44,6 +44,8 @@ type ghServer struct {
 	// dateMode controls the Date header: "" is the host clock, "none" sends
 	// no header, any other text is sent as it is.
 	dateMode string
+	// failList makes every comment list answer 500.
+	failList bool
 	// hidden lists comment ids the comment list leaves out.
 	hidden map[int64]bool
 
@@ -118,10 +120,7 @@ func newGHServer(t *testing.T, git gitFixture, clock *testClock, fx Fixture) *gh
 		})
 	}
 	h("GET /user", func(w http.ResponseWriter, r *http.Request, login string) {
-		writeJSON(w, 200, map[string]any{"login": login})
-	})
-	h("GET /rate_limit", func(w http.ResponseWriter, r *http.Request, _ string) {
-		writeJSON(w, 200, map[string]any{"resources": map[string]any{}})
+		writeJSON(w, 200, map[string]any{"login": login, "id": srvUserID(login)})
 	})
 	h("GET "+R, func(w http.ResponseWriter, r *http.Request, _ string) {
 		writeJSON(w, 200, map[string]any{"default_branch": s.defaultName(), "full_name": "demo/demo"})
@@ -156,6 +155,10 @@ func newGHServer(t *testing.T, git gitFixture, clock *testClock, fx Fixture) *gh
 		}
 	})
 	h("GET "+R+"/issues/{n}/comments", func(w http.ResponseWriter, r *http.Request, _ string) {
+		if s.failList {
+			writeJSON(w, 500, map[string]any{"message": "Server Error"})
+			return
+		}
 		if it := s.find(w, r); it != nil {
 			var all []any
 			since := r.URL.Query().Get("since")

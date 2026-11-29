@@ -229,6 +229,13 @@ type Comment struct {
 // ClaimMarker is the content of a claim marker comment.
 type ClaimMarker struct{ Machine, Run string }
 
+// Identity is a user on the host: the login and the numeric id. Both must
+// match for a claim marker to count.
+type Identity struct {
+	Login string
+	ID    int64
+}
+
 // ClaimSettle is the wait between the two reads of Claim (record 0003).
 const ClaimSettle = 5 * time.Second
 
@@ -409,20 +416,23 @@ type Proposer interface {
 	// HostTime is the host's time, from the Date header of a response. A
 	// missing or unreadable header is an error. The local clock is never used.
 	HostTime(ctx context.Context) (time.Time, error)
+	// Self reads the identity the propose token acts as, from the host's user
+	// read: the login and the numeric id.
+	Self(ctx context.Context) (Identity, error)
 	// Claim claims a ticket for a run (record 0003, "Claims"). It posts the
 	// claim, reads, waits ClaimSettle, and reads again. A claim counts only
 	// when it is the factory's own, unedited, not released and not older than
 	// expiry by host time. The lowest comment id wins. A loser releases its
 	// claim before it returns. A failed or truncated read, or an own claim
 	// that is not in the second read, is an error.
-	Claim(ctx context.Context, number int, machineID, runID string, expiry time.Duration) (ClaimResult, error)
+	Claim(ctx context.Context, number int, machineID, runID string, expiry time.Duration, trusted []Identity) (ClaimResult, error)
 	// Release posts the release marker of a claim. It posts nothing when the
 	// factory's own release of this machine and run is already there. Only
 	// comments inside the claim window (expiry plus five minutes) are read.
-	Release(ctx context.Context, number int, machineID, runID string, expiry time.Duration) error
+	Release(ctx context.Context, number int, machineID, runID string, expiry time.Duration, trusted []Identity) error
 	// CheckClaim says whether this run still holds its claim. The claim must
 	// be in the window; if it is not there, the error is ErrClaimMissing.
-	CheckClaim(ctx context.Context, number int, machineID, runID string, expiry time.Duration) (ClaimState, error)
+	CheckClaim(ctx context.Context, number int, machineID, runID string, expiry time.Duration, trusted []Identity) (ClaimState, error)
 	// CreateSubIssues creates at most api.MaxIssuesPerRun issues as
 	// sub-issues of the goal, each with a machine-read dependency block.
 	// The result is in the order of the input. If it fails part way, the

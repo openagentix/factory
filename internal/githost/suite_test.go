@@ -185,7 +185,7 @@ func runSuite(t *testing.T, mk func(t *testing.T) *world) {
 		}},
 		{"claims", func(t *testing.T, w *world) {
 			const exp = time.Hour
-			a, err := w.host.Claim(ctx, 3, "m1", "run-a", exp)
+			a, err := w.host.Claim(ctx, 3, "m1", "run-a", exp, trust(t, w.host))
 			if err != nil || !a.Won {
 				t.Fatalf("first claim = %+v %v", a, err)
 			}
@@ -194,20 +194,20 @@ func runSuite(t *testing.T, mk func(t *testing.T) *world) {
 				t.Fatalf("labels = %v", is.Labels)
 			}
 			w.clock.Advance(time.Minute)
-			b, err := w.host.Claim(ctx, 3, "m2", "run-b", exp)
+			b, err := w.host.Claim(ctx, 3, "m2", "run-b", exp, trust(t, w.host))
 			if err != nil || b.Won || b.Winner != (ClaimMarker{"m1", "run-a"}) {
 				t.Fatalf("second claim = %+v %v", b, err)
 			}
 			// After the first claim expires, a new claim wins.
 			w.clock.Advance(2 * time.Hour)
-			c, err := w.host.Claim(ctx, 3, "m2", "run-c", exp)
+			c, err := w.host.Claim(ctx, 3, "m2", "run-c", exp, trust(t, w.host))
 			if err != nil || !c.Won {
 				t.Fatalf("claim after expiry = %+v %v", c, err)
 			}
-			if _, err := w.host.Claim(ctx, 3, "m2", "run-d", 0); err == nil {
+			if _, err := w.host.Claim(ctx, 3, "m2", "run-d", 0, trust(t, w.host)); err == nil {
 				t.Fatal("zero expiry accepted")
 			}
-			if _, err := w.host.Claim(ctx, 3, "bad id", "run-d", exp); err == nil {
+			if _, err := w.host.Claim(ctx, 3, "bad id", "run-d", exp, trust(t, w.host)); err == nil {
 				t.Fatal("bad machine id accepted")
 			}
 		}},
@@ -215,7 +215,7 @@ func runSuite(t *testing.T, mk func(t *testing.T) *world) {
 			m, _ := ClaimMarkerText("evil", "run-evil")
 			w.setPerm("mallory", "write")
 			w.seedComment(3, "mallory", "OWNER", "hi\n"+m)
-			r, err := w.host.Claim(ctx, 3, "m1", "run-a", time.Hour)
+			r, err := w.host.Claim(ctx, 3, "m1", "run-a", time.Hour, trust(t, w.host))
 			if err != nil || !r.Won {
 				t.Fatalf("claim = %+v %v", r, err)
 			}
@@ -818,11 +818,15 @@ func runSuite(t *testing.T, mk func(t *testing.T) *world) {
 				},
 				"AddLabel":    func() error { return w.noAccept.AddLabel(ctx, 1, "factory:merge") },
 				"RemoveLabel": func() error { return w.noAccept.RemoveLabel(ctx, 1, d) },
-				"Claim":       func() error { _, err := w.noAccept.Claim(ctx, 2, "m", "r", time.Hour); return err },
-				"HostTime":    func() error { _, err := w.noAccept.HostTime(ctx); return err },
-				"Release":     func() error { return w.noAccept.Release(ctx, 2, "m", "r", time.Hour) },
+				"Claim": func() error {
+					_, err := w.noAccept.Claim(ctx, 2, "m", "r", time.Hour, trust(t, w.noAccept))
+					return err
+				},
+				"Self":     func() error { _, err := w.noAccept.Self(ctx); return err },
+				"HostTime": func() error { _, err := w.noAccept.HostTime(ctx); return err },
+				"Release":  func() error { return w.noAccept.Release(ctx, 2, "m", "r", time.Hour, trust(t, w.noAccept)) },
 				"CheckClaim": func() error {
-					_, err := w.noAccept.CheckClaim(ctx, 2, "m", "r", time.Hour)
+					_, err := w.noAccept.CheckClaim(ctx, 2, "m", "r", time.Hour, trust(t, w.noAccept))
 					return err
 				},
 				"CreateSubIssues": func() error {

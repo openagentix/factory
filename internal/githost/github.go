@@ -86,9 +86,10 @@ type GitHub struct {
 	settleTime time.Duration
 	sleep      func(ctx context.Context, d time.Duration) error
 
-	mu    sync.Mutex
-	login string
-	perms map[string]permEntry
+	mu     sync.Mutex
+	login  string
+	selfID Identity
+	perms  map[string]permEntry
 }
 
 type permEntry struct {
@@ -542,17 +543,13 @@ func (g *GitHub) GetIssue(ctx context.Context, n int) (Issue, error) {
 }
 
 func (g *GitHub) ListComments(ctx context.Context, n int, since time.Time) ([]Comment, error) {
-	cs, _, err := g.listComments(ctx, n, since, false)
-	return cs, err
+	return g.listComments(ctx, n, since)
 }
 
-// listComments is ListComments that can also return the host's time from the
-// Date header of its response (see getAllDate).
-func (g *GitHub) listComments(ctx context.Context, n int, since time.Time, wantDate bool) ([]Comment, time.Time, error) {
-	factory, err := g.factoryLogin(ctx)
-	if err != nil {
-		return nil, time.Time{}, err
-	}
+// readRaw reads the raw comments of a ticket, every author, and with wantDate
+// the host's time from the Date header of the last page (see getAllDate).
+// It makes no permission call.
+func (g *GitHub) readRaw(ctx context.Context, n int, since time.Time, wantDate bool) ([]rawComment, time.Time, error) {
 	q := url.Values{}
 	if !since.IsZero() {
 		q.Set("since", since.UTC().Format(time.RFC3339))
@@ -590,9 +587,18 @@ func (g *GitHub) listComments(ctx context.Context, n int, since time.Time, wantD
 		raws = append(raws, rawComment{ID: c.ID, Author: c.User.Login, AuthorID: id, Assoc: c.Assoc, Body: c.Body, Created: created, Updated: updated})
 		return nil
 	}, wantDate)
+	return raws, hostNow, readErr
+}
+
+func (g *GitHub) listComments(ctx context.Context, n int, since time.Time) ([]Comment, error) {
+	factory, err := g.factoryLogin(ctx)
+	if err != nil {
+		return nil, err
+	}
+	raws, _, readErr := g.readRaw(ctx, n, since, false)
 	var trunc *TruncatedError
 	if readErr != nil && !errors.As(readErr, &trunc) {
-		return nil, time.Time{}, readErr
+		return nil, readErr
 	}
 	logins := make([]string, len(raws))
 	for k, r := range raws {
@@ -600,9 +606,9 @@ func (g *GitHub) listComments(ctx context.Context, n int, since time.Time, wantD
 	}
 	writer, err := g.writerSet(ctx, logins)
 	if err != nil {
-		return nil, time.Time{}, err
+		return nil, err
 	}
-	return classify(raws, factory, since, writer), hostNow, readErr
+	return classify(raws, factory, since, writer), readErr
 }
 
 func (g *GitHub) postComment(ctx context.Context, n int, text, marker string) error {
@@ -664,8 +670,8 @@ func (g *GitHub) RemoveLabel(ctx context.Context, n int, label string) error {
 }
 
 // hostDate reads the host's time from the Date header of an answer. A missing
-// or unreadable header is an error, and so is a time that is zero or not after
-// the year 2000, which no real answer has.
+// or unreadable header is an error, and so is a time before the year 2000,
+// which no real answer has.
 func hostDate(h http.Header) (time.Time, error) {
 	vals := h.Values("Date")
 	if len(vals) != 1 {
@@ -678,10 +684,52 @@ func hostDate(h http.Header) (time.Time, error) {
 	return t.UTC(), nil
 }
 
-// HostTime reads the host's time from the Date header of a request that does
-// not count against the rate limit.
+// readUser reads the user the propose token acts as. The answer must name a
+// login, the same as the configured one if there is one, and a positive id.
+func (g *GitHub) readUser(ctx context.Context) (Identity, http.Header, error) {
+	var u struct {
+		Login string `json:"login"`
+		ID    int64  `json:"id"`
+	}
+	h, err := g.call(ctx, g.propose, http.MethodGet, g.base.String()+"/user", nil, &u)
+	if err != nil {
+		return Identity{}, nil, err
+	}
+	if u.Login == "" || u.ID <= 0 {
+		return Identity{}, nil, errors.New("githost: the host did not say who the propose token is, with a login and an id")
+	}
+	g.mu.Lock()
+	configured := g.login
+	g.mu.Unlock()
+	if configured != "" && !asciiEqualFold(configured, u.Login) {
+		return Identity{}, nil, errors.New("githost: the host says the propose token is another user than the configured one")
+	}
+	return Identity{Login: u.Login, ID: u.ID}, h, nil
+}
+
+// Self reads the identity of the propose token once and keeps it.
+func (g *GitHub) Self(ctx context.Context) (Identity, error) {
+	g.mu.Lock()
+	if g.selfID.ID != 0 {
+		id := g.selfID
+		g.mu.Unlock()
+		return id, nil
+	}
+	g.mu.Unlock()
+	id, _, err := g.readUser(ctx)
+	if err != nil {
+		return Identity{}, err
+	}
+	g.mu.Lock()
+	g.selfID = id
+	g.mu.Unlock()
+	return id, nil
+}
+
+// HostTime reads the host's time from the Date header of the user read, which
+// every installation serves.
 func (g *GitHub) HostTime(ctx context.Context) (time.Time, error) {
-	h, err := g.call(ctx, g.propose, http.MethodGet, g.base.String()+"/rate_limit", nil, nil)
+	_, h, err := g.readUser(ctx)
 	if err != nil {
 		return time.Time{}, err
 	}
@@ -691,12 +739,12 @@ func (g *GitHub) HostTime(ctx context.Context) (time.Time, error) {
 // The claim flow talks to the host through these.
 func (g *GitHub) hostTime(ctx context.Context) (time.Time, error) { return g.HostTime(ctx) }
 
-func (g *GitHub) list(ctx context.Context, n int, since time.Time) ([]Comment, time.Time, error) {
-	cs, now, err := g.listComments(ctx, n, since, true)
+func (g *GitHub) listRaw(ctx context.Context, n int, since time.Time) ([]rawComment, time.Time, error) {
+	raws, now, err := g.readRaw(ctx, n, since, true)
 	if err != nil {
 		return nil, time.Time{}, err
 	}
-	return cs, now, nil
+	return raws, now, nil
 }
 
 func (g *GitHub) postMarked(ctx context.Context, _ string, n int, text, marker string) (int64, error) {
@@ -705,16 +753,18 @@ func (g *GitHub) postMarked(ctx context.Context, _ string, n int, text, marker s
 
 func (g *GitHub) settle(ctx context.Context) error { return g.sleep(ctx, g.settleTime) }
 
-func (g *GitHub) Claim(ctx context.Context, n int, machineID, runID string, expiry time.Duration) (ClaimResult, error) {
-	return claimFlow(ctx, g, n, machineID, runID, expiry)
+// Claim claims a ticket (see Proposer). On any error with a non-zero
+// ClaimResult.Comment the caller must call Release.
+func (g *GitHub) Claim(ctx context.Context, n int, machineID, runID string, expiry time.Duration, trusted []Identity) (ClaimResult, error) {
+	return claimFlow(ctx, g, n, machineID, runID, expiry, trusted)
 }
 
-func (g *GitHub) Release(ctx context.Context, n int, machineID, runID string, expiry time.Duration) error {
-	return releaseFlow(ctx, g, n, machineID, runID, expiry)
+func (g *GitHub) Release(ctx context.Context, n int, machineID, runID string, expiry time.Duration, trusted []Identity) error {
+	return releaseFlow(ctx, g, n, machineID, runID, expiry, trusted)
 }
 
-func (g *GitHub) CheckClaim(ctx context.Context, n int, machineID, runID string, expiry time.Duration) (ClaimState, error) {
-	return checkFlow(ctx, g, n, machineID, runID, expiry)
+func (g *GitHub) CheckClaim(ctx context.Context, n int, machineID, runID string, expiry time.Duration, trusted []Identity) (ClaimState, error) {
+	return checkFlow(ctx, g, n, machineID, runID, expiry, trusted)
 }
 
 // createIssue sends text that is already safe: createSubIssues makes the

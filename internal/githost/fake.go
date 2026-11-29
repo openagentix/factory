@@ -247,8 +247,9 @@ func (f *Fake) SetHostOffset(d time.Duration) {
 }
 
 // SimulateTruncatedComments makes the comment list of an issue stop after
-// keep comments, with a *TruncatedError, as when a size cap is hit. A negative
-// keep ends it.
+// keep raw comments, with a *TruncatedError, as when the host's size cap is
+// hit. The cap counts every comment, strangers included, before any is
+// dropped. A negative keep ends it.
 func (f *Fake) SimulateTruncatedComments(number, keep int) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -481,16 +482,12 @@ func (f *Fake) GetIssue(_ context.Context, n int) (Issue, error) {
 func (f *Fake) ListComments(_ context.Context, n int, since time.Time) ([]Comment, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	it, err := f.get(n)
+	raws, err, trunc := f.rawSince(n, since)
 	if err != nil {
 		return nil, err
 	}
 	self := f.self()
-	out := classify(it.comments, self, since, func(l string) bool { return f.writer(l) || isFactoryLogin(l, self) })
-	if keep, ok := f.truncated[n]; ok && keep < len(out) {
-		return out[:keep], &TruncatedError{Read: keep, Reason: "the fake was told to cut the list"}
-	}
-	return out, nil
+	return classify(raws, self, since, func(l string) bool { return f.writer(l) || isFactoryLogin(l, self) }), trunc
 }
 
 type failure struct {
@@ -651,41 +648,69 @@ func (f *Fake) HostTime(context.Context) (time.Time, error) {
 // The claim flow talks to the fake through these.
 func (f *Fake) hostTime(ctx context.Context) (time.Time, error) { return f.HostTime(ctx) }
 
-func (f *Fake) list(ctx context.Context, n int, since time.Time) ([]Comment, time.Time, error) {
+// rawSince is the raw comments of an item that are neither older than since by
+// creation nor by edit, and the cut the host's size cap makes: the first keep
+// raw comments, every author counted. The caller holds f.mu.
+func (f *Fake) rawSince(n int, since time.Time) ([]rawComment, error, error) {
+	it, err := f.get(n)
+	if err != nil {
+		return nil, err, nil
+	}
+	var raws []rawComment
+	for _, r := range it.comments {
+		upd := r.Updated
+		if upd.Before(r.Created) {
+			upd = r.Created
+		}
+		if since.IsZero() || !upd.Before(since) {
+			raws = append(raws, r)
+		}
+	}
+	if keep, ok := f.truncated[n]; ok && keep < len(raws) {
+		return raws[:keep], nil, &TruncatedError{Read: keep, Reason: "the fake was told to cut the list"}
+	}
+	return raws, nil, nil
+}
+
+func (f *Fake) listRaw(_ context.Context, n int, since time.Time) ([]rawComment, time.Time, error) {
 	f.mu.Lock()
-	now := f.hostNow()
-	f.mu.Unlock()
-	cs, err := f.ListComments(ctx, n, since)
+	defer f.mu.Unlock()
+	raws, err, trunc := f.rawSince(n, since)
 	if err != nil {
 		return nil, time.Time{}, err
 	}
-	return cs, now, nil
+	if trunc != nil {
+		return nil, time.Time{}, trunc
+	}
+	return raws, f.hostNow(), nil
 }
 
 func (f *Fake) postMarked(_ context.Context, op string, n int, text, marker string) (int64, error) {
 	return f.post(op, n, text, marker)
 }
 
-func (f *Fake) settle(context.Context) error {
+func (f *Fake) settle(ctx context.Context) error {
 	f.mu.Lock()
 	h := f.onSettle
 	f.mu.Unlock()
 	if h != nil {
 		h()
 	}
-	return nil
+	return ctx.Err()
 }
 
-func (f *Fake) Claim(ctx context.Context, n int, machineID, runID string, expiry time.Duration) (ClaimResult, error) {
-	return claimFlow(ctx, f, n, machineID, runID, expiry)
+// Claim claims a ticket (see Proposer). On any error with a non-zero
+// ClaimResult.Comment the caller must call Release.
+func (f *Fake) Claim(ctx context.Context, n int, machineID, runID string, expiry time.Duration, trusted []Identity) (ClaimResult, error) {
+	return claimFlow(ctx, f, n, machineID, runID, expiry, trusted)
 }
 
-func (f *Fake) Release(ctx context.Context, n int, machineID, runID string, expiry time.Duration) error {
-	return releaseFlow(ctx, f, n, machineID, runID, expiry)
+func (f *Fake) Release(ctx context.Context, n int, machineID, runID string, expiry time.Duration, trusted []Identity) error {
+	return releaseFlow(ctx, f, n, machineID, runID, expiry, trusted)
 }
 
-func (f *Fake) CheckClaim(ctx context.Context, n int, machineID, runID string, expiry time.Duration) (ClaimState, error) {
-	return checkFlow(ctx, f, n, machineID, runID, expiry)
+func (f *Fake) CheckClaim(ctx context.Context, n int, machineID, runID string, expiry time.Duration, trusted []Identity) (ClaimState, error) {
+	return checkFlow(ctx, f, n, machineID, runID, expiry, trusted)
 }
 
 // Backend for createSubIssues. These methods lock for themselves.
@@ -1057,4 +1082,11 @@ func (f *Fake) SimulateRepositoryIsFork() {
 			it.pr.fork = true
 		}
 	}
+}
+
+// Self is the login this view acts as, with its numeric id.
+func (f *Fake) Self(context.Context) (Identity, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return Identity{Login: f.self(), ID: f.idFor(f.self())}, nil
 }

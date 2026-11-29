@@ -122,6 +122,7 @@ type fakeState struct {
 	userNames     map[string]string // lowercase login -> the spelling the host keeps
 	labelIDs      map[string]string // lowercase label name -> node id
 	labelNames    map[string]string // node id -> the name now
+	nextLabel     int               // the last label id number given
 	window        int               // how many label and title events one IssueFacts response holds; 0 means 100
 }
 
@@ -1263,7 +1264,8 @@ func (s *fakeState) labelID(name string) string {
 	k := asciiLower(name)
 	id, ok := s.labelIDs[k]
 	if !ok {
-		id = fmt.Sprintf("LA_%d", len(s.labelNames)+1)
+		s.nextLabel++ // only goes up: an id is never given twice
+		id = fmt.Sprintf("LA_%d", s.nextLabel)
 		s.labelIDs[k] = id
 		s.labelNames[id] = name
 	}

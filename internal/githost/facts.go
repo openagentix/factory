@@ -79,6 +79,14 @@ type LabelEvent struct {
 	At         time.Time
 }
 
+// Is reports whether the event is an event of the label with this id. It is
+// false when labelID is empty or the event's label is unknown. Callers match
+// label events only through it, so an empty stored id never matches an event
+// of a deleted label.
+func (e LabelEvent) Is(labelID string) bool {
+	return labelID != "" && e.LabelKnown && e.LabelID != "" && e.LabelID == labelID
+}
+
 // IssueRef names an issue, possibly in another repository.
 type IssueRef struct {
 	Owner, Name string

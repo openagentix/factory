@@ -713,6 +713,7 @@ func (g *GitHub) selfBypass(ctx context.Context, ids []int) (SelfBypass, error) 
 	result := SelfBypassNever
 	for _, id := range ids {
 		var rs struct {
+			ID          *int    `json:"id"`
 			Enforcement *string `json:"enforcement"`
 			CanBypass   *string `json:"current_user_can_bypass"`
 		}
@@ -724,6 +725,7 @@ func (g *GitHub) selfBypass(ctx context.Context, ids []int) (SelfBypass, error) 
 			return 0, err
 		case status != http.StatusOK:
 			return 0, errOddAnswer
+		case rs.ID == nil || *rs.ID != id: // an answer for another ruleset
 		case rs.Enforcement == nil || rs.CanBypass == nil:
 		default:
 			switch *rs.CanBypass {

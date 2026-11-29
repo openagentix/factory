@@ -362,7 +362,7 @@ func TestRulesetSelfBypass_GitHub(t *testing.T) {
 		p, err := g.BranchProtection(ctx)
 		return p, err, *paths
 	}
-	p, err, paths := read(two, map[string]rulesetAnswer{"1": never, "2": never})
+	p, err, paths := read(two, map[string]rulesetAnswer{"1": never, "2": {200, `{"id":2,"enforcement":"active","current_user_can_bypass":"never"}`}})
 	n := 0
 	for _, x := range paths {
 		if strings.Contains(x, "/rulesets/") {
@@ -376,15 +376,17 @@ func TestRulesetSelfBypass_GitHub(t *testing.T) {
 		answers map[string]rulesetAnswer
 		want    SelfBypass
 	}{
-		"one can bypass":       {map[string]rulesetAnswer{"1": never, "2": {200, `{"enforcement":"active","current_user_can_bypass":"always"}`}}, SelfBypassPossible},
-		"pull requests only":   {map[string]rulesetAnswer{"1": never, "2": {200, `{"enforcement":"active","current_user_can_bypass":"pull_requests_only"}`}}, SelfBypassPossible},
-		"exempt":               {map[string]rulesetAnswer{"1": never, "2": {200, `{"enforcement":"active","current_user_can_bypass":"exempt"}`}}, SelfBypassPossible},
+		"one can bypass":       {map[string]rulesetAnswer{"1": never, "2": {200, `{"id":2,"enforcement":"active","current_user_can_bypass":"always"}`}}, SelfBypassPossible},
+		"pull requests only":   {map[string]rulesetAnswer{"1": never, "2": {200, `{"id":2,"enforcement":"active","current_user_can_bypass":"pull_requests_only"}`}}, SelfBypassPossible},
+		"exempt":               {map[string]rulesetAnswer{"1": never, "2": {200, `{"id":2,"enforcement":"active","current_user_can_bypass":"exempt"}`}}, SelfBypassPossible},
 		"one not readable 403": {map[string]rulesetAnswer{"1": never, "2": {403, `{"message":"x"}`}}, SelfBypassUnknown},
 		"one not readable 404": {map[string]rulesetAnswer{"1": never}, SelfBypassUnknown},
-		"not active":           {map[string]rulesetAnswer{"1": never, "2": {200, `{"enforcement":"evaluate","current_user_can_bypass":"never"}`}}, SelfBypassUnknown},
-		"enforcement missing":  {map[string]rulesetAnswer{"1": never, "2": {200, `{"current_user_can_bypass":"never"}`}}, SelfBypassUnknown},
-		"bypass field missing": {map[string]rulesetAnswer{"1": never, "2": {200, `{"enforcement":"active"}`}}, SelfBypassUnknown},
-		"bypass odd value":     {map[string]rulesetAnswer{"1": never, "2": {200, `{"enforcement":"active","current_user_can_bypass":"sometimes"}`}}, SelfBypassUnknown},
+		"not active":           {map[string]rulesetAnswer{"1": never, "2": {200, `{"id":2,"enforcement":"evaluate","current_user_can_bypass":"never"}`}}, SelfBypassUnknown},
+		"enforcement missing":  {map[string]rulesetAnswer{"1": never, "2": {200, `{"id":2,"current_user_can_bypass":"never"}`}}, SelfBypassUnknown},
+		"bypass field missing": {map[string]rulesetAnswer{"1": never, "2": {200, `{"id":2,"enforcement":"active"}`}}, SelfBypassUnknown},
+		"another id":           {map[string]rulesetAnswer{"1": never, "2": {200, `{"id":3,"enforcement":"active","current_user_can_bypass":"never"}`}}, SelfBypassUnknown},
+		"no id in the answer":  {map[string]rulesetAnswer{"1": never, "2": {200, `{"enforcement":"active","current_user_can_bypass":"never"}`}}, SelfBypassUnknown},
+		"bypass odd value":     {map[string]rulesetAnswer{"1": never, "2": {200, `{"id":2,"enforcement":"active","current_user_can_bypass":"sometimes"}`}}, SelfBypassUnknown},
 	} {
 		p, err, _ := read(two, c.answers)
 		if err != nil || !p.Readable || p.SelfBypass != c.want || p.AnswersCheck5() {

@@ -144,3 +144,59 @@ func TestFakeWindowCountsEveryKindOfEvent(t *testing.T) {
 		t.Fatalf("the title change is out of the window: %+v", got)
 	}
 }
+
+// A label id is never given twice, not even after a label was deleted.
+func TestFakeLabelIDsAreNeverReused(t *testing.T) {
+	ctx := context.Background()
+	f := NewFake(DemoFixture(), newTestClock().Now)
+	n := f.SeedIssue("T", "B", "repo-owner", "OWNER")
+	f.SimulateLabelAs(n, "bug", Identity{"alice", 1001})
+	f.DeleteRepositoryLabel("bug")
+	f.SimulateLabelAs(n, "other", Identity{"alice", 1001})
+	f.SimulateLabelAs(n, "third", Identity{"alice", 1001})
+	got, err := f.IssueFacts(ctx, n)
+	must(t, err)
+	if len(got.LabelEvents) != 3 || got.LabelEvents[0].LabelKnown {
+		t.Fatalf("events = %+v", got.LabelEvents)
+	}
+	seen := map[string]string{}
+	for _, l := range got.Labels {
+		if prev, dup := seen[l.ID]; dup {
+			t.Fatalf("label %q and %q share the id %s", prev, l.Name, l.ID)
+		}
+		seen[l.ID] = l.Name
+	}
+	ids, err := f.FixedLabelIDs(ctx)
+	must(t, err)
+	for name, id := range ids {
+		if prev, dup := seen[id]; dup {
+			t.Fatalf("fixed label %q and %q share the id %s", name, prev, id)
+		}
+		seen[id] = name
+	}
+	if got.LabelEvents[1].LabelID == got.LabelEvents[2].LabelID {
+		t.Fatalf("two labels share an id: %+v", got.LabelEvents)
+	}
+}
+
+func TestLabelEventIs(t *testing.T) {
+	known := LabelEvent{LabelID: "LA_1", LabelKnown: true}
+	unknown := LabelEvent{} // a deleted label: no id, not known
+	for name, c := range map[string]struct {
+		e    LabelEvent
+		id   string
+		want bool
+	}{
+		"same id":                    {known, "LA_1", true},
+		"other id":                   {known, "LA_2", false},
+		"empty stored id, known":     {known, "", false},
+		"empty stored id, unknown":   {unknown, "", false},
+		"stored id, unknown event":   {unknown, "LA_1", false},
+		"id set but marked unknown":  {LabelEvent{LabelID: "LA_1"}, "LA_1", false},
+		"known with an empty own id": {LabelEvent{LabelKnown: true}, "", false},
+	} {
+		if got := c.e.Is(c.id); got != c.want {
+			t.Errorf("%s: %v, want %v", name, got, c.want)
+		}
+	}
+}

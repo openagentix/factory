@@ -488,3 +488,66 @@ func TestLoad_CancelledContextIsNeverMissing(t *testing.T) {
 		t.Errorf("text = %q", err)
 	}
 }
+
+func TestConfig_AccessorsServeRunnableTasksOnly(t *testing.T) {
+	m := goodFiles()
+	m[".factory/tasks/review.yaml"] = taskYAML("review", "codex", "prompts/review.md") + "  method: plugin:superpowers\n"
+	cfg, err := Load(context.Background(), &fakeReader{files: m}, request(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := strings.Join(cfg.TaskNames(), ","); got != "implement" {
+		t.Errorf("TaskNames = %q", got)
+	}
+	if n := len(cfg.Tasks()); n != 1 {
+		t.Errorf("Tasks = %d", n)
+	}
+	if tk, ok := cfg.Task("review"); ok || tk != nil {
+		t.Errorf("Task must not serve a task that cannot run: %v %v", tk, ok)
+	}
+	if p, ok := cfg.Prompt("review"); ok || p.Bytes != nil || p.Hash != "" {
+		t.Errorf("Prompt must not serve a task that cannot run: %+v %v", p, ok)
+	}
+	if _, ok := cfg.Task("implement"); !ok {
+		t.Error("a runnable task is served")
+	}
+	// The loaded accessors say they are for display.
+	if got := strings.Join(cfg.AllTaskNames(), ","); got != "implement,review" {
+		t.Errorf("AllTaskNames = %q", got)
+	}
+	if tk, ok := cfg.LoadedTask("review"); !ok || tk.Metadata.Name != "review" {
+		t.Errorf("LoadedTask = %v %v", tk, ok)
+	}
+	if p, ok := cfg.LoadedPrompt("review"); !ok || len(p.Bytes) == 0 {
+		t.Errorf("LoadedPrompt = %+v %v", p, ok)
+	}
+	if _, ok := cfg.LoadedTask("fix-ci"); ok {
+		t.Error("a task that was not loaded is not there")
+	}
+}
+
+func TestConfig_NilIsEmpty(t *testing.T) {
+	var c *Config
+	if c.Commit() != "" || c.Factory() != nil || c.TaskNames() != nil || c.AllTaskNames() != nil || len(c.Tasks()) != 0 || len(c.NotRunnable()) != 0 {
+		t.Error("a nil config answers empty")
+	}
+	if tk, ok := c.Task("implement"); ok || tk != nil {
+		t.Error("Task")
+	}
+	if tk, ok := c.LoadedTask("implement"); ok || tk != nil {
+		t.Error("LoadedTask")
+	}
+	if _, ok := c.Prompt("implement"); ok {
+		t.Error("Prompt")
+	}
+	if _, ok := c.LoadedPrompt("implement"); ok {
+		t.Error("LoadedPrompt")
+	}
+	if ok, why := c.Runnable("implement"); ok || why != ReasonMissing {
+		t.Errorf("Runnable = %v %q", ok, why)
+	}
+	zero := &Config{}
+	if ok, why := zero.Runnable("x"); ok || why != ReasonMissing {
+		t.Errorf("zero Runnable = %v %q", ok, why)
+	}
+}

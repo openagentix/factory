@@ -354,11 +354,19 @@ func asciiLower(s string) string {
 	return string(b)
 }
 
-// Commit is the commit the configuration came from.
-func (c *Config) Commit() string { return c.commit }
+// Commit is the commit the configuration came from. A nil Config answers "".
+func (c *Config) Commit() string {
+	if c == nil {
+		return ""
+	}
+	return c.commit
+}
 
-// Factory returns a copy of the factory file.
+// Factory returns a copy of the factory file. A nil Config answers nil.
 func (c *Config) Factory() *api.Factory {
+	if c == nil || c.factoryRaw == nil {
+		return nil
+	}
 	f, err := api.ParseFactory(c.factoryRaw)
 	if err != nil {
 		// Load checked these bytes. This cannot happen.
@@ -367,11 +375,47 @@ func (c *Config) Factory() *api.Factory {
 	return f
 }
 
-// TaskNames lists the loaded tasks, in the fixed order of TaskNames.
-func (c *Config) TaskNames() []string { return append([]string(nil), c.taskOrdered...) }
+// The accessors without "Loaded" or "All" in the name serve only the tasks
+// that can run here. A caller that forgets to ask Runnable cannot get a task
+// that looks usable and is not. The accessors with "Loaded" or "All" in the
+// name serve every task that was loaded, for display only. Every method
+// answers empty on a nil Config.
 
-// Task returns a copy of a loaded task.
+// TaskNames lists the runnable tasks, in the fixed order of TaskNames.
+func (c *Config) TaskNames() []string { return c.names(true) }
+
+// AllTaskNames lists every loaded task, runnable or not. For display only.
+func (c *Config) AllTaskNames() []string { return c.names(false) }
+
+func (c *Config) names(runnableOnly bool) []string {
+	if c == nil {
+		return nil
+	}
+	var out []string
+	for _, n := range c.taskOrdered {
+		if _, bad := c.blocked[n]; bad && runnableOnly {
+			continue
+		}
+		out = append(out, n)
+	}
+	return out
+}
+
+// Task returns a copy of a runnable task. A task that is loaded but cannot
+// run here is not served: see LoadedTask.
 func (c *Config) Task(name string) (*api.Task, bool) {
+	if ok, _ := c.Runnable(name); !ok {
+		return nil, false
+	}
+	return c.LoadedTask(name)
+}
+
+// LoadedTask returns a copy of any loaded task, runnable or not. For display
+// only: never start a run from it without asking Runnable.
+func (c *Config) LoadedTask(name string) (*api.Task, bool) {
+	if c == nil {
+		return nil, false
+	}
 	raw, ok := c.taskRaw[name]
 	if !ok {
 		return nil, false
@@ -383,18 +427,31 @@ func (c *Config) Task(name string) (*api.Task, bool) {
 	return t, true
 }
 
-// Tasks returns a copy of every loaded task, in the order of TaskNames.
+// Tasks returns a copy of every runnable task, in the order of TaskNames.
 func (c *Config) Tasks() []*api.Task {
-	out := make([]*api.Task, 0, len(c.taskOrdered))
-	for _, n := range c.taskOrdered {
+	var out []*api.Task
+	for _, n := range c.TaskNames() {
 		t, _ := c.Task(n)
 		out = append(out, t)
 	}
 	return out
 }
 
-// Prompt returns a copy of the prompt a task names.
+// Prompt returns a copy of the prompt of a runnable task. A task that cannot
+// run here has none: see LoadedPrompt.
 func (c *Config) Prompt(task string) (Prompt, bool) {
+	if ok, _ := c.Runnable(task); !ok {
+		return Prompt{}, false
+	}
+	return c.LoadedPrompt(task)
+}
+
+// LoadedPrompt returns a copy of the prompt of any loaded task. For display
+// only.
+func (c *Config) LoadedPrompt(task string) (Prompt, bool) {
+	if c == nil {
+		return Prompt{}, false
+	}
 	p, ok := c.prompts[task]
 	if !ok {
 		return Prompt{}, false
@@ -406,6 +463,9 @@ func (c *Config) Prompt(task string) (Prompt, bool) {
 // reason is a stored code: ReasonUnsupported, ReasonHarnessNotInstalled, or
 // ReasonMissing for a task that was not loaded.
 func (c *Config) Runnable(task string) (bool, Reason) {
+	if c == nil {
+		return false, ReasonMissing
+	}
 	if _, ok := c.taskRaw[task]; !ok {
 		return false, ReasonMissing
 	}
@@ -418,6 +478,9 @@ func (c *Config) Runnable(task string) (bool, Reason) {
 // NotRunnable lists the loaded tasks that cannot run here, with the reason,
 // in the order of TaskNames.
 func (c *Config) NotRunnable() []Blocked {
+	if c == nil {
+		return nil
+	}
 	var out []Blocked
 	for _, n := range c.taskOrdered {
 		if why, bad := c.blocked[n]; bad {

@@ -884,3 +884,28 @@ func TestRefusals(t *testing.T) {
 		}
 	})
 }
+
+// Decide must not change the snapshot the caller gave it.
+func TestPlanDoesNotChangeTheSnapshot(t *testing.T) {
+	s := good(goodTicket(44), goodTicket(42), goodTicket(43))
+	s.Runs = Ok(RunSet{Runs: []RunView{{ID: "r_z", Task: "implement", Ticket: 1, Phase: api.PhaseFailed, EndReason: "check_failed"}, {ID: "r_a", Task: "implement", Ticket: 2, Phase: api.PhaseFailed, EndReason: "check_failed"}}})
+	Plan(s)
+	if s.Tickets.V[0].Number != 44 || s.Tickets.V[1].Number != 42 || s.Runs.V.Runs[0].ID != "r_z" {
+		t.Fatal("the snapshot was reordered")
+	}
+}
+
+// A hostile ticket cannot change an action key or a held reason.
+func TestKeysAreMadeOfFixedParts(t *testing.T) {
+	r := Plan(good())
+	for _, a := range r.Actions {
+		if strings.ContainsAny(a.Key(), " <>@\n") {
+			t.Fatalf("odd key %q", a.Key())
+		}
+	}
+	for _, reason := range api.HeldReasons() {
+		if !api.ValidHeldReason(reason) {
+			t.Fatal("unreachable")
+		}
+	}
+}

@@ -62,6 +62,10 @@ func (d *Driver) carryOutHold(ctx context.Context, c *cycleState, h orchestrator
 		c.failure("hold_bad_action", h.Ticket)
 		return
 	}
+	if !c.g.Snapshot.Runs.Good() {
+		c.failure("hold_runs_unread", h.Ticket)
+		return
+	}
 	rows := heldRowsOf(c, h.Ticket)
 	switch len(rows) {
 	case 1:
@@ -79,11 +83,9 @@ func (d *Driver) carryOutHold(ctx context.Context, c *cycleState, h orchestrator
 			return
 		}
 	case 0:
-		task, ok := c.taskOf()
-		if !ok {
-			c.failure("hold_no_task", h.Ticket)
-			return
-		}
+		// Without a loaded task the row has no limits and the built-in
+		// method. The start fills them in when it reuses the row.
+		task, _ := c.taskOf()
 		id, err := d.newRunID(c)
 		if err != nil {
 			c.failure("hold_no_id", h.Ticket)
@@ -111,15 +113,19 @@ func (d *Driver) carryOutHold(ctx context.Context, c *cycleState, h orchestrator
 
 // newRow makes an unsaved run row for the implement task. Phase is queued.
 func (d *Driver) newRow(ctx context.Context, task *api.Task, id string, ticket, goal, attempt int, kind, ref string) *api.Run {
-	method := task.Spec.Method
-	if method == "" {
-		method = api.MethodBuiltin
+	method := api.MethodBuiltin
+	limits := api.RunLimits{}
+	if task != nil {
+		if task.Spec.Method != "" {
+			method = task.Spec.Method
+		}
+		limits = api.RunLimits{Deadline: task.Spec.Limits.Deadline, MaxCostUSD: task.Spec.Limits.MaxCostUSD}
 	}
 	return &api.Run{
 		ID: id, Task: api.TaskImplement, Attempt: attempt, Goal: goal, Ticket: ticket,
 		Mode: api.ModeUnattended, Method: method, MethodUsed: method,
 		Trigger:   api.TriggerRef{Kind: kind, Ref: ref},
-		Limits:    api.RunLimits{Deadline: task.Spec.Limits.Deadline, MaxCostUSD: task.Spec.Limits.MaxCostUSD},
+		Limits:    limits,
 		Phase:     api.PhaseQueued,
 		CreatedAt: d.hostNow(ctx),
 	}

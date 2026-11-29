@@ -158,3 +158,63 @@ func TestDriveVersionFromTheProgramOnly(t *testing.T) {
 		t.Fatalf("the first line, trimmed, is the version: %+v", runs)
 	}
 }
+
+// alteringHost changes the facts of an issue after a switch is on, with no
+// edit time, as a host that serves a changed body would.
+type alteringHost struct {
+	*githost.Fake
+	on    bool
+	alter func(*githost.IssueFacts)
+}
+
+func (h *alteringHost) IssueFacts(ctx context.Context, n int) (githost.IssueFacts, error) {
+	f, err := h.Fake.IssueFacts(ctx, n)
+	if err == nil && h.on && h.alter != nil {
+		h.alter(&f)
+	}
+	return f, err
+}
+
+// The hash alone, with no sign of an edit in the facts, cancels the start. So
+// does a parent that is not the goal of the decision.
+func TestDriveHashDriftAndParentDriftCancelTheStart(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		alter func(w *driveWorld, f *githost.IssueFacts)
+	}{
+		{"the body differs", func(w *driveWorld, f *githost.IssueFacts) { f.Body += " (and more)" }},
+		{"the title differs", func(w *driveWorld, f *githost.IssueFacts) { f.Title = "Another title" }},
+		{"another parent", func(w *driveWorld, f *githost.IssueFacts) {
+			f.Parent = &githost.IssueRef{Owner: "demo", Name: "demo", Number: w.goal + 77}
+		}},
+		{"a parent in another repository", func(w *driveWorld, f *githost.IssueFacts) {
+			f.Parent = &githost.IssueRef{Owner: "other", Name: "repo", Number: w.goal}
+		}},
+		{"no parent", func(w *driveWorld, f *githost.IssueFacts) { f.Parent = nil }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			w := newDriveWorld(t)
+			ah := &alteringHost{Fake: w.e.h}
+			ah.alter = func(f *githost.IssueFacts) { tc.alter(w, f) }
+			w.host = ah
+			n := w.readyTicket()
+			w.succeeds()
+			d := w.driverWithHook(func(step string) {
+				if step == "start.claim_stored" {
+					ah.on = true
+				}
+			})
+			rep := w.cycle(d)
+			if rep.Started == nil || rep.Started.Outcome != OutcomeCancelled || len(w.fake.Started()) != 0 {
+				t.Fatalf("report %+v", rep.Started)
+			}
+			runs := w.runsOf(n)
+			if runs[0].Phase != api.PhaseCancelled || w.liveClaims(n) != 0 {
+				t.Fatalf("run %+v", runs[0])
+			}
+			if a, _, _ := w.e.s.CountAttempts(context.Background(), n); a != 0 {
+				t.Fatalf("attempts %d", a)
+			}
+		})
+	}
+}

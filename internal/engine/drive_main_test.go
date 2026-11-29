@@ -43,3 +43,5 @@ func oxfBinary(t *testing.T) string {
 	}
 	return oxfBin
 }
+
+func writeScript(path, body string) error { return os.WriteFile(path, []byte(body), 0o700) }

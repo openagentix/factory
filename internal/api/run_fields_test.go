@@ -171,7 +171,7 @@ func TestEndReasonUsesAttempt(t *testing.T) {
 
 func TestHeldReasonsAreTheRecordList(t *testing.T) {
 	want := []string{"cap", "throttle", "staging_frozen", "level_unset", "level_off", "level_guided", "read_failed",
-		"key_busy", "untrusted_trigger", "too_many_cut_offs", "needs_human", "goal_not_approved", "paused", "machine_busy"}
+		"key_busy", "untrusted_trigger", "too_many_cut_offs", "needs_human", "goal_not_approved", "paused", "machine_busy", "waiting_dependency"}
 	for _, s := range want {
 		if !ValidHeldReason(s) {
 			t.Errorf("%q must be a held reason", s)

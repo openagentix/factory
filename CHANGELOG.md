@@ -29,6 +29,9 @@ There is no release yet. While the version is 0.x, minor releases can change int
 
 ### Added
 
+- Claims on the git host now follow record 0003. The claim with the lowest comment id wins. A claim counts only from an identity the caller lists, matched by login and account id, with the exact marker text and unedited. Expiry uses the host's own time. A release frees a ticket, and only the claimer can post it. A claim can be checked again before each later step. Nothing uses the new claims yet.
+- The factory's own markers now count only from its own login and account id.
+- A posted comment returns its id, and the host's time can be read.
 - The decisions of the run engine are built, and nothing carries them out yet. Given what was read from the store and the git host, they say which ticket may start, which must wait and why, when a person is needed, and which interrupted run to continue. They also write the fixed texts the factory posts, and the input file a run gets. Only the `implement` task is decided.
 - Two new reasons for waiting: `machine_busy` and `waiting_dependency`.
 - The factory can load its configuration from one commit: `.factory/factory.yaml`, the task files with the fixed task names, and the prompt each task names. It reads nothing else. A failed read or a file that is not valid stops the whole load. A task whose harness is not installed on the machine, or that the factory cannot serve yet, is loaded and marked as not able to run. Nothing uses the loader yet.

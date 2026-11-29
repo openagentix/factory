@@ -83,7 +83,9 @@ type TicketReport struct {
 	// snapshot as a ticket whose verdicts are failed reads.
 	Failed []int
 	// HeldWithoutLabel is the ids of held runs whose ticket no longer has the
-	// ready label. Such a ticket is not read. The driver can end these runs.
+	// ready label. Such a ticket is not read. The label check here is by NAME,
+	// which an untrusted writer controls. A driver must check the effective
+	// state by label id before it ends such a run.
 	HeldWithoutLabel []string
 	// DroppedUntrustedAuthor counts ready tickets left out because their
 	// author is not on the trusted list. They can never start.
@@ -114,6 +116,10 @@ type TicketReporter interface {
 // A list of open tickets that hit a size cap is used as far as it goes (a
 // ticket that is not seen is never started); a list that failed fails the
 // whole part.
+//
+// An edited question comment fails the question read. The ticket then stays
+// held and cannot continue. A person closes it and writes a new ticket. This
+// is a limit named in the record.
 //
 // Limits. The parent of a ticket can be changed after the trusted add of the
 // ready label. This is not detected: the parent is read as it is now. A
@@ -205,29 +211,50 @@ func (r *TicketsReader) ReadTickets(ctx context.Context, env TicketEnv) orchestr
 	// verifying, publishing or queued), or a run is held and the ticket still
 	// has the ready label. A held run of a ticket without the label does not
 	// make it a candidate. Its id is reported.
-	withRun := map[int]bool{}
+	active := map[int]bool{}   // a run is working, verifying, publishing or queued
+	heldOnly := map[int]bool{} // the only runs are held ones, and the ticket has the label
+	junk := map[int]bool{}     // a held run says untrusted_trigger
 	for _, run := range env.Snapshot.Runs.V.Runs {
 		if run.Ticket < 1 || run.Phase.IsTerminal() {
 			continue
 		}
-		if run.Phase == api.PhaseHeld && !labeled[run.Ticket] {
-			rep.HeldWithoutLabel = append(rep.HeldWithoutLabel, run.ID)
+		if run.Phase == api.PhaseHeld {
+			if !labeled[run.Ticket] {
+				rep.HeldWithoutLabel = append(rep.HeldWithoutLabel, run.ID)
+				continue
+			}
+			heldOnly[run.Ticket] = true
+			if run.HeldReason == api.HeldUntrustedTrigger {
+				junk[run.Ticket] = true
+			}
 			continue
 		}
-		withRun[run.Ticket] = true
+		active[run.Ticket] = true
 	}
 	sort.Strings(rep.HeldWithoutLabel)
-	listed := map[int]bool{}
+	// Order: tickets with an active run; then held and trusted-author ready
+	// tickets together by rising number (a held row gives no priority); last
+	// the tickets whose held row says untrusted_trigger, so old junk cannot
+	// fill the cap.
+	rest, last := map[int]bool{}, map[int]bool{}
 	for n := range labeled {
 		switch {
-		case withRun[n]:
-		case trusted[n]:
-			listed[n] = true
+		case active[n]:
+		case heldOnly[n] || trusted[n]:
+			if junk[n] {
+				last[n] = true
+			} else {
+				rest[n] = true
+			}
 		default:
 			rep.DroppedUntrustedAuthor++
 		}
 	}
-	order := append(sortedKeys(withRun), sortedKeys(listed)...)
+	for n := range active {
+		delete(rest, n)
+		delete(last, n)
+	}
+	order := append(append(sortedKeys(active), sortedKeys(rest)...), sortedKeys(last)...)
 	rep.Candidates = len(order)
 	if len(order) > r.max {
 		rep.CapHit, rep.Unread = true, slices.Clone(order[r.max:])
@@ -345,7 +372,9 @@ func (r *TicketsReader) readTicket(ctx context.Context, env TicketEnv, n int) (o
 		var pending bool
 		tk.Question, pending = r.question(ctx, env, n, tk.NeedsHuman, latest)
 		// The question was asked after the latest removal, and the label is
-		// not on yet. The ticket waits for a person. The snapshot has no field
+		// not on yet. The label may be off on the host in this case, and the
+		// factory does not put it back. A person adds the label, answers and
+		// removes it. The ticket waits for a person. The snapshot has no field
 		// for this, so NeedsHuman says it: the decision then holds the ticket
 		// as needs_human and posts and puts back nothing.
 		if pending {

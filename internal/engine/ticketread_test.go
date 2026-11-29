@@ -20,6 +20,8 @@ type ticketWorld struct {
 	t    *testing.T
 	e    *env
 	goal int
+	// heldReason is the reason runOf gives a held run. Empty means cap.
+	heldReason string
 }
 
 func newTicketWorld(t *testing.T) *ticketWorld {
@@ -471,7 +473,7 @@ func TestTicketRequestsPerCycle(t *testing.T) {
 	}
 }
 
-func TestTicketCapIsVisibleAndSkipsTheNewestReadyTickets(t *testing.T) {
+func TestTicketCapIsVisibleAndSkipsTheHighestNumbers(t *testing.T) {
 	ctx := context.Background()
 	w := newTicketWorld(t)
 	r := NewTicketReader(w.e.h, w.e.s.(TicketStore))
@@ -483,7 +485,7 @@ func TestTicketCapIsVisibleAndSkipsTheNewestReadyTickets(t *testing.T) {
 		w.ready(n, w.id("alice"))
 		nums = append(nums, n)
 	}
-	// The newest ticket has a held run, so it is read first.
+	// A held run gives its ticket no priority: the newest ticket is left out.
 	held := &api.Run{ID: "r_0000000000000000000000000h", Task: "implement", Attempt: 1, Goal: w.goal, Ticket: nums[3],
 		Mode: api.ModeUnattended, Method: api.MethodBuiltin, MethodUsed: api.MethodBuiltin,
 		Trigger: api.TriggerRef{Kind: "issueLabeled", Ref: "#1"}, Phase: api.PhaseHeld, HeldReason: api.HeldCap,
@@ -493,14 +495,14 @@ func TestTicketCapIsVisibleAndSkipsTheNewestReadyTickets(t *testing.T) {
 	}
 	g, _ := w.gather()
 	rep := g.TicketReport
-	if !rep.CapHit || rep.Candidates != 4 || len(rep.Unread) != 2 || rep.Unread[0] != nums[1] || rep.Unread[1] != nums[2] {
+	if !rep.CapHit || rep.Candidates != 4 || len(rep.Unread) != 2 || rep.Unread[0] != nums[2] || rep.Unread[1] != nums[3] {
 		t.Fatalf("%+v nums %v", rep, nums)
 	}
 	got := map[int]bool{}
 	for _, tk := range g.Snapshot.Tickets.V {
 		got[tk.Number] = true
 	}
-	if len(got) != 2 || !got[nums[0]] || !got[nums[3]] {
+	if len(got) != 2 || !got[nums[0]] || !got[nums[1]] {
 		t.Fatalf("read %v", got)
 	}
 }
@@ -512,6 +514,9 @@ func (w *ticketWorld) runOf(n int, id string, phase api.Phase) *api.Run {
 		CreatedAt: time.Date(2026, 11, 29, 8, 0, 0, 0, time.UTC)}
 	if phase == api.PhaseHeld {
 		r.HeldReason = api.HeldCap
+		if w.heldReason != "" {
+			r.HeldReason = w.heldReason
+		}
 	}
 	if phase == api.PhaseWorking {
 		st := r.CreatedAt.Add(time.Second)
@@ -977,5 +982,33 @@ func TestTicketHashCoversTitleAndBodyWithoutAmbiguity(t *testing.T) {
 	}
 	if len(a) != 64 || strings.ToLower(a) != a {
 		t.Fatalf("%q", a)
+	}
+}
+
+// Old tickets by a trusted author, made ready by an untrusted writer, hold
+// untrusted_trigger rows. They have low numbers. They must not fill the cap.
+func TestTicketJunkHeldTicketsDoNotFillTheCap(t *testing.T) {
+	w := newTicketWorld(t)
+	rd := NewTicketReader(w.e.h, w.e.s.(TicketStore))
+	rd.SetCap(1)
+	w.e.src.Tickets = rd
+	w.heldReason = api.HeldUntrustedTrigger
+	junk1, junk2 := w.ticket("alice"), w.ticket("alice")
+	for i, n := range []int{junk1, junk2} {
+		w.ready(n, w.id("carol")) // an untrusted writer
+		w.runOf(n, "r_0000000000000000000000000"+string(rune('j'+i)), api.PhaseHeld)
+	}
+	w.heldReason = ""
+	good := w.ticket("alice")
+	w.ready(good, w.id("alice"))
+	g, r := w.gather()
+	if rep := g.TicketReport; !rep.CapHit || len(rep.Unread) != 2 {
+		t.Fatalf("%+v", rep)
+	}
+	if len(g.Snapshot.Tickets.V) != 1 || g.Snapshot.Tickets.V[0].Number != good {
+		t.Fatalf("%+v", g.Snapshot.Tickets)
+	}
+	if st := starts(r); len(st) != 1 || st[0].Ticket != good {
+		t.Fatalf("%+v", r)
 	}
 }

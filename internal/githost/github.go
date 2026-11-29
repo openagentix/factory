@@ -184,17 +184,27 @@ var errTooLarge = errors.New("githost: answer larger than the size cap")
 
 // do is call with a size cap. It also returns how many bytes the answer had.
 func (g *GitHub) do(ctx context.Context, token, method, target string, body, out any, limit int) (http.Header, int, error) {
+	h, _, n, err := g.doStatus(ctx, token, method, target, body, out, limit)
+	return h, n, err
+}
+
+// errOddAnswer is returned by a read that needs a 200 with a body and got
+// something else, such as a 304 or an empty answer.
+var errOddAnswer = errors.New("githost: the host answered a read with a status other than 200 or with no body")
+
+// doStatus is do that also returns the status code.
+func (g *GitHub) doStatus(ctx context.Context, token, method, target string, body, out any, limit int) (http.Header, int, int, error) {
 	var rd io.Reader
 	if body != nil {
 		b, err := json.Marshal(body)
 		if err != nil {
-			return nil, 0, err
+			return nil, 0, 0, err
 		}
 		rd = bytes.NewReader(b)
 	}
 	req, err := http.NewRequestWithContext(ctx, method, target, rd)
 	if err != nil {
-		return nil, 0, errors.New(g.redact(err.Error()))
+		return nil, 0, 0, errors.New(g.redact(err.Error()))
 	}
 	req.Header.Set("Authorization", "Bearer "+token)
 	req.Header.Set("Accept", "application/vnd.github+json")
@@ -205,25 +215,25 @@ func (g *GitHub) do(ctx context.Context, token, method, target string, body, out
 	}
 	resp, err := g.hc.Do(req)
 	if err != nil {
-		return nil, 0, fmt.Errorf("githost: request failed: %s", g.redact(err.Error()))
+		return nil, 0, 0, fmt.Errorf("githost: request failed: %s", g.redact(err.Error()))
 	}
 	defer resp.Body.Close()
 	data, err := io.ReadAll(io.LimitReader(resp.Body, int64(limit)+1))
 	if err != nil {
-		return nil, 0, fmt.Errorf("githost: reading the answer failed: %s", g.redact(err.Error()))
+		return nil, 0, 0, fmt.Errorf("githost: reading the answer failed: %s", g.redact(err.Error()))
 	}
 	if len(data) > limit {
-		return nil, len(data), errTooLarge
+		return nil, 0, len(data), errTooLarge
 	}
 	if resp.StatusCode >= 400 {
-		return nil, len(data), g.errorFor(resp, data)
+		return nil, 0, len(data), g.errorFor(resp, data)
 	}
 	if out != nil && len(bytes.TrimSpace(data)) > 0 {
 		if err := json.Unmarshal(data, out); err != nil {
-			return nil, len(data), fmt.Errorf("githost: the host sent an answer that is not the expected JSON (status %d)", resp.StatusCode)
+			return nil, 0, len(data), fmt.Errorf("githost: the host sent an answer that is not the expected JSON (status %d)", resp.StatusCode)
 		}
 	}
-	return resp.Header, len(data), nil
+	return resp.Header, resp.StatusCode, len(data), nil
 }
 
 // errorFor turns a failed answer into a typed error. Nothing from the
@@ -304,12 +314,15 @@ func (g *GitHub) getAllDate(ctx context.Context, path string, q url.Values, each
 			return hostNow, &TruncatedError{Read: count, Reason: "page limit reached"}
 		}
 		var items []json.RawMessage
-		hdr, n, err := g.do(ctx, g.propose, http.MethodGet, next, nil, &items, g.maxBytes-used)
+		hdr, status, n, err := g.doStatus(ctx, g.propose, http.MethodGet, next, nil, &items, g.maxBytes-used)
 		if errors.Is(err, errTooLarge) {
 			return hostNow, &TruncatedError{Read: count, Reason: "size limit reached"}
 		}
 		if err != nil {
 			return time.Time{}, err
+		}
+		if status != http.StatusOK || items == nil { // a 304, or an empty answer, is never an empty page
+			return time.Time{}, errOddAnswer
 		}
 		if wantDate {
 			if hostNow, err = hostDate(hdr); err != nil {
@@ -591,7 +604,7 @@ func (g *GitHub) readRaw(ctx context.Context, n int, since time.Time, wantDate b
 }
 
 func (g *GitHub) listComments(ctx context.Context, n int, since time.Time) ([]Comment, error) {
-	factory, err := g.factoryLogin(ctx)
+	factory, err := g.Self(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -691,9 +704,12 @@ func (g *GitHub) readUser(ctx context.Context) (Identity, http.Header, error) {
 		Login string `json:"login"`
 		ID    int64  `json:"id"`
 	}
-	h, err := g.call(ctx, g.propose, http.MethodGet, g.base.String()+"/user", nil, &u)
+	h, status, _, err := g.doStatus(ctx, g.propose, http.MethodGet, g.base.String()+"/user", nil, &u, maxBody)
 	if err != nil {
 		return Identity{}, nil, err
+	}
+	if status != http.StatusOK {
+		return Identity{}, nil, errOddAnswer
 	}
 	if u.Login == "" || u.ID <= 0 {
 		return Identity{}, nil, errors.New("githost: the host did not say who the propose token is, with a login and an id")
@@ -722,6 +738,9 @@ func (g *GitHub) Self(ctx context.Context) (Identity, error) {
 	}
 	g.mu.Lock()
 	g.selfID = id
+	if g.login == "" {
+		g.login = id.Login // one user read serves both
+	}
 	g.mu.Unlock()
 	return id, nil
 }
@@ -753,8 +772,8 @@ func (g *GitHub) postMarked(ctx context.Context, _ string, n int, text, marker s
 
 func (g *GitHub) settle(ctx context.Context) error { return g.sleep(ctx, g.settleTime) }
 
-// Claim claims a ticket (see Proposer). On any error with a non-zero
-// ClaimResult.Comment the caller must call Release.
+// Claim claims a ticket (see Proposer). On any error the caller must call
+// Release for the same machine and run.
 func (g *GitHub) Claim(ctx context.Context, n int, machineID, runID string, expiry time.Duration, trusted []Identity) (ClaimResult, error) {
 	return claimFlow(ctx, g, n, machineID, runID, expiry, trusted)
 }

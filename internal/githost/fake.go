@@ -486,8 +486,8 @@ func (f *Fake) ListComments(_ context.Context, n int, since time.Time) ([]Commen
 	if err != nil {
 		return nil, err
 	}
-	self := f.self()
-	return classify(raws, self, since, func(l string) bool { return f.writer(l) || isFactoryLogin(l, self) }), trunc
+	self := Identity{Login: f.self(), ID: f.idFor(f.self())}
+	return classify(raws, self, since, func(l string) bool { return f.writer(l) || isFactoryLogin(l, self.Login) }), trunc
 }
 
 type failure struct {
@@ -699,8 +699,8 @@ func (f *Fake) settle(ctx context.Context) error {
 	return ctx.Err()
 }
 
-// Claim claims a ticket (see Proposer). On any error with a non-zero
-// ClaimResult.Comment the caller must call Release.
+// Claim claims a ticket (see Proposer). On any error the caller must call
+// Release for the same machine and run.
 func (f *Fake) Claim(ctx context.Context, n int, machineID, runID string, expiry time.Duration, trusted []Identity) (ClaimResult, error) {
 	return claimFlow(ctx, f, n, machineID, runID, expiry, trusted)
 }

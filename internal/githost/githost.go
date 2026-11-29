@@ -425,6 +425,11 @@ type Proposer interface {
 	// expiry by host time. The lowest comment id wins. A loser releases its
 	// claim before it returns. A failed or truncated read, or an own claim
 	// that is not in the second read, is an error.
+	//
+	// On ANY error from Claim the caller must call Release for the same
+	// machine and run. A post that was written but whose answer was lost leaves
+	// a claim on the host and no comment id (Comment is 0). Release works by
+	// machine and run and is safe to repeat.
 	Claim(ctx context.Context, number int, machineID, runID string, expiry time.Duration, trusted []Identity) (ClaimResult, error)
 	// Release posts the release marker of a claim. It posts nothing when the
 	// factory's own release of this machine and run is already there. Only

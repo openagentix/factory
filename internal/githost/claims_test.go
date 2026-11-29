@@ -395,6 +395,26 @@ func claimTests() []struct {
 					t.Fatalf("tail %q: %v", tail, err)
 				}
 			}
+			// A host that rewrites every line end to CRLF changes nothing.
+			crlf := strings.ReplaceAll(good, "\n", "\r\n")
+			w.seed(tk, "factory-bot", strings.ReplaceAll("Claimed by a factory run.\n\n"+claimM("m9", "run-c"), "\n", "\r\n")+"\r\n", time.Time{})
+			if _, err := w.host.CheckClaim(ctx, tk, "m9", "run-c", exp, w.fb()); err != nil {
+				t.Fatalf("a body with CRLF line ends: %v", err)
+			}
+			_ = crlf
+			// Only CRLF is turned into LF. Nothing else is repaired.
+			for name, body := range map[string]string{
+				"a lone CR":           strings.ReplaceAll("Claimed by a factory run.\n\n"+claimM("m9", "run-d"), "\n", "\r"),
+				"a leading space":     " Claimed by a factory run.\n\n" + claimM("m9", "run-d"),
+				"two trailing CRLF":   strings.ReplaceAll("Claimed by a factory run.\n\n"+claimM("m9", "run-d")+"\n\n", "\n", "\r\n"),
+				"a CR before the end": "Claimed by a factory run.\n\n" + claimM("m9", "run-d") + "\r",
+				"a no-break space":    "Claimed by a factory run.\n\n" + claimM("m9", "run-d") + "\n\u00a0",
+			} {
+				w.seed(tk, "factory-bot", body, time.Time{})
+				if _, err := w.host.CheckClaim(ctx, tk, "m9", "run-d", exp, w.fb()); !errors.Is(err, ErrClaimMissing) {
+					t.Fatalf("%s: counted as a claim (%v)", name, err)
+				}
+			}
 			// A release with a bad body does not free the claim.
 			for name, body := range map[string]string{
 				"text above": "hello\n\n" + relM("m9", "run-t0"), "trailing space": "Claim released by a factory run.\n\n" + relM("m9", "run-t0") + " ",
@@ -430,6 +450,28 @@ func claimTests() []struct {
 						t.Fatalf("%s: the id %d is not the claim comment %+v", name, r.Comment, last)
 					}
 				}()
+			}
+		}},
+		{"a factory marker by the same login with another id is plain text", func(t *testing.T, w *claimWorld) {
+			other := w.idOf("factory-bot") + 1
+			run, _ := RunMarker("run-9")
+			for _, body := range []string{"x\n\n" + run, AnswerBody("blue"), claimBody(ClaimMarker{"m9", "run-z"}), releaseBody(ClaimMarker{"m9", "run-z"})} {
+				w.seedID(tk, "factory-bot", other, body)
+			}
+			cs, err := w.host.ListComments(ctx, tk, time.Time{})
+			if err != nil || len(cs) != 4 {
+				t.Fatalf("%d comments, %v", len(cs), err)
+			}
+			for _, c := range cs {
+				if c.Kind != KindPerson || c.RunID != "" || c.Claim != nil || c.Release != nil {
+					t.Fatalf("a marker by another id counted: %+v", c)
+				}
+			}
+			// The same text with the right id is the factory's.
+			w.seedID(tk, "factory-bot", w.idOf("factory-bot"), "x\n\n"+run)
+			cs, _ = w.host.ListComments(ctx, tk, time.Time{})
+			if last := cs[len(cs)-1]; last.Kind != KindFactory || last.RunID != "run-9" {
+				t.Fatalf("own marker = %+v", last)
 			}
 		}},
 		{"a failed post gives no comment id", func(t *testing.T, w *claimWorld) {
@@ -711,6 +753,10 @@ func TestGitHubCommentsCarryTheAuthorID(t *testing.T) {
 	}
 	// A comment whose author has no id reads as 0, never as another id.
 	g, _ := testGH(t, func(rw http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/user" {
+			_, _ = rw.Write([]byte(`{"login":"factory-bot","id":5}`))
+			return
+		}
 		_, _ = rw.Write([]byte(`[{"id":5,"body":"x","author_association":"OWNER","created_at":"2026-11-26T09:00:00Z","updated_at":"2026-11-26T09:00:00Z","user":{"login":"factory-bot"}}]`))
 	})
 	cs, err = g.ListComments(context.Background(), 3, time.Time{})
@@ -881,5 +927,78 @@ func TestFakeAStrangerFloodCutsTheListAndClaimsFail(t *testing.T) {
 	cs, err := f2.host.ListComments(ctx, 3, time.Time{})
 	if !errors.As(err, &trunc) || len(cs) != 0 {
 		t.Fatalf("ListComments = %d comments, %v; the cap counts strangers too, and they are not shown", len(cs), err)
+	}
+}
+
+func TestFakeAnyErrorFromClaimIsFollowedByARelease(t *testing.T) {
+	ctx := context.Background()
+	w := newFakeClaimWorld(t)
+	f := w.host.(*Fake)
+	f.FailNext("Claim", true) // the claim is written, the call fails, no id comes back
+	r, err := f.Claim(ctx, 3, "m1", "run-a", time.Hour, w.fb())
+	if err == nil || r.Won || r.Comment != 0 {
+		t.Fatalf("claim = %+v %v", r, err)
+	}
+	// The claim is on the host and blocks the ticket.
+	if c, err := f.Claim(ctx, 3, "m2", "run-b", time.Hour, w.fb()); err != nil || c.Won {
+		t.Fatalf("a second machine = %+v %v, want it to lose to the stray claim", c, err)
+	}
+	must(t, f.Release(ctx, 3, "m1", "run-a", time.Hour, w.fb()))
+	c, err := f.Claim(ctx, 3, "m3", "run-c", time.Hour, w.fb())
+	if err != nil || !c.Won {
+		t.Fatalf("after the release = %+v %v", c, err)
+	}
+}
+
+func TestGitHubReadsRefuseOddAnswers(t *testing.T) {
+	ctx := context.Background()
+	me := []Identity{{"factory-bot", 5}}
+	user := `{"login":"factory-bot","id":5}`
+	for name, tc := range map[string]struct {
+		status int
+		body   string
+	}{
+		"304 with no body":     {304, ""},
+		"202 with a list":      {202, "[]"},
+		"200 with no body":     {200, ""},
+		"200 with spaces only": {200, "  \n"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			g, _ := testGH(t, func(rw http.ResponseWriter, r *http.Request) {
+				rw.Header().Set("Date", newTestClock().Now().UTC().Format(http.TimeFormat))
+				if r.URL.Path == "/user" {
+					_, _ = rw.Write([]byte(user))
+					return
+				}
+				rw.WriteHeader(tc.status)
+				_, _ = rw.Write([]byte(tc.body))
+			})
+			if cs, err := g.ListComments(ctx, 3, time.Time{}); err == nil {
+				t.Fatalf("ListComments = %v, want an error", cs)
+			}
+			if r, err := g.Claim(ctx, 3, "m1", "run-a", time.Hour, me); err == nil || r.Won {
+				t.Fatalf("Claim = %+v %v", r, err)
+			}
+			if st, err := g.CheckClaim(ctx, 3, "m1", "run-a", time.Hour, me); err == nil || st == ClaimHeld || st == ClaimLost {
+				t.Fatalf("CheckClaim = %v %v", st, err)
+			}
+		})
+	}
+	// The user read has the same rule.
+	for name, tc := range map[string]struct {
+		status int
+		body   string
+	}{"304": {304, ""}, "203 with a body": {203, user}, "200 empty": {200, ""}} {
+		g, _ := testGH(t, func(rw http.ResponseWriter, r *http.Request) {
+			rw.Header().Set("Date", newTestClock().Now().UTC().Format(http.TimeFormat))
+			rw.WriteHeader(tc.status)
+			_, _ = rw.Write([]byte(tc.body))
+		})
+		if _, err := g.Self(ctx); err == nil {
+			t.Fatalf("%s: Self accepted the answer", name)
+		}
+		if _, err := g.HostTime(ctx); err == nil {
+			t.Fatalf("%s: HostTime accepted the answer", name)
+		}
 	}
 }

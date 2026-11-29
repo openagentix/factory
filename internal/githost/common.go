@@ -77,10 +77,10 @@ func latestAdd(events []labelEvent, label string, present bool) (labelEvent, boo
 // is. A marker counts only when the author is the factory's own user, so text
 // from anyone else cannot forge one. A non-zero since drops comments neither
 // created nor edited at or after it.
-func classify(raw []rawComment, factoryLogin string, since time.Time, writer func(login string) bool) []Comment {
+func classify(raw []rawComment, factory Identity, since time.Time, writer func(login string) bool) []Comment {
 	var out []Comment
 	for _, r := range raw {
-		own := isFactoryLogin(r.Author, factoryLogin)
+		own := factory.ID > 0 && r.AuthorID == factory.ID && isFactoryLogin(r.Author, factory.Login)
 		if !own && !writer(r.Author) {
 			continue
 		}
@@ -146,7 +146,8 @@ func releaseBody(m ClaimMarker) string {
 // exactClaimBody reports whether body, after one optional trailing newline
 // ("\n" or "\r\n") is removed, is exactly the body of a claim or release of m.
 func exactClaimBody(body string, kind markerKind, m ClaimMarker) bool {
-	body = strings.TrimSuffix(strings.TrimSuffix(body, "\n"), "\r")
+	body = strings.ReplaceAll(body, "\r\n", "\n") // a host may rewrite line ends; nothing else is repaired
+	body = strings.TrimSuffix(body, "\n")
 	if kind == markerRelease {
 		return body == releaseBody(m)
 	}

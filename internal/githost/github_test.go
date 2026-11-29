@@ -285,10 +285,10 @@ func TestGitHubReadsTheFactoryLoginOnlyWhenNotConfigured(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/user" {
 			userCalls++
-			fmt.Fprint(w, `{"login":"factory-bot"}`)
+			fmt.Fprint(w, `{"login":"factory-bot","id":5}`)
 			return
 		}
-		fmt.Fprint(w, `[{"id":1,"body":"hi","author_association":"NONE","created_at":"2026-11-26T09:00:00Z","updated_at":"2026-11-26T09:00:00Z","user":{"login":"Factory-Bot"}}]`)
+		fmt.Fprint(w, `[{"id":1,"body":"hi","author_association":"NONE","created_at":"2026-11-26T09:00:00Z","updated_at":"2026-11-26T09:00:00Z","user":{"login":"Factory-Bot","id":5}}]`)
 	}))
 	defer srv.Close()
 	cfg := GitHubConfig{BaseURL: srv.URL, Repo: Repo{"demo", "demo"}, Propose: pt, AllowLoopbackHTTP: true}
@@ -306,7 +306,8 @@ func TestGitHubReadsTheFactoryLoginOnlyWhenNotConfigured(t *testing.T) {
 	cfg.FactoryLogin = "factory-bot"
 	userCalls = 0
 	g, _ = NewGitHub(cfg)
-	if _, err := g.ListComments(context.Background(), 1, time.Time{}); err != nil || userCalls != 0 {
+	// The numeric id is needed too, so /user is read once even with a configured login.
+	if _, err := g.ListComments(context.Background(), 1, time.Time{}); err != nil || userCalls != 1 {
 		t.Fatalf("with a configured login /user was called %d times (%v)", userCalls, err)
 	}
 }
@@ -371,6 +372,10 @@ func TestGitHubTruncatesLongLists(t *testing.T) {
 	page := func(r *http.Request) int { n, _ := strconv.Atoi(r.URL.Query().Get("page")); return max(n, 1) }
 	handler := func(srvURL *string) http.HandlerFunc {
 		return func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/user" {
+				fmt.Fprint(w, `{"login":"factory-bot","id":5}`)
+				return
+			}
 			p := page(r)
 			w.Header().Set("Link", fmt.Sprintf(`<%s/repos/demo/demo/issues/1/comments?page=%d>; rel="next"`, *srvURL, p+1))
 			fmt.Fprintf(w, `[{"id":%d,"body":"%s","created_at":"2026-11-26T09:00:00Z","user":{"login":"factory-bot"}}]`, p, strings.Repeat("x", 200))
@@ -419,6 +424,10 @@ func TestGitHubCachesPermissionsForAShortTime(t *testing.T) {
 	clock := newTestClock()
 	var calls int
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/user" {
+			fmt.Fprint(w, `{"login":"factory-bot","id":5}`)
+			return
+		}
 		if strings.HasSuffix(r.URL.Path, "/permission") {
 			calls++
 			fmt.Fprint(w, `{"permission":"write","role_name":"write"}`)

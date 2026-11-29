@@ -13,7 +13,16 @@ import (
 // Every text the factory writes to the git host after a run is built here.
 // Each is a fixed phrase, then the run id and the attempt in code spans, then
 // the run marker line. The builders take codes and numbers, never worker
-// text, check output, error text or ticket text. The one exception is
+// text, check output, error text or ticket text.
+//
+// Which path posts them: none yet. These texts END WITH their marker line.
+// githost's PostComment adds a marker of its own and breaks every comment
+// opener in the text it is given, so a text from FailureComment,
+// NeedsHumanComment, QuestionComment or NoAnswerComment must not go through
+// PostComment as it is: the marker would be broken and a second one added.
+// The driver that posts them must keep the line or strip it and pass the id.
+// The goal comments at the end of this file hold no marker line for that
+// reason, and the goal executor in internal/engine refuses a text with one. The one exception is
 // a list of paths or questions, which goes only through Fence.
 
 var slotRE = regexp.MustCompile(`\A[A-Za-z0-9_-]{1,32}\z`)
@@ -199,10 +208,12 @@ func GoalMarkerID(goal int, slot string) (string, error) {
 // GoalEchoComment repeats the recorded lines of an approved goal, then says
 // that no check exists for them yet (record 0003, the first version on a real
 // repository). The lines are untrusted text: each must pass api.ValidGoalLine
-// and goes through CleanText. CleanText changes an at sign to the full width
-// sign, and "-->" to "--&gt;", and removes characters that are not printable
-// (such as a no-break space). It changes nothing else. A line that is empty
-// after that is an error, so a line is never echoed as something else.
+// and goes through CleanText. api.ValidGoalLine refuses every character that
+// CleanText would remove or break, so for a valid line CleanText changes one
+// thing only: an at sign becomes the full width sign (U+FF20), which notifies
+// nobody. A line that is empty after cleaning is still an error, so a line is
+// never echoed as something else. A test in internal/engine keeps the two
+// rules in step.
 func GoalEchoComment(lines []string) (string, error) {
 	if len(lines) < 1 || len(lines) > api.MaxGoalLines {
 		return "", errors.New("orchestrator: a goal has 1 to 3 lines")

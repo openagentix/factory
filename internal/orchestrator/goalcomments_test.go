@@ -32,12 +32,12 @@ func TestGoalEchoCommentIsSafeText(t *testing.T) {
 			t.Errorf("line %q: %s in %q", line, why, got)
 		}
 	}
-	// What CleanText changes: an at sign and a comment closer.
-	got, err := GoalEchoComment([]string{"mail @alice about --> this"})
+	// What CleanText changes in a valid line: only the at sign.
+	got, err := GoalEchoComment([]string{"mail @alice about it"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(got, "1. mail ＠alice about --&gt; this\n") {
+	if !strings.Contains(got, "1. mail ＠alice about it\n") {
 		t.Fatalf("got %q", got)
 	}
 }

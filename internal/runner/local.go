@@ -349,6 +349,22 @@ func (r *run) launch() error {
 	pw.Close()
 	ew.Close()
 	r.cmd, r.stdout, r.stderr = cmd, pr, er
+	if r.spec.OnProcess != nil {
+		pid := cmd.Process.Pid
+		info := ProcInfo{Pid: pid, Dir: r.dir}
+		if setsGroup {
+			info.Pgid = pid
+		}
+		if err := r.spec.OnProcess(info); err != nil {
+			// The process cannot be recorded, so it must not run. It is ours,
+			// just started, so the signal is safe.
+			signalGroup(cmd, true)
+			cmd.Wait()
+			pr.Close()
+			er.Close()
+			return fmt.Errorf("runner: the process could not be recorded: %w", err)
+		}
+	}
 	return nil
 }
 

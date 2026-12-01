@@ -243,3 +243,31 @@ func readStored(ctx context.Context, st GoalStore, number int) StoredGoal {
 	}
 	return StoredGoal{}
 }
+
+// ConfirmGoal says whether one goal is still approved, from one fresh read of
+// the host and the store. It writes nothing: no record, no comment. It is for
+// the driver, just before a start, when the goal state of the cycle may be
+// old. It is true only when the plan says "already approved" with nothing due
+// and the store holds the approval and the echo comment. Anything else, a
+// failed read included, is false.
+func ConfirmGoal(ctx context.Context, h interface {
+	IssueFacts(ctx context.Context, number int) (githost.IssueFacts, error)
+}, st GoalStore, labels LabelIDs, trust *Trust, number int) bool {
+	if h == nil || st == nil || trust == nil || number < 1 {
+		return false
+	}
+	stored := readStored(ctx, st, number)
+	if !stored.Read || !stored.Found || !stored.Goal.Approved || stored.Goal.EchoComment == 0 {
+		return false
+	}
+	facts, err := h.IssueFacts(ctx, number)
+	if err != nil || facts.Number != number {
+		return false
+	}
+	goalID, approvedID := labels.ID(githost.LabelGoal), labels.ID(githost.LabelApproved)
+	out := PlanGoal(GoalInput{
+		Facts: facts, GoalLabelID: goalID, ApprovedLabelID: approvedID,
+		Trust: trust, Perms: readPermissions(ctx, trust, facts, goalID, approvedID), Stored: stored,
+	})
+	return out.Kind == GoalAlreadyApproved && !out.EchoDue && !out.Unapprove
+}

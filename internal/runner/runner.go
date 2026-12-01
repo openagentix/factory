@@ -135,6 +135,12 @@ type Spec struct {
 	Grace    time.Duration
 	Limits   Limits
 
+	// OnProcess, when set, is called once, right after the agent process has
+	// started and before Start returns. The caller records the process there
+	// so that a later start can find an agent that outlived a crash. When it
+	// returns an error, the runner ends the agent's group and Start fails.
+	OnProcess func(ProcInfo) error
+
 	// KeepFailed keeps the run directory of a failed run for inspection.
 	KeepFailed bool
 	// OnEvent gets the events, in order, from one goroutine, through a

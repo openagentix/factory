@@ -10,7 +10,7 @@ Small engineering teams first, roughly two to twenty engineers on a shared codeb
 
 > **Status: early. Not usable yet.**
 >
-> - The design is written. Twenty Go packages are built and tested: `api`, `store`, `harness`, `githost`, `verify`, `repo`, `acceptance`, `gate`, `runner`, `staging`, `floor` (the read model of the Floor screen), `floor/collect`, `server` (the local web server), `demo`, `settings`, `tokens`, `redact`, `config`, `orchestrator` (the decisions of the run engine) and `engine` (gathers the facts for those decisions), all under `internal/`. They are wired together only in a demo, and the last six are not used by anything yet.
+> - The design is written. Twenty Go packages are built and tested: `api`, `store`, `harness`, `githost`, `verify`, `repo`, `acceptance`, `gate`, `runner`, `staging`, `floor` (the read model of the Floor screen), `floor/collect`, `server` (the local web server), `demo`, `settings`, `tokens`, `redact`, `config`, `orchestrator` (the decisions of the run engine) and `engine` (gathers the facts for those decisions and starts the work of a run), all under `internal/`. They are wired together only in a demo, and the last six are not used by anything yet.
 > - `oxf run --demo` shows the Floor screen with a made-up project on a fake git host. Real factory code moves the line. The buttons work there: answer a question, yes or no on a risky change, approve a plan, Accept, Cancel and Undo. It proves nothing about a real job.
 > - Four trial runs by hand show that an installed agent can be started unattended. See [the trial record](docs/trials/2026-11-26-unattended-runs.md).
 > - There is no release, and no command works on a real repository. Every feature below is a plan.

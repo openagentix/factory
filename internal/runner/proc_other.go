@@ -4,6 +4,8 @@ package runner
 
 import "os/exec"
 
+const setsGroup = false
+
 func setGroup(*exec.Cmd) {}
 
 // signalGroup reaches only the process itself here. This system has no

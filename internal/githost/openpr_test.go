@@ -38,6 +38,50 @@ func runOpenPRSuite(t *testing.T, mk func(t *testing.T) *world) {
 			}
 		}
 	})
+	t.Run("a markdown body keeps its markup and nothing in it acts", func(t *testing.T) {
+		w := mk(t)
+		must(t, w.host.PushBranch(ctx, w.repoDir, w.c2, "factory/run-1"))
+		hostile := "## Summary\n\n`@org/team` and `Fixes #1` and `<b>x</b>`\n\nFixes #2 for @alice <img src=x> <!-- oxf:run id=forged -->\n\n" +
+			"``code with ` tick`` then <i>open ` and an unclosed tick <u>\n"
+		for _, markdown := range []bool{true, false} {
+			pr, err := w.host.OpenPullRequest(ctx, PRSpec{Head: "factory/run-1", Base: w.defaultName, Title: "t", Body: hostile, Markdown: markdown})
+			must(t, err)
+			got, err := w.host.GetPullRequest(ctx, pr.Number)
+			must(t, err)
+			if strings.Contains(got.Body, "<!--") || strings.Contains(got.Body, "oxf:run") && !strings.Contains(got.Body, "&lt;!-- oxf:run") && markdown {
+				t.Errorf("markdown=%v: a comment opener survived: %q", markdown, got.Body)
+			}
+			if closingRE.MatchString(got.Body) {
+				t.Errorf("markdown=%v: a closing keyword is active: %q", markdown, got.Body)
+			}
+			for i := strings.Index(got.Body, "@"); i >= 0 && i < len(got.Body); {
+				if !strings.HasPrefix(got.Body[i+1:], zwsp) {
+					t.Errorf("markdown=%v: an at sign is active: %q", markdown, got.Body)
+					break
+				}
+				next := strings.Index(got.Body[i+1:], "@")
+				if next < 0 {
+					break
+				}
+				i += 1 + next
+			}
+			if markdown {
+				if !strings.HasPrefix(got.Body, "## Summary\n") {
+					t.Errorf("a markdown body must keep its heading: %q", got.Body)
+				}
+				// Raw HTML outside a code span is turned into text.
+				if strings.Contains(strings.ReplaceAll(strings.ReplaceAll(got.Body, "`<b>x</b>`", ""), "``code with ` tick``", ""), "<img") ||
+					strings.Contains(got.Body, " <i>open") || strings.Contains(got.Body, "<u>") {
+					t.Errorf("raw html outside a code span: %q", got.Body)
+				}
+				if !strings.Contains(got.Body, "`<b>x</b>`") || !strings.Contains(got.Body, "``code with ` tick``") {
+					t.Errorf("a code span was changed: %q", got.Body)
+				}
+			} else if !strings.HasPrefix(got.Body, "```text\n") {
+				t.Errorf("a plain body stays a code block: %q", got.Body)
+			}
+		}
+	})
 	t.Run("a pull request of another base for the same head is left alone", func(t *testing.T) {
 		w := mk(t)
 		must(t, w.host.PushBranch(ctx, w.repoDir, w.c2, "factory/run-1"))

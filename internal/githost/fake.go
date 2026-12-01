@@ -850,14 +850,14 @@ func (f *Fake) OpenPullRequest(_ context.Context, spec PRSpec) (PullRequest, err
 	}
 	if existing != nil {
 		p := existing.pr
-		p.title, p.body, p.headSHA = safeTitle(spec.Title), safeBody(spec.Body), f.branches[spec.Head]
+		p.title, p.body, p.headSHA = safeTitle(spec.Title), safeBodyFor(spec), f.branches[spec.Head]
 		existing.Title, existing.Body = p.title, p.body
 		if fail {
 			return PullRequest{}, errFakeFailure
 		}
 		return f.prView(existing), nil
 	}
-	title, body := safeTitle(spec.Title), safeBody(spec.Body)
+	title, body := safeTitle(spec.Title), safeBodyFor(spec)
 	it := f.newItem(title, body, f.factoryLogin, "NONE")
 	it.pr = &fakePR{head: spec.Head, base: spec.Base, headSHA: f.branches[spec.Head], headRepo: fakeRepoName, fork: f.isFork, draft: draft, state: PROpen, title: title, body: body}
 	if fail {

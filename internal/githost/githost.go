@@ -363,6 +363,12 @@ type LabelActorInfo struct {
 // because the accept action must be able to merge it.
 type PRSpec struct {
 	Head, Base, Title, Body string
+	// Markdown says the body is markdown the factory wrote itself, from facts
+	// it computed, with every untrusted piece inside a code span or a fenced
+	// block. It is shown as markdown. Closing keywords, at signs and comment
+	// openers are still broken, and raw HTML outside a code span is turned
+	// into text. Without it the body is shown as one code block.
+	Markdown bool
 }
 
 // StatusState is the state of a commit status.

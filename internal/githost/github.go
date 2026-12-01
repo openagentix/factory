@@ -937,7 +937,7 @@ func (g *GitHub) OpenPullRequest(ctx context.Context, spec PRSpec) (PullRequest,
 	if err != nil {
 		return PullRequest{}, err
 	}
-	title, body := safeTitle(spec.Title), safeBody(spec.Body)
+	title, body := safeTitle(spec.Title), safeBodyFor(spec)
 	var found []ghPR
 	err = g.getAll(ctx, g.path("/pulls"), url.Values{"state": {"open"}, "head": {g.repo.Owner + ":" + spec.Head}, "base": {spec.Base}},
 		func(raw json.RawMessage) error {

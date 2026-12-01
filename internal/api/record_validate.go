@@ -224,5 +224,6 @@ func (r *Run) Validate() error {
 	}
 	r.checkRunFields(&p)
 	r.checkWork(&p)
+	r.checkStart(&p)
 	return p.err()
 }

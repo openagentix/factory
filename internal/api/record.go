@@ -243,6 +243,9 @@ type Run struct {
 	// harness name and version the factory read itself. Empty before the
 	// work stage ends.
 	Work *RunWork `json:"work,omitempty"`
+	// Start holds what the factory read from the host when the run began.
+	// Empty on a row from before it existed.
+	Start *RunStart `json:"start,omitempty"`
 }
 
 // Event kinds in events.jsonl.

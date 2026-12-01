@@ -113,7 +113,7 @@ func TestLabelIdsMissingRefuses(t *testing.T) {
 		t.Fatal(err)
 	}
 	r := w.runCmd("--repo", "demo/demo", "--once")
-	wantRefusal(t, r, 1, "ids of the fixed labels are not stored")
+	wantRefusal(t, r, 1, "missing or damaged")
 	if !strings.Contains(r.err, "run oxf init") && !strings.Contains(r.err, "Run: oxf init") {
 		t.Errorf("no hint: %s", r.err)
 	}

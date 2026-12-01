@@ -161,6 +161,16 @@ type session struct {
 	dbPath, mirrorPath  string
 }
 
+func isRegular(p string) bool {
+	fi, err := os.Lstat(p)
+	return err == nil && fi.Mode().IsRegular()
+}
+
+func isDir(p string) bool {
+	fi, err := os.Lstat(p)
+	return err == nil && fi.IsDir()
+}
+
 func exists(p string) bool {
 	_, err := os.Lstat(p)
 	return err == nil
@@ -293,6 +303,14 @@ func openSessionFor(ctx context.Context, env realEnv, name string, repoName gith
 	dbThere, mirrorThere := exists(dbPath), exists(mirrorPath)
 	if !s.bound && (dbThere || mirrorThere) {
 		return fail("Check 1 failed: this data directory holds a store or a repository of the factory but is not tied to a repository, so it cannot be used for " + name + ". Use a data directory of its own.")
+	}
+	if requireBound {
+		// oxf run never uses a temporary store or mirror: a run that waits to
+		// publish would lose its commit at exit, and a later start would pay for
+		// the work again. The files must be what oxf init made.
+		if !isRegular(dbPath) || !isDir(mirrorPath) {
+			return fail("Check 7 failed: the store or the local copy of the repository in the data directory is missing or damaged. Run: oxf init --repo " + name + " again. It rebuilds what is missing and keeps the rest.")
+		}
 	}
 	s.dbPath, s.mirrorPath = dbPath, mirrorPath
 	var tmp string

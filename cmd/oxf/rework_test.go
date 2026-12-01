@@ -266,6 +266,9 @@ func (w *cw) assertNothingStored(t *testing.T) {
 func TestInitNeverSetsAPauseAPersonSet(t *testing.T) {
 	w := newCW(t, cwOpts{})
 	_ = w.runCmd("--repo", "demo/demo", "--once") // makes the data directory
+	if err := writeBinding(w.data, "demo/demo"); err != nil {
+		t.Fatal(err)
+	}
 	st := w.openStore(t)
 	if err := st.SetPaused(context.Background(), true); err != nil {
 		t.Fatal(err)

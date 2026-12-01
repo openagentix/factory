@@ -307,6 +307,13 @@ func (w *cw) ready() {
 	if r := w.initCmd("--repo", "demo/demo", "--yes"); r.code != 0 {
 		w.t.Fatalf("init: %d\n%s", r.code, r.all())
 	}
+	// With a configuration that does not load, init writes nothing and binds
+	// nothing. A test that wants to see a later check binds by hand.
+	if _, err := os.Lstat(filepath.Join(w.data, repositoryFile)); err != nil {
+		if err := writeBinding(w.data, "demo/demo"); err != nil {
+			w.t.Fatal(err)
+		}
+	}
 }
 
 // ticket makes an approved goal and a ready ticket whose body holds the token.

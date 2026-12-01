@@ -10,6 +10,32 @@ import (
 	"github.com/openagentix/factory/internal/store"
 )
 
+// ownClaimLive says whether the comments of a ticket show a claim of this
+// machine and run, by the factory, unedited, with no later release. A failed
+// or cut read is an error, and the caller posts nothing.
+func (d *Driver) ownClaimLive(ctx context.Context, ticket int, run string) (bool, error) {
+	cs, err := d.cfg.Host.ListComments(ctx, ticket, time.Time{})
+	if err != nil {
+		return false, err
+	}
+	mine := githost.ClaimMarker{Machine: d.cfg.MachineID, Run: run}
+	for _, c := range cs {
+		if c.Claim == nil || *c.Claim != mine || c.Kind != githost.KindFactory || c.Edited {
+			continue
+		}
+		released := false
+		for _, r := range cs {
+			if r.Release != nil && *r.Release == mine && r.ID > c.ID && !r.Edited {
+				released = true
+			}
+		}
+		if !released {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
 // Recover is called once at start, before the first cycle. It never starts
 // anything. In order:
 //
@@ -38,8 +64,16 @@ func (d *Driver) Recover(ctx context.Context) (RecoverReport, error) {
 	} else {
 		rep.SweptTempDirs = n
 	}
+	// The runs the store holds as working are read before anything is cut
+	// off. They are the only runs whose agent may be ended.
+	working := map[string]*api.Run{}
+	if rows, _, err := d.cfg.Store.ListRuns(ctx, store.RunFilter{Phase: api.PhaseWorking}); err == nil {
+		for _, r := range rows {
+			working[r.ID] = r
+		}
+	}
 	// An agent that outlived a crash is ended before its run is cut off.
-	d.reapProcesses(ctx, &rep)
+	d.reapProcesses(ctx, working, &rep)
 	in, err := d.cfg.Store.FailInterrupted(ctx)
 	if err != nil {
 		return rep, err
@@ -90,9 +124,16 @@ func (d *Driver) Recover(ctx context.Context) (RecoverReport, error) {
 			if run.Claim != nil || run.Ticket < 1 {
 				continue
 			}
-			if d.release(ctx, c, run.Ticket, run.ID, false) {
+			// Only a claim that the ticket's comments show as live is released.
+			live, err := d.ownClaimLive(ctx, run.Ticket, run.ID)
+			switch {
+			case err != nil:
+				rep.OrphanReadFailed++
+				d.logf("the comments of ticket %d could not be read, so nothing was released for run %s", run.Ticket, run.ID)
+			case !live:
+			case d.release(ctx, c, run.Ticket, run.ID, false):
 				rep.OrphanReleases++
-			} else {
+			default:
 				rep.Deferred++
 			}
 		}

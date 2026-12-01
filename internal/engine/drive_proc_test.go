@@ -25,7 +25,7 @@ import (
 // its process id to pidFile first.
 func sleepingClaude(t *testing.T, path, pidFile string) {
 	t.Helper()
-	script := "#!/bin/sh\ncase \"$1\" in --version) echo \"sleepy 1.0\"; exit 0;; esac\ncat > /dev/null\necho $$ > \"" + pidFile + ".tmp\"\nmv \"" + pidFile + ".tmp\" \"" + pidFile + "\"\nexec sleep 300\n"
+	script := "#!/bin/sh\ncase \"$1\" in --version) echo \"sleepy 1.0\"; exit 0;; esac\ncat > /dev/null\necho $$ > \"" + pidFile + ".tmp\"\nmv \"" + pidFile + ".tmp\" \"" + pidFile + "\"\nsleep 300 &\nwait\n"
 	if err := os.WriteFile(path, []byte(script), 0o700); err != nil {
 		t.Fatal(err)
 	}
@@ -100,7 +100,7 @@ func recoveryDriver(t *testing.T, dir string, mod func(*DriverConfig)) (*Driver,
 	logs := &logSink{}
 	cfg := DriverConfig{
 		Repository: "demo/demo", Store: st, Host: githost.NewFake(githost.DemoFixture(), time.Now), Repo: r,
-		Fetcher: fakeFetcher{}, Harnesses: set, MachineID: "alice-laptop", Runner: &runner.Fake{},
+		Fetcher: fakeFetcher{}, Harnesses: set, Programs: map[string]string{"claude-code": filepath.Join(dir, "claude")}, MachineID: "alice-laptop", Runner: &runner.Fake{},
 		DataDir: filepath.Join(dir, "data"), Author: repo.Author{Name: "Factory Bot", Email: "factory@example.invalid"},
 		Filter: w.filter, Log: logs.add, TempRoot: t.TempDir(),
 	}
@@ -241,7 +241,7 @@ func TestRecoverLeavesABystanderAlone(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	writeRecord(t, d, procRecord{Run: "r_0000000000000000000000byst", Pid: pid, Pgid: pid, Ident: real + "-other", Dir: ""})
+	writeRecord(t, d, procRecord{Run: "r_0000000000000000000000byst", Pid: pid, Pgid: pid, Ident: real + "-other"})
 	rec, err := d.Recover(context.Background())
 	if err != nil || len(rec.Bystanders) != 1 || len(rec.KilledGroups) != 0 || len(rec.UnknownProcs) != 0 {
 		t.Fatalf("recover %+v %v", rec, err)
@@ -253,23 +253,6 @@ func TestRecoverLeavesABystanderAlone(t *testing.T) {
 	if _, err := os.Stat(d.procPath("r_0000000000000000000000byst")); err == nil {
 		t.Fatal("the stale record must go")
 	}
-}
-
-// A record with the right identity is ours: the group is ended.
-func TestRecoverEndsAMatchingGroup(t *testing.T) {
-	w := newDriveWorld(t)
-	d := w.driver("")
-	pid := bystander(t)
-	ident, err := processIdentity(pid)
-	if err != nil {
-		t.Fatal(err)
-	}
-	writeRecord(t, d, procRecord{Run: "r_00000000000000000000000mine", Pid: pid, Pgid: pid, Ident: ident})
-	rec, err := d.Recover(context.Background())
-	if err != nil || len(rec.KilledGroups) != 1 {
-		t.Fatalf("recover %+v %v", rec, err)
-	}
-	waitFor(t, "the group to end", 10*time.Second, func() bool { return !alive(pid) })
 }
 
 // When the identity cannot be read, nothing is signalled, and new starts wait
@@ -380,7 +363,7 @@ func TestDriveRecordsTheAgentProcessWhileItRuns(t *testing.T) {
 	if rep.Started == nil || rep.Started.Outcome != OutcomeVerifying {
 		t.Fatalf("report %+v", rep.Started)
 	}
-	if seen.Pid <= 1 || seen.Pgid != seen.Pid || seen.Ident == "" || seen.Run != w.runsOf(n)[0].ID || seen.Dir == "" {
+	if seen.Pid <= 1 || seen.Pgid != seen.Pid || seen.Ident == "" || seen.Run != w.runsOf(n)[0].ID || seen.Name == "" {
 		t.Fatalf("record %+v", seen)
 	}
 	if ents, _ := os.ReadDir(filepath.Join(w.data, "procs")); len(ents) != 0 {

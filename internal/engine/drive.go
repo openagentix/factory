@@ -127,8 +127,8 @@ type Driver struct {
 }
 
 type cancelRecord struct {
-	reason, hash, base string
-	n                  int
+	// n counts the cancels in a row. skip is how many cycles are left of the wait.
+	n, skip int
 }
 
 // NewDriver checks the parts and makes a Driver. A missing part is an error:
@@ -235,6 +235,9 @@ type RecoverReport struct {
 	UnknownProcs []string
 	// RemovedRunDirs counts the run directories of ended runs that were removed.
 	RemovedRunDirs int
+	// OrphanReadFailed counts rows with no claim id whose ticket comments
+	// could not be read. Nothing was posted for them.
+	OrphanReadFailed int
 	// OrphanReleases counts the queued and held rows with no stored claim id
 	// for which a release by machine and run was posted.
 	OrphanReleases int

@@ -159,6 +159,7 @@ func (d *Driver) startWork(ctx context.Context, c *cycleState, a orchestrator.St
 		d.cancelBeforeStart(ctx, c, a, run, rep, "store")
 		return
 	}
+	d.clearCancels(a.Ticket)
 	d.crash("start.working")
 
 	// f. The runner. The live handle is registered after the row is working.
@@ -198,45 +199,60 @@ func (d *Driver) startWork(ctx context.Context, c *cycleState, a orchestrator.St
 
 	// h. Record what the factory saw, set the ref, move to verifying.
 	d.recordWork(ctx, c, a, task, harnessName, version, out, rep)
-	if rep.Outcome == OutcomeVerifying {
-		d.mu.Lock()
-		delete(d.cancels, a.Ticket)
-		d.mu.Unlock()
-	}
 }
 
 // MaxConsecutiveCancels is how many starts of one ticket may be cancelled
-// before work, in a row, for the same reason and the same facts, before the
-// driver stops claiming it. The count is in memory: a restart clears it.
-const MaxConsecutiveCancels = 3
+// before work, in a row, whatever the reason or the facts, before the driver
+// waits before it claims the ticket again. The wait grows with each further
+// cancel: 8, 16, 32 cycles, and 60 at most. The first wait is 8 so that a
+// ticket that is cancelled every cycle costs at most three claim and release
+// pairs in ten cycles. The count is in memory, and a restart clears it. It is
+// cleared when a start of the ticket reaches the working phase.
+const (
+	MaxConsecutiveCancels = 3
+	firstBackoffCycles    = 8
+	maxBackoffCycles      = 60
+)
 
-// noteCancel counts a cancel. A different reason, text hash or base starts
-// the count again.
+// noteCancel counts a cancel and, from the third in a row, sets the wait.
 func (d *Driver) noteCancel(a orchestrator.StartWork, reason string) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	if e, ok := d.cancels[a.Ticket]; ok && e.reason == reason && e.hash == a.BodyHash && e.base == a.Base {
-		e.n++
-		return
+	e := d.cancels[a.Ticket]
+	if e == nil {
+		e = &cancelRecord{}
+		d.cancels[a.Ticket] = e
 	}
-	d.cancels[a.Ticket] = &cancelRecord{reason: reason, hash: a.BodyHash, base: a.Base, n: 1}
+	e.n++
+	if e.n >= MaxConsecutiveCancels {
+		e.skip = firstBackoffCycles
+		for i := MaxConsecutiveCancels; i < e.n && e.skip < maxBackoffCycles; i++ {
+			e.skip *= 2
+		}
+		if e.skip > maxBackoffCycles {
+			e.skip = maxBackoffCycles
+		}
+	}
 }
 
-// cancelLoop is true when the ticket was cancelled enough times in a row for
-// these very facts. When the text hash or the base differ, the count is
-// dropped and the ticket may start.
+// cancelLoop is true while the ticket waits after repeated cancels. Each call
+// uses one cycle of the wait.
 func (d *Driver) cancelLoop(a orchestrator.StartWork) bool {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	e, ok := d.cancels[a.Ticket]
-	if !ok {
+	if !ok || e.skip <= 0 {
 		return false
 	}
-	if e.hash != a.BodyHash || e.base != a.Base {
-		delete(d.cancels, a.Ticket)
-		return false
-	}
-	return e.n >= MaxConsecutiveCancels
+	e.skip--
+	return true
+}
+
+// clearCancels forgets the cancels of a ticket.
+func (d *Driver) clearCancels(ticket int) {
+	d.mu.Lock()
+	delete(d.cancels, ticket)
+	d.mu.Unlock()
 }
 
 // openRow makes the queued row of the run, or takes the held or queued row
@@ -288,9 +304,16 @@ func (d *Driver) claimFor(ctx context.Context, c *cycleState, a orchestrator.Sta
 	// A reused row may have had a claim posted before a crash, with its id
 	// never stored. Release by machine and run first, so that claim cannot win.
 	if a.Reuse {
-		if err := d.cfg.Host.Release(ctx, a.Ticket, d.cfg.MachineID, a.RunID, c.expiry, trusted); err != nil {
+		live, err := d.ownClaimLive(ctx, a.Ticket, a.RunID)
+		if err != nil {
 			c.failure("start_release_old", a.Ticket)
 			return run, false
+		}
+		if live {
+			if err := d.cfg.Host.Release(ctx, a.Ticket, d.cfg.MachineID, a.RunID, c.expiry, trusted); err != nil {
+				c.failure("start_release_old", a.Ticket)
+				return run, false
+			}
 		}
 	}
 	res, err := d.cfg.Host.Claim(ctx, a.Ticket, d.cfg.MachineID, a.RunID, c.expiry, trusted)

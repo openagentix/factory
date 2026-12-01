@@ -42,6 +42,7 @@ type driveWorld struct {
 	harnesses  *harness.Set
 	programs   map[string]string
 	runner     runner.Runner
+	fetcher    Fetcher
 	demo       bool
 	stubScript func(string) (string, error)
 }
@@ -155,6 +156,9 @@ func (w *driveWorld) driver(crashStep string) *Driver {
 	}
 	if w.runner != nil {
 		cfg.Runner = w.runner
+	}
+	if w.fetcher != nil {
+		cfg.Fetcher = w.fetcher
 	}
 	d, err := NewDriver(cfg)
 	if err != nil {
@@ -316,3 +320,17 @@ func (w *driveWorld) claimIndex(n int) int {
 	w.t.Fatal("no claim comment")
 	return -1
 }
+
+// switchingFetcher fetches whatever commit the test says now.
+type switchingFetcher struct {
+	fakeFetcher
+	commit *string
+}
+
+func (f *switchingFetcher) Fetch(ctx context.Context) (Fetched, error) {
+	ft := f.fakeFetcher.fetched
+	ft.commit = *f.commit
+	return ft, nil
+}
+
+func runnerInfo(pid int) runner.ProcInfo { return runner.ProcInfo{Pid: pid, Pgid: pid} }

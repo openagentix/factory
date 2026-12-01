@@ -3,6 +3,7 @@ package engine
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 
 	"github.com/openagentix/factory/internal/api"
@@ -136,15 +137,16 @@ func TestDriveQueuedRowOfANotReadyTicketIsEnded(t *testing.T) {
 	}
 }
 
-// The same cancel for the same ticket and reason, three times in a row: the
-// fourth cycle claims nothing and holds the ticket with read_failed.
+// Three cancels in a row: the ticket waits 8 cycles with no claim and no
+// release, then is tried again. A start that reaches working clears the count.
 func TestDriveRepeatedCancelsStopClaiming(t *testing.T) {
 	w := newDriveWorld(t)
 	n := w.readyTicket()
 	w.succeeds()
+	cancelling := true
 	// The mirror head is moved after each claim. The next gather puts it back.
 	d := w.driverWithHook(func(s string) {
-		if s == "start.claim_stored" {
+		if s == "start.claim_stored" && cancelling {
 			head, _ := w.e.mirror.MirrorHead(context.Background())
 			if err := w.e.mirror.SetDefaultMirror(context.Background(), w.e.c1, head); err != nil {
 				t.Error(err)
@@ -161,29 +163,47 @@ func TestDriveRepeatedCancelsStopClaiming(t *testing.T) {
 	if c0 != 3 || r0 < 3 {
 		t.Fatalf("claims %d releases %d", c0, r0)
 	}
-	for i := 0; i < 2; i++ {
+	for i := 0; i < 8; i++ {
 		rep := w.cycle(d)
 		if rep.Started == nil || rep.Started.Outcome != OutcomeHeld {
-			t.Fatalf("held cycle %d: %+v", i, rep.Started)
+			t.Fatalf("waiting cycle %d: %+v", i, rep.Started)
+		}
+		found := false
+		for _, f := range rep.Failures {
+			found = found || strings.HasPrefix(f, "start_cancel_loop")
+		}
+		if !found {
+			t.Fatalf("the wait is reported each time: %v", rep.Failures)
 		}
 	}
 	if c, r := w.claims(n); c != c0 || r != r0 {
-		t.Fatalf("a held ticket must not post: %d %d", c, r)
+		t.Fatalf("a waiting ticket must not post: %d %d", c, r)
 	}
 	held := heldRows(w.runsOf(n))
 	if len(held) != 1 || held[0].HeldReason != api.HeldReadFailed {
 		t.Fatalf("held %+v", held)
 	}
-	// The facts change: the head is back. The ticket starts again.
-	d.cfg.Crash = nil
-	d.mu.Lock()
-	for k := range d.cancels {
-		d.cancels[k].base = "changed"
-	}
-	d.mu.Unlock()
+	// The wait is over: it is tried, and cancelled again, and waits longer.
 	rep := w.cycle(d)
+	if rep.Started == nil || rep.Started.Outcome != OutcomeCancelled {
+		t.Fatalf("after the wait: %+v", rep.Started)
+	}
+	d.mu.Lock()
+	if e := d.cancels[n]; e == nil || e.n != 4 || e.skip != 16 {
+		t.Fatalf("record %+v", e)
+	}
+	d.cancels[n].skip = 0
+	d.mu.Unlock()
+	cancelling = false
+	rep = w.cycle(d)
 	if rep.Started == nil || rep.Started.Outcome != OutcomeVerifying {
-		t.Fatalf("after the facts changed: %+v %v", rep.Started, rep.Failures)
+		t.Fatalf("a start that works: %+v %v", rep.Started, rep.Failures)
+	}
+	d.mu.Lock()
+	_, left := d.cancels[n]
+	d.mu.Unlock()
+	if left {
+		t.Fatal("a start that reached working clears the count")
 	}
 }
 

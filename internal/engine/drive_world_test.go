@@ -45,6 +45,9 @@ type driveWorld struct {
 	fetcher    Fetcher
 	demo       bool
 	stubScript func(string) (string, error)
+	// finish lets a run go on to verify and publish. The tests of the work
+	// stage leave it false.
+	finish bool
 }
 
 type logSink struct {
@@ -136,7 +139,7 @@ func (w *driveWorld) driver(crashStep string) *Driver {
 		MachineID: "alice-laptop", Runner: w.fake, DataDir: w.data, Demo: w.demo, StubScript: w.stubScript,
 		Author: repo.Author{Name: "Factory Bot", Email: "factory@example.invalid"},
 		Filter: w.filter, Log: w.logs.add, Tickets: w.e.src.Tickets, RunIDs: w.e.src.RunIDs,
-		Environ: w.environ, TempRoot: w.temp, ReadVersion: w.version,
+		Environ: w.environ, TempRoot: w.temp, ReadVersion: w.version, WorkOnly: !w.finish,
 	}
 	if crashStep != "" {
 		cfg.Crash = func(step string) {

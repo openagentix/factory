@@ -32,6 +32,10 @@ spec:
 // sets it before newEnv and puts it back.
 var taskWorker = "claude-code"
 
+// taskExtraSpec is added to the spec of the test task: checks, limits and the
+// like. A test sets it before newEnv and puts it back.
+var taskExtraSpec = ""
+
 func taskYAML(throttle bool) string {
 	th := ""
 	if throttle {
@@ -47,7 +51,7 @@ spec:
   prompt: prompts/implement.md
   outputs: { comment: true }
   autonomy: { ceiling: 2 }
-`
+` + taskExtraSpec
 }
 
 // fakeFetched is a fetched branch in a source repository.

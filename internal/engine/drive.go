@@ -27,6 +27,12 @@ type DriveHost interface {
 	Claim(ctx context.Context, number int, machineID, runID string, expiry time.Duration, trusted []githost.Identity) (githost.ClaimResult, error)
 	Release(ctx context.Context, number int, machineID, runID string, expiry time.Duration, trusted []githost.Identity) error
 	CheckClaim(ctx context.Context, number int, machineID, runID string, expiry time.Duration, trusted []githost.Identity) (githost.ClaimState, error)
+	// The publish steps.
+	AddLabel(ctx context.Context, number int, label string) error
+	PushBranch(ctx context.Context, dir, commit, branch string) error
+	OpenPullRequest(ctx context.Context, spec githost.PRSpec) (githost.PullRequest, error)
+	GetPullRequest(ctx context.Context, number int) (githost.PullRequest, error)
+	Visibility(ctx context.Context) (githost.Visibility, error)
 }
 
 var _ DriveHost = githost.Proposer(nil)
@@ -96,6 +102,11 @@ type DriverConfig struct {
 	// ProcIdentity reads the identity fact of a process. Nil means
 	// runner.ProcessIdentity. Tests replace it.
 	ProcIdentity func(pid int) (string, error)
+	// WorkOnly stops every run after its work stage: the run stays in
+	// verifying, and ResumeRun, MarkNeedsHuman and PutBackNeedsHuman are only
+	// reported. It exists for the tests of the work stage. The command never
+	// sets it.
+	WorkOnly bool
 	// Crash is called after each persist step with the name of the step. A
 	// test panics in it to simulate a crash. It is nil in production.
 	Crash func(step string)
@@ -119,6 +130,9 @@ type Driver struct {
 	// cancels counts, for each ticket, the starts cancelled before work in a
 	// row for the same reason and the same facts.
 	cancels map[int]*cancelRecord
+	// startVis is the visibility of the repository at start. A run reads it
+	// again before each publish step.
+	startVis githost.Visibility
 	// firstCycle is true from a successful Recover until the first cycle.
 	firstCycle bool
 	// blocked holds the records of agents that may still run and whose
@@ -179,6 +193,12 @@ type CycleReport struct {
 	// Ended lists the runs the cycle ended apart from the started one, with
 	// the phase or end reason.
 	Ended []EndedRun
+	// Awaiting lists the tickets whose latest run succeeded. A person acts on
+	// their draft pull request. They are left out of the cycle.
+	Awaiting []int
+	// Finished says where each run that went through verify and publish in
+	// this cycle stands.
+	Finished []FinishedRun
 	// Released lists the runs whose claim was released.
 	Released []string
 	// Reset lists the tickets whose cut-off and claim-lost counts were reset.

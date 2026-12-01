@@ -65,8 +65,9 @@ func (c *cycleState) ticket(n int) (orchestrator.Ticket, bool) {
 //  6. End held runs whose ticket lost the ready label, after a check by label id.
 //  7. Start work for at most one ticket (StartWork).
 //
-// ResumeRun, MarkNeedsHuman and PutBackNeedsHuman are reported and not carried
-// out here.
+// 2b. ResumeRun, MarkNeedsHuman and PutBackNeedsHuman are carried out after the
+// claims, unless the driver is WorkOnly. A run whose work just ended goes on to
+// verify and publish in the same cycle.
 func (d *Driver) cycle(ctx context.Context) (CycleReport, error) {
 	var rep CycleReport
 	if d.stopped.Load() {
@@ -77,7 +78,11 @@ func (d *Driver) cycle(ctx context.Context) (CycleReport, error) {
 	}
 	g := Gather(ctx, d.src, Input{Start: d.takeFirstCycle(), Live: orchestrator.Ok(d.liveSet())})
 	d.noteHost(g.Snapshot.Host)
+	d.readStartVisibility(ctx)
 	waiting := d.takeWaiting(&g.Snapshot)
+	if !d.cfg.WorkOnly {
+		rep.Awaiting = takeAwaitingPerson(&g.Snapshot)
+	}
 	res := orchestrator.Plan(g.Snapshot)
 	rep.Waiting = waiting
 	rep.Global, rep.Held, rep.Refused = res.Global, res.Held, res.Refused
@@ -122,15 +127,32 @@ func (d *Driver) cycle(ctx context.Context) (CycleReport, error) {
 			d.carryOutRelease(ctx, c, a)
 		}
 	}
-	// Actions this piece only reports.
+	// Resume runs a restart left in verifying or publishing, then the ticket
+	// level actions. With WorkOnly they are only reported.
 	for _, a := range res.Actions {
 		switch a := a.(type) {
 		case orchestrator.ResumeRun:
-			rep.NotCarriedOut = append(rep.NotCarriedOut, "resume_run:"+a.RunID)
+			if d.cfg.WorkOnly {
+				rep.NotCarriedOut = append(rep.NotCarriedOut, "resume_run:"+a.RunID)
+			} else {
+				d.resumeRun(ctx, c, a)
+			}
+		}
+	}
+	for _, a := range res.Actions {
+		switch a := a.(type) {
 		case orchestrator.MarkNeedsHuman:
-			rep.NotCarriedOut = append(rep.NotCarriedOut, fmt.Sprintf("mark_needs_human:%d", a.Ticket))
+			if d.cfg.WorkOnly {
+				rep.NotCarriedOut = append(rep.NotCarriedOut, fmt.Sprintf("mark_needs_human:%d", a.Ticket))
+			} else {
+				d.carryOutMarkNeedsHuman(ctx, c, a)
+			}
 		case orchestrator.PutBackNeedsHuman:
-			rep.NotCarriedOut = append(rep.NotCarriedOut, fmt.Sprintf("put_back_needs_human:%d", a.Ticket))
+			if d.cfg.WorkOnly {
+				rep.NotCarriedOut = append(rep.NotCarriedOut, fmt.Sprintf("put_back_needs_human:%d", a.Ticket))
+			} else {
+				d.carryOutPutBack(ctx, c, a)
+			}
 		}
 	}
 	// 4. The reset rule.
@@ -154,6 +176,9 @@ func (d *Driver) cycle(ctx context.Context) (CycleReport, error) {
 			d.carryOutHold(ctx, c, orchestrator.Hold{Ticket: start.Ticket, Reason: api.HeldMachineBusy})
 		} else {
 			d.startWork(ctx, c, *start)
+			if r := c.rep.Started; r != nil && r.Outcome == OutcomeVerifying && !d.cfg.WorkOnly {
+				d.finishRun(ctx, c, r.Run)
+			}
 		}
 	}
 	if err := ctx.Err(); err != nil {
@@ -319,3 +344,51 @@ func (d *Driver) resetCounts(ctx context.Context, c *cycleState) map[int]bool {
 }
 
 var _ = githost.LabelReady
+
+// readStartVisibility remembers the visibility of the repository the first
+// time it can be read. Every publish step compares it with a fresh read.
+func (d *Driver) readStartVisibility(ctx context.Context) {
+	d.mu.Lock()
+	known := d.startVis != 0
+	d.mu.Unlock()
+	if known {
+		return
+	}
+	if v, err := d.cfg.Host.Visibility(ctx); err == nil && v != 0 {
+		d.mu.Lock()
+		d.startVis = v
+		d.mu.Unlock()
+	}
+}
+
+// takeAwaitingPerson takes the tickets whose latest run succeeded out of the
+// snapshot. Such a ticket has a draft pull request that waits for a person.
+// The decisions of the orchestrator have no rule for it, so it would be built
+// again, a second pull request would follow, and its one start per cycle would
+// keep every other ticket waiting. The ticket stays out until a person closes
+// it or takes the ready label off.
+func takeAwaitingPerson(s *orchestrator.Snapshot) []int {
+	if !s.Tickets.Good() || !s.Runs.Good() {
+		return nil
+	}
+	last := map[int]orchestrator.RunView{}
+	for _, r := range s.Runs.V.Runs {
+		if r.Task != api.TaskImplement || r.Phase == api.PhaseHeld || r.Phase == api.PhaseQueued {
+			continue
+		}
+		if cur, ok := last[r.Ticket]; !ok || r.ID > cur.ID {
+			last[r.Ticket] = r
+		}
+	}
+	var out []int
+	kept := make([]orchestrator.Ticket, 0, len(s.Tickets.V))
+	for _, t := range s.Tickets.V {
+		if r, ok := last[t.Number]; ok && r.Phase == api.PhaseSucceeded {
+			out = append(out, t.Number)
+			continue
+		}
+		kept = append(kept, t)
+	}
+	s.Tickets.V = kept
+	return out
+}

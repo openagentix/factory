@@ -1321,3 +1321,44 @@ func realSleep(ctx context.Context, d time.Duration) error {
 		return ctx.Err()
 	}
 }
+
+func (g *GitHub) ListOwnPullRequestsOfBranch(ctx context.Context, branch string) ([]PullRequest, error) {
+	if !isAgentBranch(branch) {
+		return nil, refuse("%q is not an agent branch", branch)
+	}
+	factory, err := g.factoryLogin(ctx)
+	if err != nil {
+		return nil, err
+	}
+	var out []PullRequest
+	seen := map[int]bool{}
+	// One head, every state. The host is asked for that head only, so the
+	// answer is small. A cut answer is an error, never a shorter list.
+	err = g.getAll(ctx, g.path("/pulls"), url.Values{"state": {"all"}, "head": {g.repo.Owner + ":" + branch}},
+		func(raw json.RawMessage) error {
+			var p ghPR
+			if err := json.Unmarshal(raw, &p); err != nil {
+				return errors.New("githost: bad pull request JSON")
+			}
+			// The filters are a request, not a promise. Check every item.
+			if p.Number <= 0 || seen[p.Number] || p.Head.Ref != branch || !isFactoryLogin(p.User.Login, factory) || p.Head.Repo == nil {
+				return nil
+			}
+			if !g.sameRepo(p.Head.Repo.FullName) {
+				if p.Head.Repo.Fork {
+					return nil // a real fork, with another name
+				}
+				return movedError("pull request "+strconv.Itoa(p.Number), p.Head.Repo.FullName)
+			}
+			seen[p.Number] = true
+			v := p.view()
+			v.Title, v.Body = clip(v.Title, maxListTitle), clip(v.Body, maxListBody)
+			out = append(out, v)
+			return nil
+		})
+	if err != nil {
+		return nil, err
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Number < out[j].Number })
+	return out, nil
+}

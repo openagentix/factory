@@ -82,6 +82,39 @@ func runOpenPRSuite(t *testing.T, mk func(t *testing.T) *world) {
 			}
 		}
 	})
+	t.Run("the pull requests of one branch are read by head, in any state", func(t *testing.T) {
+		w := mk(t)
+		for _, b := range []string{"factory/run-1", "factory/run-2", "factory/run-3", "factory/run-4"} {
+			must(t, w.host.PushBranch(ctx, w.repoDir, w.c2, b))
+		}
+		w.setPerm("writer", "write")
+		open := w.seedPR("factory-bot", "factory/run-1", w.defaultName)
+		closed := w.seedPR("factory-bot", "factory/run-2", w.defaultName)
+		w.closePR(closed)
+		merged := w.seedPR("factory-bot", "factory/run-3", w.defaultName)
+		w.mergePR(merged, "writer")
+		w.seedPR("writer", "factory/run-4", w.defaultName) // not the factory's own
+		want := map[string]struct {
+			n     int
+			state PRState
+		}{"factory/run-1": {open, PROpen}, "factory/run-2": {closed, PRClosed}, "factory/run-3": {merged, PRMerged}}
+		for branch, exp := range want {
+			got, err := w.host.ListOwnPullRequestsOfBranch(ctx, branch)
+			if err != nil || len(got) != 1 || got[0].Number != exp.n || got[0].State != exp.state || got[0].Head != branch {
+				t.Errorf("%s: got %+v, %v; want pull request %d, %s", branch, got, err, exp.n, exp.state)
+			}
+		}
+		for _, branch := range []string{"factory/run-4", "factory/run-none"} {
+			if got, err := w.host.ListOwnPullRequestsOfBranch(ctx, branch); err != nil || len(got) != 0 {
+				t.Errorf("%s: got %+v, %v; want none", branch, got, err)
+			}
+		}
+		for _, bad := range []string{"main", "factory/", "", "other/run-1", w.defaultName} {
+			if _, err := w.host.ListOwnPullRequestsOfBranch(ctx, bad); !errors.Is(err, ErrRefused) {
+				t.Errorf("branch %q: err = %v, want ErrRefused", bad, err)
+			}
+		}
+	})
 	t.Run("a pull request of another base for the same head is left alone", func(t *testing.T) {
 		w := mk(t)
 		must(t, w.host.PushBranch(ctx, w.repoDir, w.c2, "factory/run-1"))
@@ -162,5 +195,50 @@ func TestOpenPullRequestChecksWhatTheHostSends_GitHub(t *testing.T) {
 	}
 	if patched, _, err := run(own, item("mallory", 77, "factory/r1", "main", true, here)); !errors.Is(err, ErrRefused) || !patched {
 		t.Errorf("updated, answered with another author: err = %v", err)
+	}
+}
+
+// The answer of the host is checked item by item: the head filter is a
+// request, not a promise.
+func TestListOwnPullRequestsOfBranchChecksWhatTheHostSends_GitHub(t *testing.T) {
+	ctx := context.Background()
+	const here = "demo/demo"
+	item := func(num int, user string, head, base string, state, repo string, fork bool) string {
+		return fmt.Sprintf(`{"number":%d,"state":%q,"draft":true,"title":"t","body":"b","html_url":"https://example.invalid/pull/%d","user":{"login":%q,"id":1},`+
+			`"head":{"ref":%q,"sha":%q,"repo":{"full_name":%q,"fork":%v}},"base":{"ref":%q}}`, num, state, num, user, head, sha1h, repo, fork, base)
+	}
+	run := func(list string, status int) ([]PullRequest, error) {
+		g, _ := testGH(t, withRepoRoot(func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case r.URL.Path == "/user":
+				fmt.Fprintf(w, `{"login":"factory-bot","id":%d}`, srvUserID("factory-bot"))
+			case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/pulls"):
+				if r.URL.Query().Get("state") != "all" || r.URL.Query().Get("head") != "demo:factory/r1" {
+					t.Errorf("the query asks for %v", r.URL.Query())
+				}
+				if status != 200 {
+					w.WriteHeader(status)
+					return
+				}
+				fmt.Fprint(w, "["+list+"]")
+			default:
+				w.WriteHeader(404)
+			}
+		}))
+		return g.ListOwnPullRequestsOfBranch(ctx, "factory/r1")
+	}
+	good := item(5, "factory-bot", "factory/r1", "main", "closed", here, false)
+	got, err := run(good+","+
+		item(6, "factory-bot", "factory/r2", "main", "closed", here, false)+","+ // another head
+		item(7, "mallory", "factory/r1", "main", "open", here, false)+","+ // another author
+		item(8, "factory-bot", "factory/r1", "main", "closed", "someone/demo", true), 200) // a real fork
+	if err != nil || len(got) != 1 || got[0].Number != 5 || got[0].State != PRClosed {
+		t.Fatalf("got %+v, %v", got, err)
+	}
+	if _, err := run(item(9, "factory-bot", "factory/r1", "main", "closed", "evil/demo", false), 200); !errors.Is(err, ErrRepositoryMoved) {
+		t.Errorf("moved head repository: err = %v", err)
+	}
+	if got, err := run("", 500); err == nil || len(got) != 0 {
+		t.Errorf("a failed read: %+v, %v", got, err)
 	}
 }

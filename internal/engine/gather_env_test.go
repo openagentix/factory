@@ -36,6 +36,9 @@ var taskWorker = "claude-code"
 // like. A test sets it before newEnv and puts it back.
 var taskExtraSpec = ""
 
+// factoryExtraSpec is added to the spec of the test factory file.
+var factoryExtraSpec = ""
+
 func taskYAML(throttle bool) string {
 	th := ""
 	if throttle {
@@ -115,7 +118,7 @@ func newEnv(t *testing.T, throttle bool) *env {
 			t.Fatal(err)
 		}
 	}
-	write(".factory/factory.yaml", factoryYAML)
+	write(".factory/factory.yaml", factoryYAML+factoryExtraSpec)
 	write(".factory/tasks/implement.yaml", taskYAML(throttle))
 	write(".factory/prompts/implement.md", "Build it.\n")
 	author := repo.Author{Name: "Factory Test", Email: "factory@example.invalid"}

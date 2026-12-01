@@ -23,9 +23,15 @@ import (
 // added to the spec of the task: checks and limits.
 func newPubWorld(t *testing.T, worker, extra string) *driveWorld {
 	t.Helper()
-	old := taskExtraSpec
-	taskExtraSpec = extra
-	defer func() { taskExtraSpec = old }()
+	return newPubWorldWith(t, worker, extra, "")
+}
+
+// newPubWorldWith is newPubWorld with an addition to the factory file.
+func newPubWorldWith(t *testing.T, worker, extra, factoryExtra string) *driveWorld {
+	t.Helper()
+	old, oldF := taskExtraSpec, factoryExtraSpec
+	taskExtraSpec, factoryExtraSpec = extra, factoryExtra
+	defer func() { taskExtraSpec, factoryExtraSpec = old, oldF }()
 	w := newDriveWorldFor(t, worker)
 	w.finish = true
 	w.e.h.SetVisibility(githost.VisibilityPrivate)

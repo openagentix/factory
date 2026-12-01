@@ -15,6 +15,7 @@ import (
 	"github.com/openagentix/factory/internal/redact"
 	"github.com/openagentix/factory/internal/repo"
 	"github.com/openagentix/factory/internal/runner"
+	"github.com/openagentix/factory/internal/store"
 )
 
 // driveToken is a made-up token. It is planted in tickets and environments to
@@ -48,6 +49,8 @@ type driveWorld struct {
 	// finish lets a run go on to verify and publish. The tests of the work
 	// stage leave it false.
 	finish bool
+	// store replaces the store the driver gets.
+	store store.Store
 }
 
 type logSink struct {
@@ -82,6 +85,7 @@ func newDriveWorldFor(t *testing.T, worker string) *driveWorld {
 	if err != nil {
 		t.Fatal(err)
 	}
+	tw.e.h.SetVisibility(githost.VisibilityPrivate) // a run records it when it starts
 	w := &driveWorld{
 		ticketWorld: tw, fake: &runner.Fake{}, logs: &logSink{}, filter: f,
 		data: t.TempDir(), temp: t.TempDir(),
@@ -150,6 +154,9 @@ func (w *driveWorld) driver(crashStep string) *Driver {
 	}
 	if w.host != nil {
 		cfg.Host = w.host
+	}
+	if w.store != nil {
+		cfg.Store = w.store
 	}
 	if w.harnesses != nil {
 		cfg.Harnesses = w.harnesses

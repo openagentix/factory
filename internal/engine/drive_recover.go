@@ -82,6 +82,7 @@ func (d *Driver) Recover(ctx context.Context) (RecoverReport, error) {
 	d.mu.Lock()
 	d.recovered, d.firstCycle = true, true
 	d.mu.Unlock()
+	d.readStartVisibility(ctx)
 	for _, id := range in.CutOff {
 		d.logf("run %s cut off by the restart", id)
 	}

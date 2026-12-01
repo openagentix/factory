@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"regexp"
 	"slices"
+	"strings"
 )
 
 // Held reasons: why a run waits in the held phase (record 0003, "Run record
@@ -224,5 +225,33 @@ func (r *Run) checkWork(p *problems) {
 	}
 	if !printableASCII(w.Harness.Version, MaxWorkVersionBytes) {
 		p.add("work.harness.version", "must be 1 to %d printable ASCII characters", MaxWorkVersionBytes)
+	}
+}
+
+// RunStart is what the factory read from the host when a run began to work.
+// ReadyEvent is the id of the add of the ready label that the run started
+// under, and Visibility is the repository's visibility then: "public",
+// "private" or "internal". A later step compares what it reads now with these.
+type RunStart struct {
+	ReadyEvent string `json:"readyEvent"`
+	Visibility string `json:"visibility"`
+}
+
+// MaxReadyEventBytes is the longest ready event id a run record keeps.
+const MaxReadyEventBytes = 200
+
+// checkStart checks the start facts of a run, when there are any.
+func (r *Run) checkStart(p *problems) {
+	s := r.Start
+	if s == nil {
+		return
+	}
+	if !printableASCII(s.ReadyEvent, MaxReadyEventBytes) || s.ReadyEvent != strings.TrimSpace(s.ReadyEvent) {
+		p.add("start.readyEvent", "must be 1 to %d printable ASCII characters", MaxReadyEventBytes)
+	}
+	switch s.Visibility {
+	case "public", "private", "internal":
+	default:
+		p.add("start.visibility", "must be public, private or internal")
 	}
 }

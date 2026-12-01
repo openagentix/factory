@@ -130,3 +130,5 @@ func (d *Driver) readVersionOf(ctx context.Context, name string) (string, error)
 	}
 	return cleanVersion(raw)
 }
+
+func itoa64(n int64) string { return strconv.FormatInt(n, 10) }

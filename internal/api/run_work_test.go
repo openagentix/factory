@@ -62,3 +62,28 @@ func TestRunWorkRoundTripAndAbsentOnOldRows(t *testing.T) {
 		t.Fatalf("lost: %+v", back.Work)
 	}
 }
+
+func TestRunStartValidate(t *testing.T) {
+	good := func() *Run {
+		r := validRun()
+		r.Start = &RunStart{ReadyEvent: "LUE_abc123", Visibility: "private"}
+		return r
+	}
+	if err := good().Validate(); err != nil {
+		t.Fatalf("good start: %v", err)
+	}
+	for name, change := range map[string]func(r *Run){
+		"empty event":    func(r *Run) { r.Start.ReadyEvent = "" },
+		"space in event": func(r *Run) { r.Start.ReadyEvent = " a" },
+		"newline":        func(r *Run) { r.Start.ReadyEvent = "a\nb" },
+		"unknown vis":    func(r *Run) { r.Start.Visibility = "secret" },
+		"empty vis":      func(r *Run) { r.Start.Visibility = "" },
+		"event too long": func(r *Run) { r.Start.ReadyEvent = strings.Repeat("a", MaxReadyEventBytes+1) },
+	} {
+		r := good()
+		change(r)
+		if err := r.Validate(); err == nil || !strings.Contains(err.Error(), "start.") {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+}

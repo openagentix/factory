@@ -245,3 +245,18 @@ func GoalUnreadableComment() string {
 func GoalChangedLinesComment() string {
 	return "The lines were changed after the goal was approved, so this approval is refused. Changed lines need a new goal."
 }
+
+// PassComment builds the comment of a run that opened a draft pull request:
+// a fixed phrase, the pull request number, the run line and the run marker
+// line. The number is the host's own and is written as an integer.
+func PassComment(run string, attempt int, slot string, pullRequest int) (string, error) {
+	if pullRequest < 1 {
+		return "", errors.New("orchestrator: a pull request number must be 1 or more")
+	}
+	parts, err := commentParts("A draft pull request was opened for this ticket: #"+strconv.Itoa(pullRequest)+".\n\n"+
+		"A person marks it ready, approves it and merges it. The factory merges nothing.", run, attempt, slot)
+	if err != nil {
+		return "", err
+	}
+	return strings.Join(parts, "\n\n"), nil
+}

@@ -850,14 +850,14 @@ func (f *Fake) OpenPullRequest(_ context.Context, spec PRSpec) (PullRequest, err
 	}
 	if existing != nil {
 		p := existing.pr
-		p.title, p.body, p.headSHA = safeTitle(spec.Title), safeBody(spec.Body), f.branches[spec.Head]
+		p.title, p.body, p.headSHA = safeTitle(spec.Title), safeBodyFor(spec), f.branches[spec.Head]
 		existing.Title, existing.Body = p.title, p.body
 		if fail {
 			return PullRequest{}, errFakeFailure
 		}
 		return f.prView(existing), nil
 	}
-	title, body := safeTitle(spec.Title), safeBody(spec.Body)
+	title, body := safeTitle(spec.Title), safeBodyFor(spec)
 	it := f.newItem(title, body, f.factoryLogin, "NONE")
 	it.pr = &fakePR{head: spec.Head, base: spec.Base, headSHA: f.branches[spec.Head], headRepo: fakeRepoName, fork: f.isFork, draft: draft, state: PROpen, title: title, body: body}
 	if fail {
@@ -1348,3 +1348,36 @@ func (f *Fake) DeleteRepositoryLabel(name string) {
 // SetTimelineWindow sets how many label and title events one IssueFacts
 // response holds. The newest ones are read. The default is 100, as on the host.
 func (f *Fake) SetTimelineWindow(n int) { f.mu.Lock(); f.window = n; f.mu.Unlock() }
+
+func (f *Fake) ListOwnPullRequestsOfBranch(_ context.Context, branch string) ([]PullRequest, error) {
+	if !isAgentBranch(branch) {
+		return nil, refuse("%q is not an agent branch", branch)
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.moved {
+		return nil, ErrRepositoryMoved
+	}
+	var out []PullRequest
+	for _, it := range f.items {
+		p := it.pr
+		if p == nil || p.head != branch || !isFactoryLogin(it.Author, f.factoryLogin) {
+			continue
+		}
+		// As the real client: the name decides, the fork flag alone does not.
+		if p.headRepo != fakeRepoName {
+			if p.fork {
+				continue
+			}
+			return nil, ErrRepositoryMoved
+		}
+		v := f.prView(it)
+		v.Title, v.Body = clip(v.Title, maxListTitle), clip(v.Body, maxListBody)
+		out = append(out, v)
+	}
+	if fail, _ := f.takeFailure("ListOwnPullRequestsOfBranch"); fail {
+		return nil, errFakeFailure
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Number < out[j].Number })
+	return out, nil
+}

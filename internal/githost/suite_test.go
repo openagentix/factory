@@ -959,13 +959,14 @@ func runSuite(t *testing.T, mk func(t *testing.T) *world) {
 				"SetCommitStatus": func() error {
 					return w.noAccept.SetCommitStatus(ctx, CommitStatus{SHA: w.c1, State: StatusPending, Context: "c"})
 				},
-				"DefaultBranchProtected": func() error { _, err := w.noAccept.DefaultBranchProtected(ctx); return err },
-				"PushBranch":             func() error { return w.noAccept.PushBranch(ctx, w.repoDir, w.c2, d) },
-				"PushStaging":            func() error { return w.noAccept.PushStaging(ctx, w.repoDir, w.c1) },
-				"ManualPullRequestURL":   func() error { _, err := w.noAccept.ManualPullRequestURL(ctx, d); return err },
-				"DefaultBranch":          func() error { _, err := w.noAccept.DefaultBranch(ctx); return err },
-				"LabelActor":             func() error { _, err := w.noAccept.LabelActor(ctx, 1, LabelGoal); return err },
-				"ListAgentPullRequests":  func() error { _, err := w.noAccept.ListAgentPullRequests(ctx, PROpen); return err },
+				"DefaultBranchProtected":      func() error { _, err := w.noAccept.DefaultBranchProtected(ctx); return err },
+				"PushBranch":                  func() error { return w.noAccept.PushBranch(ctx, w.repoDir, w.c2, d) },
+				"PushStaging":                 func() error { return w.noAccept.PushStaging(ctx, w.repoDir, w.c1) },
+				"ManualPullRequestURL":        func() error { _, err := w.noAccept.ManualPullRequestURL(ctx, d); return err },
+				"DefaultBranch":               func() error { _, err := w.noAccept.DefaultBranch(ctx); return err },
+				"LabelActor":                  func() error { _, err := w.noAccept.LabelActor(ctx, 1, LabelGoal); return err },
+				"ListAgentPullRequests":       func() error { _, err := w.noAccept.ListAgentPullRequests(ctx, PROpen); return err },
+				"ListOwnPullRequestsOfBranch": func() error { _, err := w.noAccept.ListOwnPullRequestsOfBranch(ctx, "factory/x"); return err },
 			}
 			covered := map[string]bool{}
 			for name, fn := range calls {

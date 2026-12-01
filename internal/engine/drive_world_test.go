@@ -15,6 +15,7 @@ import (
 	"github.com/openagentix/factory/internal/redact"
 	"github.com/openagentix/factory/internal/repo"
 	"github.com/openagentix/factory/internal/runner"
+	"github.com/openagentix/factory/internal/store"
 )
 
 // driveToken is a made-up token. It is planted in tickets and environments to
@@ -45,6 +46,11 @@ type driveWorld struct {
 	fetcher    Fetcher
 	demo       bool
 	stubScript func(string) (string, error)
+	// finish lets a run go on to verify and publish. The tests of the work
+	// stage leave it false.
+	finish bool
+	// store replaces the store the driver gets.
+	store store.Store
 }
 
 type logSink struct {
@@ -79,6 +85,7 @@ func newDriveWorldFor(t *testing.T, worker string) *driveWorld {
 	if err != nil {
 		t.Fatal(err)
 	}
+	tw.e.h.SetVisibility(githost.VisibilityPrivate) // a run records it when it starts
 	w := &driveWorld{
 		ticketWorld: tw, fake: &runner.Fake{}, logs: &logSink{}, filter: f,
 		data: t.TempDir(), temp: t.TempDir(),
@@ -136,7 +143,7 @@ func (w *driveWorld) driver(crashStep string) *Driver {
 		MachineID: "alice-laptop", Runner: w.fake, DataDir: w.data, Demo: w.demo, StubScript: w.stubScript,
 		Author: repo.Author{Name: "Factory Bot", Email: "factory@example.invalid"},
 		Filter: w.filter, Log: w.logs.add, Tickets: w.e.src.Tickets, RunIDs: w.e.src.RunIDs,
-		Environ: w.environ, TempRoot: w.temp, ReadVersion: w.version,
+		Environ: w.environ, TempRoot: w.temp, ReadVersion: w.version, WorkOnly: !w.finish,
 	}
 	if crashStep != "" {
 		cfg.Crash = func(step string) {
@@ -147,6 +154,9 @@ func (w *driveWorld) driver(crashStep string) *Driver {
 	}
 	if w.host != nil {
 		cfg.Host = w.host
+	}
+	if w.store != nil {
+		cfg.Store = w.store
 	}
 	if w.harnesses != nil {
 		cfg.Harnesses = w.harnesses

@@ -363,6 +363,12 @@ type LabelActorInfo struct {
 // because the accept action must be able to merge it.
 type PRSpec struct {
 	Head, Base, Title, Body string
+	// Markdown says the body is markdown the factory wrote itself, from facts
+	// it computed, with every untrusted piece inside a code span or a fenced
+	// block. It is shown as markdown. Closing keywords, at signs and comment
+	// openers are still broken, and raw HTML outside a code span is turned
+	// into text. Without it the body is shown as one code block.
+	Markdown bool
 }
 
 // StatusState is the state of a commit status.
@@ -567,6 +573,17 @@ type Proposer interface {
 	// with another name fails the whole call with ErrRepositoryMoved, so a
 	// renamed repository is never counted as zero. A real fork is skipped.
 	ListAgentPullRequests(ctx context.Context, state PRState) ([]PullRequest, error)
+	// ListOwnPullRequestsOfBranch lists the factory's own pull requests whose
+	// head is this agent branch of this repository, in ANY state (open, closed
+	// or merged), oldest number first. The host is asked for that one head
+	// only, so the read is small however many pull requests the repository
+	// has ever had. The answer is checked item by item: a filter is a request,
+	// not a promise. A pull request of another head, another author, a real
+	// fork, or an answer that is cut short (*TruncatedError) or fails is never
+	// read as "none": a cut or failed read is an error. A branch that is not an
+	// agent branch is refused. A pull request whose head repository has another
+	// name and is not a fork fails the call with ErrRepositoryMoved.
+	ListOwnPullRequestsOfBranch(ctx context.Context, branch string) ([]PullRequest, error)
 }
 
 // Accepter is everything the accept token may do, and nothing else. Each

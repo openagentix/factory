@@ -95,7 +95,7 @@ func (d *Driver) startWork(ctx context.Context, c *cycleState, a orchestrator.St
 	}
 
 	// c. The recheck.
-	facts, why := d.recheck(ctx, c, a)
+	facts, startFacts, why := d.recheck(ctx, c, a)
 	if why != "" {
 		d.logf("run %s cancelled before start: %s", a.RunID, why)
 		d.cancelBeforeStart(ctx, c, a, run, rep, why)
@@ -145,6 +145,7 @@ func (d *Driver) startWork(ctx context.Context, c *cycleState, a orchestrator.St
 	onHost := now
 	run.StartedAt, run.StartedOnHost = &now, &onHost
 	run.Input.Base, run.Input.PromptHash, run.Input.Task = a.Base, in.promptHash, task
+	run.Start = &startFacts
 	run.Trigger = api.TriggerRef{Kind: a.TriggerKind, Ref: a.TriggerRef}
 	if err := d.cfg.Store.UpdateRun(ctx, run); err != nil {
 		c.failure("start_working", a.Ticket)
@@ -390,48 +391,58 @@ func (d *Driver) endAfterWork(ctx context.Context, c *cycleState, id, reason str
 // recheck reads the ticket again, just before the start, and checks that
 // every fact the decision stood on still holds. A failed read counts as a
 // mismatch. It returns the facts of that one read, for the inputs.
-func (d *Driver) recheck(ctx context.Context, c *cycleState, a orchestrator.StartWork) (githost.IssueFacts, string) {
+func (d *Driver) recheck(ctx context.Context, c *cycleState, a orchestrator.StartWork) (githost.IssueFacts, api.RunStart, string) {
 	h := d.cfg.Host
 	f, err := h.IssueFacts(ctx, a.Ticket)
 	switch {
 	case err != nil || !f.Complete || f.Number != a.Ticket:
-		return f, "facts_unread"
+		return f, api.RunStart{}, "facts_unread"
 	case f.State != "open":
-		return f, "ticket_closed"
+		return f, api.RunStart{}, "ticket_closed"
 	case TicketTextHash(f.Title, f.Body) != a.BodyHash:
-		return f, "text_changed"
+		return f, api.RunStart{}, "text_changed"
 	}
 	readyID, nhID := c.labels.ID(githost.LabelReady), c.labels.ID(githost.LabelNeedsHuman)
 	perms := permissionsFor(ctx, f, c.trust, readyID, nhID)
 	ready, ev := Effective(f, readyID, c.trust, perms, true)
 	if ready != LabelOn {
-		return f, "not_ready"
+		return f, api.RunStart{}, "not_ready"
 	}
 	if human, _ := EffectiveNeedsHuman(f, nhID, c.trust, perms); human != LabelOff {
-		return f, "needs_human"
+		return f, api.RunStart{}, "needs_human"
 	}
 	if tr := (&TicketsReader{}).ticketTrusted(ctx, c.trust, f, ready, ev); !tr.Good() || !tr.V {
-		return f, "ticket_not_trusted"
+		return f, api.RunStart{}, "ticket_not_trusted"
 	}
 	owner, name, _ := splitRepo(d.cfg.Repository)
 	if f.Parent == nil || f.Parent.Number != a.Goal || !f.Parent.SameRepository(githost.Repo{Owner: owner, Name: name}) {
-		return f, "parent_changed"
+		return f, api.RunStart{}, "parent_changed"
 	}
 	if !ConfirmGoal(ctx, h, d.cfg.Store, c.labels, c.trust, a.Goal) {
-		return f, "goal_not_approved"
+		return f, api.RunStart{}, "goal_not_approved"
 	}
 	info, err := h.DefaultBranch(ctx)
 	if err != nil || info.Commit != a.Base {
-		return f, "head_moved"
+		return f, api.RunStart{}, "head_moved"
 	}
 	if head, err := d.cfg.Repo.MirrorHead(ctx); err != nil || head != a.Base {
-		return f, "mirror_moved"
+		return f, api.RunStart{}, "mirror_moved"
 	}
 	st, err := h.CheckClaim(ctx, a.Ticket, d.cfg.MachineID, a.RunID, c.expiry, c.trust.Identities())
 	if err != nil || st != githost.ClaimHeld {
-		return f, "claim_not_held"
+		return f, api.RunStart{}, "claim_not_held"
 	}
-	return f, ""
+	// What the run starts under: the add of the ready label in effect, and the
+	// visibility of the repository now. The gates of the publish steps compare
+	// with these.
+	if ev.ID == "" {
+		return f, api.RunStart{}, "ready_event_unknown"
+	}
+	vis, err := h.Visibility(ctx)
+	if err != nil || visString(vis) == "" {
+		return f, api.RunStart{}, "visibility_unread"
+	}
+	return f, api.RunStart{ReadyEvent: ev.ID, Visibility: visString(vis)}, ""
 }
 
 func splitRepo(s string) (owner, name string, ok bool) {

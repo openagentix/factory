@@ -80,16 +80,20 @@ func (w *cw) runsOfAll(t *testing.T) []*api.Run {
 // countingHost counts the reads of visibility and can block one of them.
 type countingHost struct {
 	*movingHost
-	vis     atomic.Int64
-	blockAt int64         // block the call with this number, 0 for none
-	entered chan struct{} // closed when the blocked call is reached
-	release chan struct{}
-	panicAt int64
+	vis       atomic.Int64
+	blockAt   int64         // block the call with this number, 0 for none
+	entered   chan struct{} // closed when the blocked call is reached
+	release   chan struct{}
+	panicAt   int64
+	panicText string
 }
 
 func (c *countingHost) Visibility(ctx context.Context) (githost.Visibility, error) {
 	n := c.vis.Add(1)
 	if c.panicAt != 0 && n == c.panicAt {
+		if c.panicText != "" {
+			panic(c.panicText)
+		}
 		panic("boom " + cmdToken)
 	}
 	if c.blockAt != 0 && n == c.blockAt {
@@ -244,17 +248,18 @@ func TestInitWritesNothingWithoutYesInAnyPath(t *testing.T) {
 	w2.assertNothingStored(t)
 }
 
+// assertNothingStored looks at the disk, not through the store: opening the
+// store would make the file. Only the lock file may be there.
 func (w *cw) assertNothingStored(t *testing.T) {
 	t.Helper()
-	st := w.openStore(t)
-	if _, err := st.GetFixedLabelIDs(context.Background(), githost.FixedLabels()); !errors.Is(err, store.ErrNotFound) {
-		t.Errorf("label ids stored: %v", err)
+	ents, err := os.ReadDir(w.data)
+	if err != nil {
+		t.Fatal(err)
 	}
-	if _, set, _ := st.GetPaused(context.Background()); set {
-		t.Error("the pause flag was written")
-	}
-	if _, err := os.Stat(filepath.Join(w.data, repositoryFile)); err == nil {
-		t.Error("the repository file was written")
+	for _, e := range ents {
+		if e.Name() != "oxf.lock" {
+			t.Errorf("init left %s in the data directory", e.Name())
+		}
 	}
 }
 
@@ -561,13 +566,14 @@ func TestHostLoginWithControlCharactersIsRefused(t *testing.T) {
 func TestEverythingPrintedIsCleaned(t *testing.T) {
 	w := newCW(t, cwOpts{})
 	var out, errb bytes.Buffer
-	s, sentence := openSession(context.Background(), w.env, "demo/demo", githost.Repo{Owner: "demo", Name: "demo"}, newCleanWriter(&out), newCleanWriter(&errb))
+	s, sentence := openSession(context.Background(), w.env, "demo/demo", githost.Repo{Owner: "demo", Name: "demo"}, &out, &errb)
 	if s == nil {
 		t.Fatal(sentence)
 	}
 	s.err.Write([]byte("log: \x1b[31mred " + cmdToken + "\x07\n"))
+	s.err.Write([]byte("log: " + cmdToken[:10] + "\x1b" + cmdToken[10:] + "\n"))
 	s.Close()
-	if strings.ContainsRune(errb.String(), 0x1b) || strings.Contains(errb.String(), cmdToken) {
+	if strings.ContainsRune(errb.String(), 0x1b) || strings.Contains(errb.String(), cmdToken) || strings.Contains(errb.String(), cmdToken[:10]) {
 		t.Errorf("%q", errb.String())
 	}
 }
@@ -584,8 +590,8 @@ func TestSignalDuringTheStartChecksStopsAndReleasesTheLocks(t *testing.T) {
 	// The fetch of the checks is waiting. The signal ends the start.
 	time.Sleep(200 * time.Millisecond)
 	sig <- os.Interrupt
-	if c := b.wait(t); c == 0 && !strings.Contains(b.out.String(), "Nothing was started") {
-		t.Fatalf("code %d\n%s", c, b.out.String())
+	if c := b.wait(t); c != 1 || !strings.Contains(b.out.String()+b.err.String(), "Nothing was started") {
+		t.Fatalf("code %d\n%s%s", c, b.out.String(), b.err.String())
 	}
 	if strings.Contains(b.out.String(), "Running on") {
 		t.Error("it went on to run")

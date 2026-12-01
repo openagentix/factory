@@ -29,6 +29,12 @@ type control struct {
 	forced  chan struct{}
 	done    chan struct{}
 	unhook  func()
+	// A panic in the goroutine of the signals is kept here, and the command
+	// ends as it does for a panic of its own.
+	gp      any
+	gpStack []byte
+	gpOnce  sync.Once
+	onSig   func()
 }
 
 func newControl(env realEnv, w io.Writer) *control {
@@ -36,6 +42,7 @@ func newControl(env realEnv, w io.Writer) *control {
 	c := &control{ctx: ctx, cancel: cancel, w: w, stopped: make(chan struct{}), forced: make(chan struct{}), done: make(chan struct{})}
 	sigs := env.Signals
 	c.unhook = func() {}
+	c.onSig = env.OnSignal
 	if sigs == nil {
 		ch := make(chan os.Signal, 2)
 		signal.Notify(ch, os.Interrupt, syscall.SIGTERM)
@@ -43,9 +50,21 @@ func newControl(env realEnv, w io.Writer) *control {
 		sigs = ch
 	}
 	go func() {
+		defer func() {
+			if r := recover(); r != nil {
+				c.mu.Lock()
+				c.gp, c.gpStack = r, debug.Stack()
+				c.mu.Unlock()
+				c.gpOnce.Do(func() { close(c.forced) })
+				c.cancel()
+			}
+		}()
 		for {
 			select {
 			case <-sigs:
+				if c.onSig != nil {
+					c.onSig()
+				}
 				c.signal()
 			case <-c.done:
 				return
@@ -70,7 +89,7 @@ func (c *control) signal() {
 		c.cancel()
 		fmt.Fprintln(c.w, "Stopping. The start is cancelled.")
 	case n == 2:
-		close(c.forced)
+		c.gpOnce.Do(func() { close(c.forced) })
 		c.cancel()
 	}
 }
@@ -84,6 +103,15 @@ func (c *control) setDriver(d *engine.Driver) {
 	if seen >= 1 {
 		d.Stop()
 	}
+}
+
+// takePanic gives the panic of the signal goroutine, if there was one.
+func (c *control) takePanic() (any, []byte) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	r, st := c.gp, c.gpStack
+	c.gp, c.gpStack = nil, nil
+	return r, st
 }
 
 // signalled says whether a stop signal came.
@@ -103,19 +131,23 @@ func (c *control) close() {
 }
 
 // panicExit is the end of a command that panicked. The terminal gets one fixed
-// sentence. A trace, with every known secret removed, goes to a private file in
-// the data directory when there is one.
-func panicExit(s *session, r any, w io.Writer) int {
+// sentence. A trace goes to a private file in the data directory when there is
+// one. The trace is cleaned first and redacted after, as every output is. It is
+// written while the locks are still held.
+func panicExit(s *session, env realEnv, r any, stack []byte, w io.Writer) int {
 	where := ""
 	if s != nil && s.machine != nil && s.filter != nil {
 		dir := s.machine.Settings.DataDir
-		trace := s.filter.Redact(fmt.Sprintf("%v\n\n%s", r, debug.Stack()))
+		trace := s.filter.Redact(cleanString(fmt.Sprintf("%v\n\n%s", r, stack)))
 		if writeFileAtomic(dir, "panic.txt", []byte(trace)) == nil {
 			where = " A filtered trace is in " + filepath.Join(dir, "panic.txt") + "."
 		}
 	}
+	if env.OnPanic != nil {
+		env.OnPanic()
+	}
 	cw := newCleanWriter(w)
-	fmt.Fprintln(cw, "oxf: an unexpected internal error stopped the command. The locks were released."+where)
+	fmt.Fprintln(cw, "oxf: an unexpected internal error stopped the command. It releases its locks on the way out."+where)
 	return 1
 }
 

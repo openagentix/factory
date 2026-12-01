@@ -63,6 +63,11 @@ type realEnv struct {
 	// After gives the wait between two cycles. Nil means time.After. Tests
 	// record the wait and answer at once.
 	After func(d time.Duration) <-chan time.Time
+	// OnPanic is called after a trace was written and before the locks are
+	// released. OnSignal is called in the goroutine that takes the signals.
+	// Tests use them. Nil in production.
+	OnPanic  func()
+	OnSignal func()
 	// OnDriverConfig is told of the DriverConfig the command built, before
 	// the driver is made.
 	OnDriverConfig func(engine.DriverConfig)
@@ -151,6 +156,43 @@ type session struct {
 	programs map[string]string
 	closers  []func()
 	bound    bool
+	// The store and the mirror are temporary until materialize.
+	tmpStore, tmpMirror bool
+	dbPath, mirrorPath  string
+}
+
+func exists(p string) bool {
+	_, err := os.Lstat(p)
+	return err == nil
+}
+
+// materialize is the first write of oxf init, after the yes: it ties the data
+// directory to the repository, and makes the real store and the real mirror
+// where a temporary one was used. Before it, nothing is on the disk.
+func (s *session) materialize(ctx context.Context) error {
+	if err := s.bind(); err != nil {
+		return err
+	}
+	if s.tmpStore {
+		st, err := sqlite.Open(ctx, s.dbPath)
+		if err != nil {
+			return err
+		}
+		old := s.st
+		s.st, s.tmpStore = st, false
+		_ = old.Close()
+	}
+	if s.tmpMirror {
+		if err := repo.Init(s.mirrorPath); err != nil {
+			return err
+		}
+		m, err := repo.Open(s.mirrorPath)
+		if err != nil {
+			return err
+		}
+		s.mirror, s.tmpMirror = m, false
+	}
+	return nil
 }
 
 func (s *session) Close() {
@@ -164,6 +206,14 @@ func (s *session) Close() {
 // It returns a fixed sentence on a refusal. The sentence holds no token and no
 // text of the host. The caller prints it and exits 1.
 func openSession(ctx context.Context, env realEnv, name string, repoName githost.Repo, stdout, stderr io.Writer) (*session, string) {
+	return openSessionFor(ctx, env, name, repoName, stdout, stderr, false)
+}
+
+// openSessionFor is openSession. With requireBound it refuses a data
+// directory that oxf init has not tied to the repository. Neither mode makes a
+// file in the data directory: a store or a mirror that is not there yet is
+// replaced by a temporary one, until materialize makes the real ones.
+func openSessionFor(ctx context.Context, env realEnv, name string, repoName githost.Repo, stdout, stderr io.Writer, requireBound bool) (*session, string) {
 	s := &session{env: env, repo: repoName, name: name}
 	fail := func(sentence string) (*session, string) {
 		s.Close()
@@ -198,9 +248,12 @@ func openSession(ctx context.Context, env realEnv, name string, repoName githost
 		return fail(fmt.Sprintf("Check 2 failed: the propose token for %s is shorter than %d characters. The factory could not remove it from its own output, so it refuses to use it.", name, redact.MinSecretLen))
 	}
 	s.filter = f
+	// Text is cleaned first and redacted after. A control byte inside a token
+	// must not let the token past the filter.
 	wo, we := f.NewWriter(stdout), f.NewWriter(stderr)
-	s.out, s.err = wo, we
-	s.closers = append(s.closers, func() { _ = wo.Close(); _ = we.Close() })
+	co, ce := newCleanWriter(wo), newCleanWriter(we)
+	s.out, s.err = co, ce
+	s.closers = append(s.closers, func() { _ = we.Close(); _ = wo.Close() }, func() { _ = ce.Close(); _ = co.Close() })
 
 	// 3. The host.
 	mk := env.NewWorld
@@ -233,15 +286,48 @@ func openSession(ctx context.Context, env realEnv, name string, repoName githost
 	if sentence := s.checkBinding(data); sentence != "" {
 		return fail(sentence)
 	}
-	st, err := sqlite.Open(ctx, filepath.Join(data, "oxf.db"))
-	if err != nil {
-		return fail("Check 1 failed: the database in the data directory cannot be opened.")
+	if requireBound && !s.bound {
+		return fail("Check 7 failed: oxf init has not been run for " + name + " in this data directory. Run: oxf init --repo " + name)
 	}
-	s.st = st
-	s.closers = append(s.closers, func() { _ = st.Close() })
-	mirror, err := openMirror(filepath.Join(data, "factory.git"))
+	dbPath, mirrorPath := filepath.Join(data, "oxf.db"), filepath.Join(data, "factory.git")
+	dbThere, mirrorThere := exists(dbPath), exists(mirrorPath)
+	if !s.bound && (dbThere || mirrorThere) {
+		return fail("Check 1 failed: this data directory holds a store or a repository of the factory but is not tied to a repository, so it cannot be used for " + name + ". Use a data directory of its own.")
+	}
+	s.dbPath, s.mirrorPath = dbPath, mirrorPath
+	var tmp string
+	if !dbThere || !mirrorThere {
+		var err error
+		if tmp, err = os.MkdirTemp("", "oxf-init-"); err != nil {
+			return fail("Check 1 failed: a temporary directory cannot be made.")
+		}
+		s.closers = append(s.closers, func() { removeAll(tmp) })
+	}
+	s.closers = append(s.closers, func() {
+		if s.st != nil {
+			_ = s.st.Close()
+		}
+	})
+	if dbThere {
+		st, err := sqlite.Open(ctx, dbPath)
+		if err != nil {
+			return fail("Check 1 failed: the database in the data directory cannot be opened.")
+		}
+		s.st = st
+	} else {
+		st, err := sqlite.Open(ctx, filepath.Join(tmp, "oxf.db"))
+		if err != nil {
+			return fail("Check 1 failed: a temporary database cannot be opened.")
+		}
+		s.st, s.tmpStore = st, true
+	}
+	mp := mirrorPath
+	if !mirrorThere {
+		mp, s.tmpMirror = filepath.Join(tmp, "factory.git"), true
+	}
+	mirror, err := openMirror(mp)
 	if err != nil {
-		return fail("Check 1 failed: the repository of the factory in the data directory cannot be opened.")
+		return fail("Check 1 failed: the repository of the factory cannot be opened.")
 	}
 	s.mirror = mirror
 	return s, ""

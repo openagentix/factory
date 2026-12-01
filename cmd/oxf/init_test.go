@@ -126,6 +126,9 @@ func TestRunDoesNotSeeALevelItNeverWrote(t *testing.T) {
 		t.Fatal(err)
 	}
 	st.Close()
+	if err := writeBinding(w.data, "demo/demo"); err != nil {
+		t.Fatal(err)
+	}
 	r := w.runCmd("--repo", "demo/demo", "--once")
 	wantRefusal(t, r, 1, "no level was written for the task implement")
 	if strings.Count(r.err, "Check") != 1 {

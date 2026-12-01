@@ -3,6 +3,7 @@ package main
 import (
 	"io"
 	"regexp"
+	"strings"
 	"sync"
 	"unicode/utf8"
 )
@@ -68,3 +69,25 @@ var loginRE = regexp.MustCompile(`\A[A-Za-z0-9](?:[A-Za-z0-9]|-[A-Za-z0-9])*\z`)
 // validLogin is the login rule of record 0003: 1 to 39 ASCII letters, digits
 // and "-", with no "-" at either end and no "--".
 func validLogin(s string) bool { return len(s) >= 1 && len(s) <= 39 && loginRE.MatchString(s) }
+
+// cleanString is the cleaner for a whole text.
+func cleanString(s string) string {
+	var b strings.Builder
+	c := newCleanWriter(&b)
+	_, _ = c.Write([]byte(s))
+	_ = c.Close()
+	return b.String()
+}
+
+// lockedWriter makes one writer safe for several users, so that the lines of
+// the main goroutine and of the signal goroutine do not mix.
+type lockedWriter struct {
+	mu sync.Mutex
+	w  io.Writer
+}
+
+func (l *lockedWriter) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.w.Write(p)
+}

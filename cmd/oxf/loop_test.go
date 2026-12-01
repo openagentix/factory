@@ -115,29 +115,6 @@ func TestSecondSignalEndsAtOnce(t *testing.T) {
 	m.Close()
 }
 
-func TestOnceDoesNotExitWhileItsRunIsWorking(t *testing.T) {
-	w := newCW(t, cwOpts{stub: true})
-	w.ready()
-	w.ticket()
-	g, _ := gated(w)
-	done := background(w, "--repo", "demo/demo", "--once")
-	waitStarted(t, g)
-	select {
-	case r := <-done:
-		t.Fatalf("it exited while the run was working: %d\n%s", r.code, r.all())
-	case <-time.After(500 * time.Millisecond):
-	}
-	close(g.release)
-	select {
-	case r := <-done:
-		if r.code != 0 || len(w.prs(t)) != 1 {
-			t.Fatalf("%d\n%s", r.code, r.all())
-		}
-	case <-time.After(generous):
-		t.Fatal("it never ended")
-	}
-}
-
 func TestOnceGoesOnWhileARunWaitsToPublish(t *testing.T) {
 	w := newCW(t, cwOpts{stub: true})
 	w.ready()

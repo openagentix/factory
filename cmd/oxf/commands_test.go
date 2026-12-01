@@ -172,6 +172,9 @@ func TestStubHarnessIsRefusedOutsideDemo(t *testing.T) {
 	// The files name the stub, and the machine has only claude-code.
 	w := newCW(t, cwOpts{worker: "stub"})
 	w.ready() // init reports the failed check, it does not write levels for it
+	if err := writeBinding(w.data, "demo/demo"); err != nil {
+		t.Fatal(err)
+	}
 	r := w.runCmd("--repo", "demo/demo", "--once")
 	wantRefusal(t, r, 1, "Check 3 failed")
 	// The settings file does not accept the stub either.

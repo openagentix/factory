@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"path/filepath"
+	"runtime/debug"
 	"sort"
 	"strings"
 	"time"
@@ -71,20 +72,27 @@ func runRepo(args []string, stdout, stderr io.Writer, env realEnv) (code int) {
 	}
 	once := flags["--once"]
 	var s *session
-	// This runs last: the locks are released before it prints.
+	var ctl *control
+	// This runs last. It covers a panic before the session exists. The one
+	// below runs first and covers the rest, with the locks still held.
 	defer func() {
-		if rec := recover(); rec != nil {
-			code = panicExit(s, rec, stderr)
+		rec, stack := recover(), debug.Stack()
+		if rec == nil && ctl != nil {
+			rec, stack = ctl.takePanic()
+		}
+		if rec != nil {
+			code = panicExit(s, env, rec, stack, stderr)
 		}
 	}()
-	co, ce := newCleanWriter(stdout), newCleanWriter(stderr)
+	lo, le := &lockedWriter{w: stdout}, &lockedWriter{w: stderr}
+	co, ce := newCleanWriter(lo), newCleanWriter(le)
 	defer co.Close()
 	defer ce.Close()
-	ctl := newControl(env, co)
+	ctl = newControl(env, co)
 	defer ctl.close()
 	ctx := ctl.ctx
 
-	s, sentence := openSession(ctx, env, repoArg, r, co, ce)
+	s, sentence := openSessionFor(ctx, env, repoArg, r, lo, le, true)
 	if s == nil {
 		if ctx.Err() != nil {
 			fmt.Fprintln(ce, "Stopped before the start finished. Nothing was started.")
@@ -94,6 +102,16 @@ func runRepo(args []string, stdout, stderr io.Writer, env realEnv) (code int) {
 		return 1
 	}
 	defer s.Close()
+	// This runs before the locks are released.
+	defer func() {
+		rec, stack := recover(), debug.Stack()
+		if rec == nil {
+			rec, stack = ctl.takePanic()
+		}
+		if rec != nil {
+			code = panicExit(s, env, rec, stack, stderr)
+		}
+	}()
 	say := func(format string, a ...any) { fmt.Fprintf(s.out, format+"\n", a...) }
 	refuse := func(format string, a ...any) int { fmt.Fprintf(s.err, format+"\n", a...); return 1 }
 	stoppedEarly := func() int {
@@ -110,9 +128,6 @@ func runRepo(args []string, stdout, stderr io.Writer, env realEnv) (code int) {
 			fmt.Fprintln(s.err, o.Sentence)
 		}
 		return 1
-	}
-	if err := s.bind(); err != nil {
-		return refuse("Check 1 failed: the data directory cannot be written, so it cannot be tied to %s.", s.name)
 	}
 	if reading.Public {
 		say("Warning: %s is %s. Only a person on spec.trustedLogins with write access can start work, approve or answer. A flood of comments from anyone can still hold a ticket. Everything the factory posts there is public, so use an API key for the harness.", s.name, visibilityWords(reading.Visibility))
@@ -173,7 +188,7 @@ func runRepo(args []string, stdout, stderr io.Writer, env realEnv) (code int) {
 			// still read, so that drift is said and a --once is not called
 			// clean over it. This read guards nothing: the gate in the
 			// driver does.
-			if ok, code := gate.check(ctx, rep.Config); !ok && code != "stopped" {
+			if ok, code := gate.safeCheck(ctx, rep.Config); !ok && code != "stopped" {
 				rep.GateRefused = code
 			}
 		}
@@ -238,7 +253,19 @@ type startGate struct {
 	startVis githost.Visibility
 	latched  bool
 	calls    int
+	readFail bool   // the last check could not read the visibility
 	sentence string // what to say about the last refusal
+}
+
+// safeCheck is check for the read after a cycle: a panic is a refusal, as it
+// is inside the driver.
+func (g *startGate) safeCheck(ctx context.Context, cfg *config.Config) (ok bool, code string) {
+	defer func() {
+		if r := recover(); r != nil {
+			ok, code = false, "gate_panic"
+		}
+	}()
+	return g.check(ctx, cfg)
 }
 
 func (g *startGate) check(ctx context.Context, cfg *config.Config) (bool, string) {
@@ -248,7 +275,10 @@ func (g *startGate) check(ctx context.Context, cfg *config.Config) (bool, string
 		g.sentence = ""
 		return false, "stopped"
 	}
-	if r.Visibility != g.startVis {
+	g.readFail = !r.VisibilityRead
+	// Only a good read that differs from the start latches. A failed read
+	// refuses this start (check 6) and is tried again at the next cycle.
+	if r.VisibilityRead && r.Visibility != g.startVis {
 		g.latched = true
 	}
 	if f := r.failed(); len(f) > 0 {
@@ -371,9 +401,20 @@ func (p *printer) cycle(ctx context.Context, rep engine.CycleReport) {
 	}
 	if rep.GateRefused != "" {
 		p.gateFailed = true
-		if p.gate != nil && p.gate.sentence != "" && p.gate.sentence != p.lastGate {
-			p.lastGate = p.gate.sentence
-			p.say("%s", p.gate.sentence)
+		sentence := ""
+		switch {
+		case rep.GateRefused == "gate_panic":
+			sentence = "A start check failed unexpectedly. Nothing new starts. It is tried again at the next cycle."
+			p.readFailed = true
+		case p.gate != nil:
+			sentence = p.gate.sentence
+			if p.gate.readFail {
+				p.readFailed = true
+			}
+		}
+		if sentence != "" && sentence != p.lastGate {
+			p.lastGate = sentence
+			p.say("%s", sentence)
 		}
 	} else {
 		p.lastGate = ""

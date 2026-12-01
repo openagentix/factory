@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"runtime/debug"
 	"sort"
 	"strings"
 
@@ -33,19 +34,25 @@ func initRepo(args []string, stdout, stderr io.Writer, env realEnv) (code int) {
 		return 2
 	}
 	var s *session
+	var ctl *control
 	defer func() {
-		if rec := recover(); rec != nil {
-			code = panicExit(s, rec, stderr)
+		rec, stack := recover(), debug.Stack()
+		if rec == nil && ctl != nil {
+			rec, stack = ctl.takePanic()
+		}
+		if rec != nil {
+			code = panicExit(s, env, rec, stack, stderr)
 		}
 	}()
-	co, ce := newCleanWriter(stdout), newCleanWriter(stderr)
+	lo, le := &lockedWriter{w: stdout}, &lockedWriter{w: stderr}
+	co, ce := newCleanWriter(lo), newCleanWriter(le)
 	defer co.Close()
 	defer ce.Close()
-	ctl := newControl(env, co)
+	ctl = newControl(env, co)
 	defer ctl.close()
 	ctx := ctl.ctx
 
-	s, sentence := openSession(ctx, env, repoArg, r, co, ce)
+	s, sentence := openSession(ctx, env, repoArg, r, lo, le)
 	if s == nil {
 		if ctx.Err() != nil {
 			fmt.Fprintln(ce, "Stopped before the start finished. Nothing was written.")
@@ -55,6 +62,15 @@ func initRepo(args []string, stdout, stderr io.Writer, env realEnv) (code int) {
 		return 1
 	}
 	defer s.Close()
+	defer func() {
+		rec, stack := recover(), debug.Stack()
+		if rec == nil {
+			rec, stack = ctl.takePanic()
+		}
+		if rec != nil {
+			code = panicExit(s, env, rec, stack, stderr)
+		}
+	}()
 	say := func(format string, a ...any) { fmt.Fprintf(s.out, format+"\n", a...) }
 	refuse := func(format string, a ...any) int { fmt.Fprintf(s.err, format+"\n", a...); return 1 }
 	stopped := func() int { say("Stopped. Nothing was written."); return 1 }
@@ -130,6 +146,9 @@ func initRepo(args []string, stdout, stderr io.Writer, env realEnv) (code int) {
 	if !s.bound {
 		plan = append(plan, "tie this data directory to "+s.name)
 	}
+	if s.tmpStore || s.tmpMirror {
+		plan = append(plan, "make the store and the local copy of the repository in the data directory")
+	}
 	if writeLabels {
 		plan = append(plan, "store the ids of the fixed labels")
 	}
@@ -157,8 +176,8 @@ func initRepo(args []string, stdout, stderr io.Writer, env realEnv) (code int) {
 			return stopped()
 		}
 		// Writes.
-		if err := s.bind(); err != nil {
-			return refuse("oxf init: the data directory cannot be tied to the repository.")
+		if err := s.materialize(ctx); err != nil {
+			return refuse("oxf init: the data directory cannot be set up.")
 		}
 		if writeLabels {
 			if err := s.st.SetFixedLabelIDs(ctx, ids); err != nil {

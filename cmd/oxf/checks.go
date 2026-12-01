@@ -33,6 +33,8 @@ type startReading struct {
 	Public bool
 	// Visibility is what the host said, zero when it was not read.
 	Visibility githost.Visibility
+	// VisibilityRead is true only when the host answered.
+	VisibilityRead bool
 }
 
 func (r startReading) failed() []checkOutcome {
@@ -113,9 +115,11 @@ func (s *session) checksFor(ctx context.Context, cfg *config.Config, reason stri
 
 	// 6. Visibility. Unknown counts as public.
 	vis, verr := s.world.Host.Visibility(ctx)
-	r.Visibility = vis
+	r.Visibility, r.VisibilityRead = vis, verr == nil && vis != 0
 	r.Public = verr != nil || vis != githost.VisibilityPrivate
 	switch {
+	case !r.VisibilityRead:
+		fail(6, "the visibility of %s could not be read from the host. Nothing starts until it can be read.", s.name)
 	case r.Config == nil:
 		fail(6, "the visibility rule cannot be applied because the configuration did not load (check 3).")
 	case r.Public && lockTickets(r.Config.C.Factory()):

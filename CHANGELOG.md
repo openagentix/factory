@@ -30,6 +30,7 @@ There is no release yet. While the version is 0.x, minor releases can change int
 
 ### Added
 
+- The first part of the driver is built, and nothing calls it yet. At start it recovers: it cuts off runs that were working, releases claims that were left, and removes what is left of ended runs. In a cycle it gathers the facts, decides, and for one ready ticket claims it, checks everything again on a fresh read, starts the agent with no git credential in reach, waits, and stores what came out. The run then waits for the check and publish step, which is not built. The factory never ends a process after a restart; if an agent from before may still run, it starts no new work and says which process.
 - The ticket checks are built: for each ready ticket the factory reads whether a trusted person wrote it and made it ready, whether it was edited after that, whether its goal is approved, and whether a trusted person answered an open question. With them the decisions can be made from end to end on a fake host. Nothing carries the decisions out yet.
 - The factory can gather the facts for a cycle: the host's time, the fetched default branch, the configuration from that commit, the levels, the pause flag, the runs and the count of its own open pull requests. A part that cannot be read is marked as failed, and nothing starts on it.
 - The approval of a goal is built and not yet used: the factory records the lines a trusted person approved, repeats them in one comment, refuses lines it cannot read with one comment per approval, and notices when the approval ends.

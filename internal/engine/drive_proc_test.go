@@ -123,6 +123,15 @@ func startChild(t *testing.T) (dir string, agent int) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { cmd.Process.Kill(); cmd.Wait() })
+	// The run directory has a read-only in directory. Make it removable.
+	t.Cleanup(func() {
+		filepath.WalkDir(dir, func(p string, e os.DirEntry, err error) error {
+			if err == nil && e.IsDir() {
+				os.Chmod(p, 0o700)
+			}
+			return nil
+		})
+	})
 	var pid int
 	waitFor(t, "the agent to start", 120*time.Second, func() bool {
 		b, err := os.ReadFile(filepath.Join(dir, "agent.pid"))
@@ -153,10 +162,11 @@ func startChild(t *testing.T) (dir string, agent int) {
 	return dir, pid
 }
 
-// The factory is killed hard while an agent runs. The agent has no deadline
-// now, and a restart would start a second one beside it. Recover ends the
-// agent's group first, then cuts the run off, and removes the run directory.
-func TestRecoverEndsAnAgentThatOutlivedAHardKill(t *testing.T) {
+// The factory is killed hard while an agent runs. The factory never signals a
+// process after a restart. The run is cut off, its directory is kept, and new
+// starts wait while the survivor lives. The person ends it, or deletes the
+// record file.
+func TestRecoverDoesNotSignalASurvivorAndHoldsStarts(t *testing.T) {
 	dir, pid := startChild(t)
 	if !alive(pid) {
 		t.Fatal("setup: the agent must outlive the factory")
@@ -166,42 +176,90 @@ func TestRecoverEndsAnAgentThatOutlivedAHardKill(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(rec.KilledGroups) != 1 || len(rec.CutOff) != 1 || rec.RemovedRunDirs != 1 {
+	if len(rec.Survivors) != 1 || len(rec.CutOff) != 1 || rec.RemovedRunDirs != 0 {
 		t.Fatalf("recover %+v", rec)
 	}
-	waitFor(t, "the agent to be gone", 10*time.Second, func() bool { return !alive(pid) })
+	time.Sleep(500 * time.Millisecond)
+	if !alive(pid) {
+		t.Fatal("the factory signalled a process after a restart")
+	}
 	runs, _, _ := d.cfg.Store.ListRuns(context.Background(), storeFilter(0))
 	if len(runs) != 1 || runs[0].EndReason != api.EndCutOff {
 		t.Fatalf("runs %+v", runs)
 	}
-	if ents, _ := os.ReadDir(filepath.Join(dir, "data", "procs")); len(ents) != 0 {
-		t.Fatalf("records left: %v", ents)
+	if ents, _ := os.ReadDir(filepath.Join(dir, "data", "runs")); len(ents) != 1 {
+		t.Fatalf("the run directory must be kept: %v", ents)
 	}
-	if ents, _ := os.ReadDir(filepath.Join(dir, "data", "runs")); len(ents) != 0 {
-		t.Fatalf("run directories left: %v", ents)
+	recFile := d.procPath(runs[0].ID)
+	if !exists(recFile) {
+		t.Fatal("the record file must stay: it is the way out")
 	}
-	noSecrets(t, logs.all())
+	log := logs.all()
+	for _, want := range []string{runs[0].ID, strconv.Itoa(pid), recFile, SurvivorSentence} {
+		if !strings.Contains(log, want) {
+			t.Fatalf("the log must name %q: %s", want, log)
+		}
+	}
+	if !d.stillBlocked() {
+		t.Fatal("starts must wait while the survivor lives")
+	}
+	// The person ends the process. The test started it and ends it by pid.
+	syscall.Kill(-pid, syscall.SIGKILL)
+	waitFor(t, "the survivor to end", 10*time.Second, func() bool { return !alive(pid) })
+	if d.stillBlocked() {
+		t.Fatal("starts must go on when the process is gone")
+	}
 }
 
-// The same, with the keep-failed setting of the runner: the directory stays.
-func TestRecoverKeepsRunDirectoriesWhenTheRunnerKeepsFailedRuns(t *testing.T) {
+// The way out by deleting the record file.
+func TestRecoverSurvivorBlockEndsWhenTheRecordIsDeleted(t *testing.T) {
 	dir, pid := startChild(t)
-	t.Cleanup(func() {
-		filepath.WalkDir(dir, func(p string, e os.DirEntry, err error) error {
-			if err == nil && e.IsDir() {
-				os.Chmod(p, 0o700)
-			}
-			return nil
-		})
-	})
-	d, _ := recoveryDriver(t, dir, func(c *DriverConfig) { c.KeepFailed = true })
+	d, _ := recoveryDriver(t, dir, nil)
 	rec, err := d.Recover(context.Background())
-	if err != nil || len(rec.KilledGroups) != 1 || rec.RemovedRunDirs != 0 {
+	if err != nil || len(rec.Survivors) != 1 {
 		t.Fatalf("recover %+v %v", rec, err)
 	}
-	waitFor(t, "the agent to be gone", 10*time.Second, func() bool { return !alive(pid) })
-	if ents, _ := os.ReadDir(filepath.Join(dir, "data", "runs")); len(ents) != 1 {
-		t.Fatalf("the run directory must stay: %v", ents)
+	if !d.stillBlocked() {
+		t.Fatal("blocked")
+	}
+	if err := os.Remove(d.procPath(rec.Survivors[0])); err != nil {
+		t.Fatal(err)
+	}
+	if d.stillBlocked() {
+		t.Fatal("deleting the record is a way out")
+	}
+	if !alive(pid) {
+		t.Fatal("nothing may be signalled")
+	}
+}
+
+// When the agent is already gone, Recover removes the run directory and the
+// record, unless the runner keeps failed runs.
+func TestRecoverRemovesTheRunDirectoryOfAGoneAgent(t *testing.T) {
+	for _, keep := range []bool{false, true} {
+		dir, pid := startChild(t)
+		t.Cleanup(func() {
+			filepath.WalkDir(dir, func(p string, e os.DirEntry, err error) error {
+				if err == nil && e.IsDir() {
+					os.Chmod(p, 0o700)
+				}
+				return nil
+			})
+		})
+		syscall.Kill(-pid, syscall.SIGKILL)
+		waitFor(t, "the agent to end", 10*time.Second, func() bool { return !alive(pid) })
+		d, _ := recoveryDriver(t, dir, func(c *DriverConfig) { c.KeepFailed = keep })
+		rec, err := d.Recover(context.Background())
+		if err != nil || len(rec.Survivors) != 0 || len(rec.CutOff) != 1 {
+			t.Fatalf("keep=%v recover %+v %v", keep, rec, err)
+		}
+		ents, _ := os.ReadDir(filepath.Join(dir, "data", "runs"))
+		if keep && (rec.RemovedRunDirs != 0 || len(ents) != 1) || !keep && (rec.RemovedRunDirs != 1 || len(ents) != 0) {
+			t.Fatalf("keep=%v removed %d dirs left %v", keep, rec.RemovedRunDirs, ents)
+		}
+		if recs, _ := os.ReadDir(filepath.Join(dir, "data", "procs")); len(recs) != 0 {
+			t.Fatalf("records left: %v", recs)
+		}
 	}
 }
 
@@ -241,9 +299,10 @@ func TestRecoverLeavesABystanderAlone(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	w.runOf(w.ticket("alice"), "r_0000000000000000000000byst", api.PhaseWorking)
 	writeRecord(t, d, procRecord{Run: "r_0000000000000000000000byst", Pid: pid, Pgid: pid, Ident: real + "-other"})
 	rec, err := d.Recover(context.Background())
-	if err != nil || len(rec.Bystanders) != 1 || len(rec.KilledGroups) != 0 || len(rec.UnknownProcs) != 0 {
+	if err != nil || len(rec.Bystanders) != 1 || len(rec.Survivors) != 0 {
 		t.Fatalf("recover %+v %v", rec, err)
 	}
 	time.Sleep(300 * time.Millisecond)
@@ -264,9 +323,10 @@ func TestRecoverUnknownIdentityHoldsNewStarts(t *testing.T) {
 	pid := bystander(t)
 	d := w.driver("")
 	d.cfg.ProcIdentity = func(int) (string, error) { return "", context.DeadlineExceeded }
+	w.runOf(n, "r_0000000000000000000000unkn", api.PhaseWorking)
 	writeRecord(t, d, procRecord{Run: "r_0000000000000000000000unkn", Pid: pid, Pgid: pid, Ident: "whatever"})
 	rec, err := d.Recover(context.Background())
-	if err != nil || len(rec.UnknownProcs) != 1 || len(rec.KilledGroups) != 0 {
+	if err != nil || len(rec.Survivors) != 1 {
 		t.Fatalf("recover %+v %v", rec, err)
 	}
 	rep := w.cycle(d)
@@ -293,7 +353,7 @@ func TestRecoverUnknownIdentityHoldsNewStarts(t *testing.T) {
 
 func TestRecoverUnknownIdentityEndsWhenTheProcessIsGone(t *testing.T) {
 	w := newDriveWorld(t)
-	w.readyTicket()
+	n := w.readyTicket()
 	w.succeeds()
 	cmd := exec.Command("/bin/sleep", "300")
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
@@ -305,8 +365,9 @@ func TestRecoverUnknownIdentityEndsWhenTheProcessIsGone(t *testing.T) {
 	t.Cleanup(func() { syscall.Kill(-pid, syscall.SIGKILL) })
 	d := w.driver("")
 	d.cfg.ProcIdentity = func(int) (string, error) { return "", context.DeadlineExceeded }
+	w.runOf(n, "r_00000000000000000000000gone", api.PhaseWorking)
 	writeRecord(t, d, procRecord{Run: "r_00000000000000000000000gone", Pid: pid, Pgid: pid, Ident: "x"})
-	if rec, _ := d.Recover(context.Background()); len(rec.UnknownProcs) != 1 {
+	if rec, _ := d.Recover(context.Background()); len(rec.Survivors) != 1 {
 		t.Fatalf("recover %+v", rec)
 	}
 	if rep := w.cycle(d); rep.Started == nil || rep.Started.Outcome != OutcomeHeld {
@@ -327,7 +388,7 @@ func TestRecoverIgnoresRecordsThatCouldReachOthers(t *testing.T) {
 	writeRecord(t, d, procRecord{Run: "r_0000000000000000000000one1", Pid: 1, Pgid: 1, Ident: "x"})
 	writeRecord(t, d, procRecord{Run: "r_0000000000000000000000grp1", Pid: pid, Pgid: os.Getpid(), Ident: "x"})
 	rec, err := d.Recover(context.Background())
-	if err != nil || len(rec.KilledGroups) != 0 || len(rec.UnknownProcs) != 0 {
+	if err != nil || len(rec.Survivors) != 0 {
 		t.Fatalf("recover %+v %v", rec, err)
 	}
 	if !alive(pid) || !alive(os.Getpid()) {

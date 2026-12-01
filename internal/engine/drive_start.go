@@ -76,14 +76,6 @@ func (d *Driver) startWork(ctx context.Context, c *cycleState, a orchestrator.St
 		return
 	}
 
-	// The same cancel, three times in a row for the same facts: stop claiming.
-	if d.cancelLoop(a) {
-		c.failure("start_cancel_loop", a.Ticket)
-		rep.Outcome = OutcomeHeld
-		d.carryOutHold(ctx, c, orchestrator.Hold{Ticket: a.Ticket, Reason: api.HeldReadFailed})
-		return
-	}
-
 	// a. The row.
 	run, err := d.openRow(ctx, c, a, task)
 	if err != nil {
@@ -235,17 +227,28 @@ func (d *Driver) noteCancel(a orchestrator.StartWork, reason string) {
 	}
 }
 
-// cancelLoop is true while the ticket waits after repeated cancels. Each call
-// uses one cycle of the wait.
-func (d *Driver) cancelLoop(a orchestrator.StartWork) bool {
+// takeWaiting takes the tickets that wait out repeated cancels out of the
+// snapshot, so that they get no start and no new hold, and uses one cycle of
+// each wait. An existing held row stays as it is. A ticket that waits does not
+// stop the others.
+func (d *Driver) takeWaiting(s *orchestrator.Snapshot) []WaitingTicket {
+	if !s.Tickets.Good() {
+		return nil
+	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	e, ok := d.cancels[a.Ticket]
-	if !ok || e.skip <= 0 {
-		return false
+	var waiting []WaitingTicket
+	kept := make([]orchestrator.Ticket, 0, len(s.Tickets.V))
+	for _, t := range s.Tickets.V {
+		if e, ok := d.cancels[t.Number]; ok && e.skip > 0 {
+			e.skip--
+			waiting = append(waiting, WaitingTicket{Ticket: t.Number, CyclesLeft: e.skip})
+			continue
+		}
+		kept = append(kept, t)
 	}
-	e.skip--
-	return true
+	s.Tickets.V = kept
+	return waiting
 }
 
 // clearCancels forgets the cancels of a ticket.

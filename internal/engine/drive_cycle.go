@@ -77,7 +77,9 @@ func (d *Driver) cycle(ctx context.Context) (CycleReport, error) {
 	}
 	g := Gather(ctx, d.src, Input{Start: d.takeFirstCycle(), Live: orchestrator.Ok(d.liveSet())})
 	d.noteHost(g.Snapshot.Host)
+	waiting := d.takeWaiting(&g.Snapshot)
 	res := orchestrator.Plan(g.Snapshot)
+	rep.Waiting = waiting
 	rep.Global, rep.Held, rep.Refused = res.Global, res.Held, res.Refused
 
 	c := &cycleState{g: g, rep: &rep, cfg: g.Config, idsUsed: map[string]bool{}, versions: map[string]versionRead{}}

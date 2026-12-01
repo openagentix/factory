@@ -221,63 +221,81 @@ func (f *forgery) record(t *testing.T, pid int) {
 	writeRecord(t, f.d, procRecord{Run: f.run, Pid: pid, Pgid: pid, Ident: ident, Name: f.name})
 }
 
-// Nothing is signalled unless every fact is proved: the run is one the store
-// held as working, the leader's working directory is the workspace of that run
-// under the factory's own runs folder, and its program is the harness program.
-func TestRecoverNeverSignalsWhatItCannotProve(t *testing.T) {
+// A forged record never leads to a signal. The process stays alive, and starts
+// wait while it lives and its identity matches, whatever else the record says.
+func TestRecoverNeverSignalsAForgedRecordsProcess(t *testing.T) {
 	cases := []struct {
-		name  string
-		phase api.Phase
-		proc  func(t *testing.T, f *forgery) int
+		name string
+		proc func(t *testing.T, f *forgery) int
 	}{
-		{"the right identity, the wrong directory and program", api.PhaseWorking, func(t *testing.T, f *forgery) int {
+		{"a bystander, with the right identity", func(t *testing.T, f *forgery) int {
 			return start(t, "", "/bin/sleep", "300")
 		}},
-		{"the right directory, another program", api.PhaseWorking, func(t *testing.T, f *forgery) int {
+		{"a bystander in the directory of the run", func(t *testing.T, f *forgery) int {
 			return start(t, f.ws, "/bin/sleep", "300")
 		}},
-		{"the right program, another directory", api.PhaseWorking, func(t *testing.T, f *forgery) int {
+		{"the harness program in another directory", func(t *testing.T, f *forgery) int {
 			return start(t, t.TempDir(), f.prog)
 		}},
-		{"the right program and directory, a run that is not working", api.PhaseFailed, func(t *testing.T, f *forgery) int {
-			return start(t, f.ws, f.prog)
+		{"a workspace that is a link to the bystander's own directory", func(t *testing.T, f *forgery) int {
+			home := t.TempDir() // where the owner's own session works
+			if err := os.RemoveAll(f.ws); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink(home, f.ws); err != nil {
+				t.Fatal(err)
+			}
+			return start(t, home, "/bin/sleep", "300")
 		}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			f := newForgery(t, tc.phase)
+			f := newForgery(t, api.PhaseWorking)
 			pid := tc.proc(t, f)
 			f.record(t, pid)
 			rep, err := f.d.Recover(context.Background())
-			if err != nil || len(rep.KilledGroups) != 0 || len(rep.UnknownProcs) != 1 {
+			if err != nil || len(rep.Survivors) != 1 {
 				t.Fatalf("recover %+v %v", rep, err)
 			}
 			time.Sleep(300 * time.Millisecond)
 			if !alive(pid) {
-				t.Fatal("a process that was not proved to be the agent was signalled")
+				t.Fatal("a process was signalled after a restart")
 			}
 			cr := f.w.cycle(f.d)
 			if cr.Started == nil || cr.Started.Outcome != OutcomeHeld || len(f.w.fake.Started()) != 0 {
 				t.Fatalf("starts must wait: %+v", cr.Started)
 			}
+			held := heldRows(f.w.runsOf(f.ticket))
+			if len(held) != 1 || held[0].HeldReason != api.HeldMachineBusy {
+				t.Fatalf("held %+v", held)
+			}
+			// The way out: delete the record.
+			if err := os.Remove(f.d.procPath(f.run)); err != nil {
+				t.Fatal(err)
+			}
+			if cr = f.w.cycle(f.d); cr.Started == nil || cr.Started.Outcome != OutcomeVerifying {
+				t.Fatalf("after the record was deleted: %+v", cr.Started)
+			}
 		})
 	}
 }
 
-// The real shape of an agent: the harness program (a script here, run by its
-// shell) in the workspace of its run, started by the factory's own runner. The
-// pair (the interpreter, the script as its first argument) is proved.
-func TestRecoverEndsAnAgentItCanProve(t *testing.T) {
-	f := newForgery(t, api.PhaseWorking)
-	pid := start(t, f.ws, f.prog)
-	// Give the shell a moment to run the script, so its program is the shell.
-	time.Sleep(300 * time.Millisecond)
+// A record for a run that was not working is ignored and removed. Nothing is
+// held, and nothing is signalled.
+func TestRecoverIgnoresARecordOfARunThatWasNotWorking(t *testing.T) {
+	f := newForgery(t, api.PhaseFailed)
+	pid := start(t, f.ws, "/bin/sleep", "300")
 	f.record(t, pid)
 	rep, err := f.d.Recover(context.Background())
-	if err != nil || len(rep.KilledGroups) != 1 {
+	if err != nil || len(rep.Survivors) != 0 {
 		t.Fatalf("recover %+v %v", rep, err)
 	}
-	waitFor(t, "the group to end", 10*time.Second, func() bool { return !alive(pid) })
+	if !alive(pid) || exists(f.d.procPath(f.run)) {
+		t.Fatalf("alive %v, record present %v", alive(pid), exists(f.d.procPath(f.run)))
+	}
+	if cr := f.w.cycle(f.d); cr.Started == nil || cr.Started.Outcome != OutcomeVerifying {
+		t.Fatalf("nothing is held: %+v", cr.Started)
+	}
 }
 
 // The records of this very process and of its parent never lead to a signal.
@@ -289,7 +307,7 @@ func TestRecoverNeverSignalsItsOwnProcessOrItsParent(t *testing.T) {
 		writeRecord(t, f.d, procRecord{Run: run, Pid: pid, Pgid: pid, Ident: ident, Name: runName(8)})
 	}
 	rep, err := f.d.Recover(context.Background())
-	if err != nil || len(rep.KilledGroups) != 0 || len(rep.UnknownProcs) != 0 {
+	if err != nil || len(rep.Survivors) != 0 {
 		t.Fatalf("recover %+v %v", rep, err)
 	}
 }
@@ -427,3 +445,31 @@ func TestDriveBackoffWhateverTheReasonOrTheBase(t *testing.T) {
 
 var _ = githost.LabelReady
 var _ = strings.TrimSpace
+
+// A ticket that waits after repeated cancels is taken out of the cycle, so a
+// healthy ticket behind it starts. The cycle names the waiting ticket and the
+// cycles it has left.
+func TestDriveWaitingTicketDoesNotBlockOthers(t *testing.T) {
+	w := newDriveWorld(t)
+	a := w.readyTicket()
+	b := w.readyTicket()
+	w.succeeds()
+	d := w.driver("")
+	w.recover(d)
+	d.mu.Lock()
+	d.cancels[a] = &cancelRecord{n: 3, skip: 5}
+	d.mu.Unlock()
+	rep := w.cycle(d)
+	if rep.Started == nil || rep.Started.Ticket != b || rep.Started.Outcome != OutcomeVerifying {
+		t.Fatalf("report %+v held %+v", rep.Started, rep.Held)
+	}
+	if len(rep.Waiting) != 1 || rep.Waiting[0].Ticket != a || rep.Waiting[0].CyclesLeft != 4 {
+		t.Fatalf("waiting %+v", rep.Waiting)
+	}
+	if len(w.runsOf(a)) != 0 {
+		t.Fatalf("a waiting ticket gets no new row: %+v", w.runsOf(a))
+	}
+	if c, r := w.claims(a); c != 0 || r != 0 {
+		t.Fatalf("claims %d %d", c, r)
+	}
+}

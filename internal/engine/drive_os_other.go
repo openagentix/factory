@@ -2,10 +2,7 @@
 
 package engine
 
-import (
-	"errors"
-	"io/fs"
-)
+import "io/fs"
 
 func ownedByUser(fi fs.FileInfo) bool { return false }
 func ownGroup() int                   { return 0 }

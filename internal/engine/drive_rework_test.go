@@ -3,7 +3,6 @@ package engine
 import (
 	"context"
 	"errors"
-	"strings"
 	"testing"
 
 	"github.com/openagentix/factory/internal/api"
@@ -165,23 +164,12 @@ func TestDriveRepeatedCancelsStopClaiming(t *testing.T) {
 	}
 	for i := 0; i < 8; i++ {
 		rep := w.cycle(d)
-		if rep.Started == nil || rep.Started.Outcome != OutcomeHeld {
-			t.Fatalf("waiting cycle %d: %+v", i, rep.Started)
-		}
-		found := false
-		for _, f := range rep.Failures {
-			found = found || strings.HasPrefix(f, "start_cancel_loop")
-		}
-		if !found {
-			t.Fatalf("the wait is reported each time: %v", rep.Failures)
+		if rep.Started != nil || len(rep.Waiting) != 1 || rep.Waiting[0].Ticket != n || rep.Waiting[0].CyclesLeft != 7-i {
+			t.Fatalf("waiting cycle %d: %+v waiting %+v", i, rep.Started, rep.Waiting)
 		}
 	}
 	if c, r := w.claims(n); c != c0 || r != r0 {
 		t.Fatalf("a waiting ticket must not post: %d %d", c, r)
-	}
-	held := heldRows(w.runsOf(n))
-	if len(held) != 1 || held[0].HeldReason != api.HeldReadFailed {
-		t.Fatalf("held %+v", held)
 	}
 	// The wait is over: it is tried, and cancelled again, and waits longer.
 	rep := w.cycle(d)

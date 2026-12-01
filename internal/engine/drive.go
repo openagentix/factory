@@ -183,12 +183,24 @@ type CycleReport struct {
 	Released []string
 	// Reset lists the tickets whose cut-off and claim-lost counts were reset.
 	Reset []int
+	// Waiting lists the tickets that wait out repeated cancels. They are left
+	// out of the cycle: no start and no new hold.
+	Waiting []WaitingTicket
 	// NotCarriedOut lists actions this build only reports: resume_run,
 	// mark_needs_human and put_back_needs_human, each with its target.
 	NotCarriedOut []string
 	// Failures lists steps that failed, as fixed codes with a run or ticket.
 	Failures []string
 }
+
+// WaitingTicket is a ticket that waits after repeated cancels.
+type WaitingTicket struct {
+	Ticket     int
+	CyclesLeft int
+}
+
+// SurvivorSentence ends the log line about an agent that may still run.
+const SurvivorSentence = "A person may end that process or delete the record file."
 
 // StartReport says how one start ended.
 type StartReport struct {
@@ -223,16 +235,14 @@ type RecoverReport struct {
 	// Deferred counts claims that could not be released now. The cycle
 	// retries them.
 	Deferred int
-	// KilledGroups lists the runs whose agent group was ended.
-	KilledGroups []string
 	// Bystanders lists runs whose recorded process id now names another
 	// process. It was left alone.
 	Bystanders []string
-	// UnknownProcs lists runs whose agent may still run and whose identity
+	// Survivors lists runs whose agent may still run and whose identity
 	// could not be proved. Nothing was signalled. New starts are held with
 	// machine_busy until the process is gone or the person removes the
 	// record file procs/<run>.json in the data directory.
-	UnknownProcs []string
+	Survivors []string
 	// RemovedRunDirs counts the run directories of ended runs that were removed.
 	RemovedRunDirs int
 	// OrphanReadFailed counts rows with no claim id whose ticket comments

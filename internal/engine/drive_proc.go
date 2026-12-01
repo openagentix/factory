@@ -10,7 +10,6 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
-	"time"
 
 	"github.com/openagentix/factory/internal/api"
 	"github.com/openagentix/factory/internal/runner"
@@ -188,204 +187,48 @@ func (d *Driver) readProcs() []procRecord {
 	return out
 }
 
-// wait polls until the process is gone, up to the limit.
-func waitGone(ctx context.Context, pid int, limit time.Duration) bool {
-	deadline := time.Now().Add(limit)
-	for runner.ProcessAlive(pid) {
-		if time.Now().After(deadline) {
-			return false
-		}
-		select {
-		case <-ctx.Done():
-			return !runner.ProcessAlive(pid)
-		case <-time.After(50 * time.Millisecond):
-		}
-	}
-	return true
-}
-
 // ownProcess is true for the process of the factory, its parent, and any
-// process of the factory's own process group. A record never leads to a signal
-// for these.
+// process of the factory's own process group, and for a record that cannot
+// name a leader.
 func ownProcess(rec procRecord) bool {
-	return rec.Pid == os.Getpid() || rec.Pid == os.Getppid() || rec.Pgid == ownGroup() || rec.Pid <= 1
+	return rec.Pid == os.Getpid() || rec.Pid == os.Getppid() || rec.Pgid == ownGroup() || rec.Pid <= 1 || rec.Pgid != rec.Pid
 }
 
-// reapProcesses ends the agents that an earlier process of the factory left
-// running. A record can be written by any process of the same user, so it
-// is a hint, never proof. A group is signalled only when ALL of these hold:
+// reapProcesses looks at the records of an earlier process of the factory. It
+// NEVER signals a process. The machine also runs the owner's other work, and a
+// record can be written by any process of the same user, so nothing in a record
+// can prove that a process is the agent. For each record:
 //
-//	(a) the run of the record is one the store held as working when Recover began;
-//	(b) the group id equals the process id, which is above 1, and neither is the
-//	    factory's own process, its parent, or its process group;
-//	(c) the identity fact matches (the start time as the system reports it);
-//	(d) the working directory of the leader, read from the system, is the
-//	    workspace of THAT run in the factory's own runs folder. The folder is found
-//	    by the run id in the run's own in/trigger.json, never from the record;
-//	(e) the program of the leader, read from the system, is the harness program of
-//	    that run's task from the settings, or the exact pair (the interpreter named
-//	    in the script's first line, the script as the first argument).
-//
-// A process that is alive and fails (c) is another process with a reused id:
-// it is left alone and the stale record is removed. One that is alive and
-// passes (c) but fails (a), (d) or (e), or whose identity cannot be read, is
-// not signalled. It holds new starts (machine_busy) while it lives. The way
-// out is to end the process or to delete its record file.
+//   - a record of the factory's own process, its parent or its group, a
+//     malformed record, or a record of a run that was not working when Recover
+//     began: ignored. The first two kinds are removed here. A run that was not
+//     working is handled by cleanRunDirs.
+//   - the pid is gone, or its identity fact differs (the id was reused): the
+//     record is left for cleanRunDirs, which removes it, and the run directory
+//     with it. Nothing is held.
+//   - the pid is alive and its identity fact matches or cannot be read: the run
+//     is cut off as usual, its run directory is kept, and new starts wait
+//     (machine_busy) while the pid lives. The log names the run, the pid and the
+//     record file. The way out is to end the process or delete the record file.
 func (d *Driver) reapProcesses(ctx context.Context, working map[string]*api.Run, rep *RecoverReport) {
 	for _, rec := range d.readProcs() {
-		if rec.Pgid != rec.Pid || ownProcess(rec) || !runner.ProcessAlive(rec.Pid) {
+		if ownProcess(rec) {
+			d.removeProc(rec.Run)
 			continue
 		}
-		block := func(why string) {
-			d.setBlocked(rec)
-			rep.UnknownProcs = append(rep.UnknownProcs, rec.Run)
-			d.logf("a process (%d) may be the agent of run %s. It is not proved, so it is not signalled (%s). New starts wait. End it, or remove %s", rec.Pid, rec.Run, why, d.procPath(rec.Run))
+		if _, ok := working[rec.Run]; !ok || !runner.ProcessAlive(rec.Pid) {
+			continue
 		}
 		ident, err := d.identityOf(rec.Pid)
-		switch {
-		case err != nil || rec.Ident == "":
-			block("identity unknown")
-			continue
-		case ident != rec.Ident:
-			d.removeProc(rec.Run)
+		if err == nil && rec.Ident != "" && ident != rec.Ident {
 			rep.Bystanders = append(rep.Bystanders, rec.Run)
 			d.logf("process %d of run %s is not the agent any more. It was left alone", rec.Pid, rec.Run)
 			continue
 		}
-		if why := d.proveAgent(rec, working); why != "" {
-			block(why)
-			continue
-		}
-		_ = runner.SignalGroup(rec.Pgid, false)
-		if !waitGone(ctx, rec.Pid, 3*time.Second) {
-			if again, err := d.identityOf(rec.Pid); err != nil || again != rec.Ident || d.proveAgent(rec, working) != "" {
-				block("changed during the stop")
-				continue
-			}
-			_ = runner.SignalGroup(rec.Pgid, true)
-			if !waitGone(ctx, rec.Pid, 5*time.Second) {
-				block("did not end")
-				continue
-			}
-		}
-		rep.KilledGroups = append(rep.KilledGroups, rec.Run)
-		d.logf("the agent of run %s was ended (process group %d)", rec.Run, rec.Pgid)
+		d.setBlocked(rec)
+		rep.Survivors = append(rep.Survivors, rec.Run)
+		d.logf("run %s may still have an agent running: process %d, record file %s. It is not signalled. New starts wait while it lives. %s", rec.Run, rec.Pid, d.procPath(rec.Run), SurvivorSentence)
 	}
-}
-
-// proveAgent checks (a), (b), (d) and (e). It returns "" when all hold, or a
-// short reason.
-func (d *Driver) proveAgent(rec procRecord, working map[string]*api.Run) string {
-	run, ok := working[rec.Run]
-	if !ok {
-		return "run not working"
-	}
-	if g, err := groupOf(rec.Pid); err != nil || g != rec.Pid || g == ownGroup() {
-		return "not the leader of its own group"
-	}
-	if run.Input.Task == nil || run.Input.Task.Spec.Worker.Harness == "" {
-		return "harness of the run unknown"
-	}
-	prog := d.cfg.Programs[run.Input.Task.Spec.Worker.Harness]
-	if prog == "" || !filepath.IsAbs(prog) {
-		return "harness program unknown"
-	}
-	ws, ok := d.workspaceOf(rec.Run)
-	if !ok {
-		return "workspace of the run not found"
-	}
-	cwd, err := processCwd(rec.Pid)
-	if err != nil {
-		return "working directory unreadable"
-	}
-	if !samePath(cwd, ws) {
-		return "working directory differs"
-	}
-	exe, args, err := processProgram(rec.Pid)
-	if err != nil {
-		return "program unreadable"
-	}
-	if !programIs(prog, exe, args) {
-		return "program differs"
-	}
-	return ""
-}
-
-func samePath(a, b string) bool {
-	ra, err1 := filepath.EvalSymlinks(a)
-	rb, err2 := filepath.EvalSymlinks(b)
-	return err1 == nil && err2 == nil && ra == rb
-}
-
-// programIs is true when the running program is the harness program, or the
-// exact pair the harness script makes: the interpreter of its first line, run
-// with the script as its first argument (after the interpreter's one optional
-// argument). A first line with env cannot be proved, because the system shows
-// the program that env started and not the script. It is refused.
-func programIs(prog, exe string, args []string) bool {
-	if samePath(prog, exe) {
-		return true
-	}
-	f, err := os.Open(prog)
-	if err != nil {
-		return false
-	}
-	defer f.Close()
-	head := make([]byte, 256)
-	n, _ := f.Read(head)
-	line, ok := strings.CutPrefix(strings.SplitN(string(head[:n]), "\n", 2)[0], "#!")
-	if !ok {
-		return false
-	}
-	fields := strings.Fields(line)
-	if len(fields) == 0 || len(fields) > 2 || filepath.Base(fields[0]) == "env" || !samePath(fields[0], exe) {
-		return false
-	}
-	want := fields[1:]
-	want = append(want, prog)
-	if len(args) < len(want)+1 {
-		return false
-	}
-	for i, w := range want {
-		if args[i+1] != w {
-			return false
-		}
-	}
-	return true
-}
-
-// workspaceOf finds the workspace of a run in the factory's own runs folder:
-// the one directory there whose in/trigger.json names the run. It is read
-// through a root, so no link leads out of the folder.
-func (d *Driver) workspaceOf(run string) (string, bool) {
-	runsPath := filepath.Join(d.cfg.DataDir, "runs")
-	root, err := openOwnDir(runsPath, false)
-	if err != nil {
-		return "", false
-	}
-	defer root.Close()
-	dir, err := root.Open(".")
-	if err != nil {
-		return "", false
-	}
-	ents, _ := dir.ReadDir(-1)
-	dir.Close()
-	found := ""
-	for _, e := range ents {
-		if !validRunName(e.Name()) || !e.IsDir() {
-			continue
-		}
-		if runOfDir(root, e.Name()) == run {
-			if found != "" {
-				return "", false
-			}
-			found = e.Name()
-		}
-	}
-	if found == "" {
-		return "", false
-	}
-	return filepath.Join(runsPath, found, "workspace"), true
 }
 
 // runOfDir reads the run id from the in/trigger.json of a run directory.

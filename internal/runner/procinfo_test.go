@@ -44,11 +44,8 @@ func TestOnProcessErrorEndsTheAgentAndFailsTheStart(t *testing.T) {
 	}
 }
 
-func TestProcessAliveAndSignalGroupRefuseWhatIsNotAgroup(t *testing.T) {
+func TestProcessAliveRefusesWhatIsNotAProcess(t *testing.T) {
 	if ProcessAlive(0) || ProcessAlive(1) || !ProcessAlive(os.Getpid()) {
 		t.Fatal("alive")
-	}
-	if SignalGroup(1, true) == nil || SignalGroup(0, true) == nil || SignalGroup(-5, false) == nil {
-		t.Fatal("SignalGroup must refuse a group id of 1 or less")
 	}
 }

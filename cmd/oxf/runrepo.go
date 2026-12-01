@@ -283,7 +283,14 @@ func (p *printer) cycle(ctx context.Context, rep engine.CycleReport) {
 			p.say("Run %s on ticket #%d did not go on: %s.", st.Run, st.Ticket, st.Outcome)
 		}
 	}
+	finished := map[string]bool{}
+	for _, f := range rep.Finished {
+		finished[f.Run] = true
+	}
 	for _, e := range rep.Ended {
+		if finished[e.Run] {
+			continue
+		}
 		p.say("Run %s ended: %s %s.", e.Run, e.Phase, e.Reason)
 	}
 	for _, f := range rep.Finished {

@@ -107,15 +107,15 @@ func (c *stepClock) now() time.Time {
 // cw is a whole world for the commands: settings on disk under a temporary
 // home, a fake host, a source repository with .factory files, a token source.
 type cw struct {
-	t       *testing.T
-	host    *githost.Fake
-	fetcher *fakeFetcher
-	data    string
-	tok     *fakeTokens
-	env     realEnv
-	srcDir  string
-	scripts string
-	once    sync.Once
+	t        *testing.T
+	host     *githost.Fake
+	fetcher  *fakeFetcher
+	data     string
+	tok      *fakeTokens
+	env      realEnv
+	srcDir   string
+	scripts  string
+	stubBody string
 }
 
 type cwOpts struct {
@@ -221,19 +221,21 @@ func newCW(t *testing.T, o cwOpts) *cw {
 		w.env.Harnesses, w.env.Demo = set, true
 		w.env.Programs = map[string]string{"stub": oxfBinary}
 		w.env.StubScript = w.stubScript
-		w.env.Environ = append(os.Environ(), "OXF_ALLOW_STUB=1")
 	}
 	return w
 }
 
-var stubBody = `{"files":[{"path":"hello.txt","content":"hello\n"}]}`
+const goodStub = `{"files":[{"path":"hello.txt","content":"hello\n"}]}`
 
 func (w *cw) stubScript(runID string) (string, error) {
 	if err := os.MkdirAll(w.scripts, 0o700); err != nil {
 		return "", err
 	}
 	p := filepath.Join(w.scripts, runID+".json")
-	body := stubBody
+	body := goodStub
+	if w.stubBody != "" {
+		body = w.stubBody
+	}
 	return p, os.WriteFile(p, []byte(body), 0o600)
 }
 

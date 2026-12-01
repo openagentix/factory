@@ -88,6 +88,7 @@ func (d *Driver) cycle(ctx context.Context) (CycleReport, error) {
 	rep.Global, rep.Held, rep.Refused = res.Global, res.Held, res.Refused
 
 	c := &cycleState{g: g, rep: &rep, cfg: g.Config, idsUsed: map[string]bool{}, versions: map[string]versionRead{}}
+	rep.Config = g.Config
 	if g.Trust.Good() {
 		c.trust = g.Trust.V
 	}
@@ -167,7 +168,9 @@ func (d *Driver) cycle(ctx context.Context) (CycleReport, error) {
 	d.endHeldWithoutLabel(ctx, c)
 	d.endQueuedNotReady(ctx, c)
 	// 7. One start.
-	if start != nil && !d.stopped.Load() && ctx.Err() == nil {
+	if start != nil && !d.stopped.Load() && ctx.Err() == nil && !d.gateAllows(ctx, c, start) {
+		// The start gate held it. Nothing is written for the ticket.
+	} else if start != nil && !d.stopped.Load() && ctx.Err() == nil {
 		if d.stillBlocked() {
 			// An agent of an earlier process may still run and is not proved to
 			// be ours. Nothing starts beside it.
@@ -185,6 +188,29 @@ func (d *Driver) cycle(ctx context.Context) (CycleReport, error) {
 		return rep, err
 	}
 	return rep, nil
+}
+
+// gateAllows asks the start gate. It is the last thing before the start, so
+// no read of the driver lies between the answer and the start. A start on a
+// commit other than the one of the configuration is refused, so the gate
+// always speaks for the commit the run is built on.
+func (d *Driver) gateAllows(ctx context.Context, c *cycleState, start *orchestrator.StartWork) bool {
+	if d.cfg.StartGate == nil {
+		return true
+	}
+	if c.cfg == nil || c.cfg.Commit() != start.Base {
+		c.rep.GateRefused = "config_commit"
+		return false
+	}
+	ok, code := d.cfg.StartGate(ctx, c.cfg)
+	if !ok {
+		if !codeRE.MatchString(code) {
+			code = "gate"
+		}
+		c.rep.GateRefused = code
+		return false
+	}
+	return true
 }
 
 // takeFirstCycle is true once after a successful Recover.

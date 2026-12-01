@@ -39,7 +39,7 @@ func (d *Driver) identityOf(pid int) (string, error) {
 	if d.cfg.ProcIdentity != nil {
 		return d.cfg.ProcIdentity(pid)
 	}
-	return runner.ProcessIdentity(pid)
+	return processIdentity(pid)
 }
 
 // writeProc records the process of a run. An identity that cannot be read is

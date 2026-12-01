@@ -237,7 +237,7 @@ func TestRecoverLeavesABystanderAlone(t *testing.T) {
 	w := newDriveWorld(t)
 	d := w.driver("")
 	pid := bystander(t)
-	real, err := runner.ProcessIdentity(pid)
+	real, err := processIdentity(pid)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -260,7 +260,7 @@ func TestRecoverEndsAMatchingGroup(t *testing.T) {
 	w := newDriveWorld(t)
 	d := w.driver("")
 	pid := bystander(t)
-	ident, err := runner.ProcessIdentity(pid)
+	ident, err := processIdentity(pid)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -385,5 +385,26 @@ func TestDriveRecordsTheAgentProcessWhileItRuns(t *testing.T) {
 	}
 	if ents, _ := os.ReadDir(filepath.Join(w.data, "procs")); len(ents) != 0 {
 		t.Fatalf("records left: %v", ents)
+	}
+}
+
+func TestProcessIdentityNamesOneProcess(t *testing.T) {
+	a, err := processIdentity(os.Getpid())
+	if err != nil || a == "" {
+		t.Fatalf("self: %q %v", a, err)
+	}
+	if b, _ := processIdentity(os.Getpid()); a != b {
+		t.Fatalf("not stable: %q %q", a, b)
+	}
+	pid := bystander(t)
+	c, err := processIdentity(pid)
+	if err != nil || c == "" || c == a {
+		t.Fatalf("child: %q %v (self %q)", c, err, a)
+	}
+	if _, err := processIdentity(0); err == nil {
+		t.Fatal("pid 0")
+	}
+	if _, err := processIdentity(1); err == nil {
+		t.Fatal("pid 1")
 	}
 }

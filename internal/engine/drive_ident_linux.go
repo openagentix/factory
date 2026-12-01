@@ -1,6 +1,6 @@
 //go:build linux
 
-package runner
+package engine
 
 import (
 	"errors"
@@ -9,13 +9,13 @@ import (
 	"strings"
 )
 
-// ProcessIdentity is a fact that, with the process id, names one process for
+// processIdentity is a fact that, with the process id, names one process for
 // its whole life: on Linux the boot id and the start time of the process in
 // clock ticks since boot, from /proc/<pid>/stat (field 22). A process id that
 // the system reuses later gets another start time.
-func ProcessIdentity(pid int) (string, error) {
+func processIdentity(pid int) (string, error) {
 	if pid <= 1 {
-		return "", errors.New("runner: not a process id")
+		return "", errors.New("engine: not a process id")
 	}
 	b, err := os.ReadFile("/proc/" + strconv.Itoa(pid) + "/stat")
 	if err != nil {
@@ -26,12 +26,12 @@ func ProcessIdentity(pid int) (string, error) {
 	// fields that follow it start after the last closing bracket.
 	i := strings.LastIndexByte(s, ')')
 	if i < 0 {
-		return "", errors.New("runner: unreadable process status")
+		return "", errors.New("engine: unreadable process status")
 	}
 	f := strings.Fields(s[i+1:])
 	// f[0] is field 3 (the state), so field 22 is f[19].
 	if len(f) < 20 {
-		return "", errors.New("runner: unreadable process status")
+		return "", errors.New("engine: unreadable process status")
 	}
 	boot, err := os.ReadFile("/proc/sys/kernel/random/boot_id")
 	if err != nil {

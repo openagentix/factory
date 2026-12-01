@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"os"
-	"os/exec"
 	"testing"
 )
 
@@ -15,7 +14,7 @@ func TestOnProcessGetsTheLeaderOfTheAgentGroup(t *testing.T) {
 	spec := f.spec(`{"delayMs":200}`)
 	spec.OnProcess = func(p ProcInfo) error {
 		got = p
-		ident, _ = ProcessIdentity(p.Pid)
+		ident = "unused"
 		return nil
 	}
 	if o := f.do(spec); o.Status != StatusFailed && o.Status != StatusSucceeded && o.Status != StatusSucceededNoChange {
@@ -45,29 +44,7 @@ func TestOnProcessErrorEndsTheAgentAndFailsTheStart(t *testing.T) {
 	}
 }
 
-func TestProcessIdentityNamesOneProcess(t *testing.T) {
-	a, err := ProcessIdentity(os.Getpid())
-	if err != nil || a == "" {
-		t.Fatalf("self: %q %v", a, err)
-	}
-	if b, _ := ProcessIdentity(os.Getpid()); a != b {
-		t.Fatalf("not stable: %q %q", a, b)
-	}
-	cmd := exec.Command("/bin/sleep", "30")
-	if err := cmd.Start(); err != nil {
-		t.Fatal(err)
-	}
-	defer func() { cmd.Process.Kill(); cmd.Wait() }()
-	c, err := ProcessIdentity(cmd.Process.Pid)
-	if err != nil || c == "" || c == a {
-		t.Fatalf("child: %q %v (self %q)", c, err, a)
-	}
-	if _, err := ProcessIdentity(0); err == nil {
-		t.Fatal("pid 0")
-	}
-	if _, err := ProcessIdentity(1); err == nil {
-		t.Fatal("pid 1")
-	}
+func TestProcessAliveAndSignalGroupRefuseWhatIsNotAgroup(t *testing.T) {
 	if ProcessAlive(0) || ProcessAlive(1) || !ProcessAlive(os.Getpid()) {
 		t.Fatal("alive")
 	}

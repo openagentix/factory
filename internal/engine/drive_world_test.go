@@ -51,7 +51,7 @@ type driveWorld struct {
 	// stage leave it false.
 	finish bool
 	// store replaces the store the driver gets.
-	store store.Store
+	store     store.Store
 	startGate func(context.Context, *config.Config) (bool, string)
 }
 

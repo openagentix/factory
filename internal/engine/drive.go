@@ -32,6 +32,7 @@ type DriveHost interface {
 	PushBranch(ctx context.Context, dir, commit, branch string) error
 	OpenPullRequest(ctx context.Context, spec githost.PRSpec) (githost.PullRequest, error)
 	GetPullRequest(ctx context.Context, number int) (githost.PullRequest, error)
+	ListOwnPullRequestsOfBranch(ctx context.Context, branch string) ([]githost.PullRequest, error)
 	Visibility(ctx context.Context) (githost.Visibility, error)
 }
 

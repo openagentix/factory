@@ -464,20 +464,19 @@ func (d *Driver) stepPush(ctx context.Context, c *cycleState, p *publication) (s
 func (d *Driver) stepPullRequest(ctx context.Context, c *cycleState, p *publication) (string, string, bool) {
 	run := p.run
 	branch := runBranch(run.ID)
-	// A pull request of this branch in any state: one that was closed or
-	// merged is never opened again, and its run ends. An open one that is the
-	// factory's own draft is taken by OpenPullRequest, as before.
-	for _, state := range []githost.PRState{githost.PROpen, githost.PRClosed, githost.PRMerged} {
-		prs, err := d.cfg.Host.ListAgentPullRequests(ctx, state)
-		if err != nil {
-			c.failure("publish_pr_list", run.ID)
-			return "", "", false
-		}
-		for _, pr := range prs {
-			if pr.Head == branch && state != githost.PROpen {
-				c.failure("publish_pr_closed_before", run.ID)
-				return "", "pull_request_closed", true
-			}
+	// The pull requests of this branch only, in any state: one that was closed
+	// or merged is never opened again, and its run ends. An open one that is the
+	// factory's own draft is taken by OpenPullRequest, as before. A read that
+	// is cut or fails stops the step.
+	own, err := d.cfg.Host.ListOwnPullRequestsOfBranch(ctx, branch)
+	if err != nil {
+		c.failure("publish_pr_list", run.ID)
+		return "", "", false
+	}
+	for _, pr := range own {
+		if pr.Head == branch && pr.State != githost.PROpen {
+			c.failure("publish_pr_closed_before", run.ID)
+			return "", "pull_request_closed", true
 		}
 	}
 	body, err := d.pullRequestBody(ctx, c, run)
@@ -720,12 +719,17 @@ func (d *Driver) postOnce(ctx context.Context, ticket int, run, slot, text strin
 // the outputs, then the release of the claim.
 func (d *Driver) endPublish(ctx context.Context, c *cycleState, run *api.Run, p *publication, phase api.Phase, reason string) {
 	ctx = context.WithoutCancel(ctx)
+	// A run that succeeded records the ready label event in effect now, so
+	// only a trusted add after the end asks for another try. Unknown keeps the
+	// event the run started under.
+	ready := ""
+	if phase == api.PhaseSucceeded {
+		ready = d.readyEventNow(ctx, c, run.Ticket)
+	}
 	ended, err := d.endRowWith(ctx, run.ID, phase, reason, func(r *api.Run) {
-		if p != nil && p.pushed {
-			r.Outputs.Branch = runBranch(r.ID)
-		}
-		if p != nil && p.pr > 0 {
-			r.Outputs.PullRequest = strconv.Itoa(p.pr)
+		d.nameOutputs(ctx, r)
+		if ready != "" && r.Start != nil {
+			r.Start.ReadyEvent = ready
 		}
 	})
 	if err != nil {
@@ -738,11 +742,53 @@ func (d *Driver) endPublish(ctx context.Context, c *cycleState, run *api.Run, p 
 	d.releaseOf(ctx, c, ended)
 }
 
-// endWithoutPublishing ends a run that has nothing to publish: a cut-off, or a
-// run whose plan cannot be trusted.
+// nameOutputs fills the branch and the pull request of the run record from the
+// steps that are done, whatever the end. A branch already pushed is left, and
+// named in the run record (record 0003).
+func (d *Driver) nameOutputs(ctx context.Context, r *api.Run) {
+	steps, err := d.cfg.Store.ListSteps(ctx, r.ID)
+	if err != nil {
+		return
+	}
+	for _, st := range steps {
+		if st.State != store.StepDone {
+			continue
+		}
+		switch st.Kind {
+		case store.StepPush:
+			r.Outputs.Branch = runBranch(r.ID)
+		case store.StepPullRequest:
+			if n, err := strconv.Atoi(st.HostRef); err == nil && n > 0 {
+				r.Outputs.PullRequest = strconv.Itoa(n)
+			}
+		}
+	}
+}
+
+// readyEventNow is the id of the add of the ready label that is in effect now,
+// from a fresh read of the ticket. Empty when it cannot be known.
+func (d *Driver) readyEventNow(ctx context.Context, c *cycleState, ticket int) string {
+	if !c.ready() || !c.g.Labels.Good() {
+		return ""
+	}
+	f, err := d.cfg.Host.IssueFacts(ctx, ticket)
+	if err != nil || !f.Complete || f.Number != ticket {
+		return ""
+	}
+	readyID, nhID := c.labels.ID(githost.LabelReady), c.labels.ID(githost.LabelNeedsHuman)
+	perms := permissionsFor(ctx, f, c.trust, readyID, nhID)
+	st, ev := Effective(f, readyID, c.trust, perms, true)
+	if st != LabelOn {
+		return ""
+	}
+	return ev.ID
+}
+
+// endWithoutPublishing ends a run that has nothing more to publish: a cut-off,
+// or a run whose plan cannot be trusted. What its done steps made is named.
 func (d *Driver) endWithoutPublishing(ctx context.Context, c *cycleState, run *api.Run, reason string) {
 	ctx = context.WithoutCancel(ctx)
-	ended, err := d.endRowWith(ctx, run.ID, api.PhaseFailed, reason, nil)
+	ended, err := d.endRowWith(ctx, run.ID, api.PhaseFailed, reason, func(r *api.Run) { d.nameOutputs(ctx, r) })
 	if err != nil {
 		c.failure("publish_end", run.ID)
 		return

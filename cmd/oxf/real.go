@@ -60,6 +60,13 @@ type realEnv struct {
 	// factory.yaml, never less than minInterval.
 	Interval time.Duration
 
+	// After gives the wait between two cycles. Nil means time.After. Tests
+	// record the wait and answer at once.
+	After func(d time.Duration) <-chan time.Time
+	// OnDriverConfig is told of the DriverConfig the command built, before
+	// the driver is made.
+	OnDriverConfig func(engine.DriverConfig)
+
 	// The four below let a test run a stub harness. They exist only here, in
 	// code: nothing outside a test can set them. Without Harnesses the set
 	// comes from the machine settings and the stub is never in it.
@@ -143,6 +150,7 @@ type session struct {
 	harness  *harness.Set
 	programs map[string]string
 	closers  []func()
+	bound    bool
 }
 
 func (s *session) Close() {
@@ -222,7 +230,7 @@ func openSession(ctx context.Context, env realEnv, name string, repoName githost
 
 	// 5. The data directory: the store and the mirror, for this repository only.
 	data := m.Settings.DataDir
-	if sentence := s.bindRepository(data); sentence != "" {
+	if sentence := s.checkBinding(data); sentence != "" {
 		return fail(sentence)
 	}
 	st, err := sqlite.Open(ctx, filepath.Join(data, "oxf.db"))
@@ -247,26 +255,32 @@ func (s *session) tokenSource(secrets *[]string) (tokens.Source, error) {
 	return tokens.NewSystem(on)
 }
 
-// bindRepository ties the data directory to one repository. The store and the
-// mirror of the factory hold the state of one repository, so a second one in
-// the same directory is refused. The file is made on the first start. It holds
-// the name of the repository and nothing else.
-func (s *session) bindRepository(data string) string {
-	p := filepath.Join(data, repositoryFile)
-	b, err := os.ReadFile(p)
-	switch {
-	case err == nil:
-		if !strings.EqualFold(strings.TrimSpace(string(b)), s.name) {
-			return "Check 1 failed: this data directory already belongs to another repository. Use a data directory of its own for " + s.name + "."
-		}
-		return ""
-	case errors.Is(err, os.ErrNotExist):
-		if werr := os.WriteFile(p, []byte(s.name+"\n"), 0o600); werr != nil {
-			return "Check 1 failed: the data directory cannot be written."
-		}
-		return ""
+// checkBinding reads the binding of the data directory. It writes nothing. A
+// directory that belongs to another repository, or whose file is damaged, is
+// refused. A directory with no file is fine: the file is written by bind,
+// after the checks.
+func (s *session) checkBinding(data string) string {
+	switch readBinding(data, s.name) {
+	case bindMatches:
+		s.bound = true
+	case bindOther:
+		return "Check 1 failed: this data directory already belongs to another repository. Use a data directory of its own for " + s.name + "."
+	case bindDamaged:
+		return "Check 1 failed: the file " + repositoryFile + " in the data directory is damaged. It must be a plain file with one line, owner/name. Delete it only if you are sure which repository this directory belongs to."
 	}
-	return "Check 1 failed: the data directory cannot be read."
+	return ""
+}
+
+// bind writes the binding file when there is none.
+func (s *session) bind() error {
+	if s.bound {
+		return nil
+	}
+	if err := writeBinding(s.machine.Settings.DataDir, s.name); err != nil {
+		return err
+	}
+	s.bound = true
+	return nil
 }
 
 func openMirror(dir string) (*repo.Repo, error) {

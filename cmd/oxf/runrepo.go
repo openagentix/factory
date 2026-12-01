@@ -5,16 +5,15 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"os"
-	"os/signal"
 	"path/filepath"
 	"sort"
 	"strings"
-	"syscall"
 	"time"
 
 	"github.com/openagentix/factory/internal/api"
+	"github.com/openagentix/factory/internal/config"
 	"github.com/openagentix/factory/internal/engine"
+	"github.com/openagentix/factory/internal/githost"
 	"github.com/openagentix/factory/internal/repo"
 	"github.com/openagentix/factory/internal/runner"
 	"github.com/openagentix/factory/internal/store"
@@ -55,10 +54,11 @@ func parseRepoFlags(args []string, boolFlags ...string) (repoArg string, bools m
 
 // runRepo is "oxf run --repo owner/name [--once]".
 //
-// Exit codes: 0 for a clean stop (the first signal, or --once that finished),
-// 1 for a refusal at start, a failed read at the end of --once, or a second
-// signal that cut the work short, 2 for a usage error.
-func runRepo(args []string, stdout, stderr io.Writer, env realEnv) int {
+// Exit codes: 0 for a clean stop (the first signal), or for a --once that read
+// cleanly in every cycle and in which no run ended failed or was cut off. 1 for
+// a refusal at start, a --once that was not clean or was stopped, or a second
+// signal that cut the work short. 2 for a usage error.
+func runRepo(args []string, stdout, stderr io.Writer, env realEnv) (code int) {
 	repoArg, flags, ok := parseRepoFlags(args, "--once")
 	if !ok || repoArg == "" {
 		fmt.Fprintln(stderr, "oxf run: bad arguments. "+runUsage)
@@ -70,30 +70,56 @@ func runRepo(args []string, stdout, stderr io.Writer, env realEnv) int {
 		return 2
 	}
 	once := flags["--once"]
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	var s *session
+	// This runs last: the locks are released before it prints.
+	defer func() {
+		if rec := recover(); rec != nil {
+			code = panicExit(s, rec, stderr)
+		}
+	}()
+	co, ce := newCleanWriter(stdout), newCleanWriter(stderr)
+	defer co.Close()
+	defer ce.Close()
+	ctl := newControl(env, co)
+	defer ctl.close()
+	ctx := ctl.ctx
 
-	s, sentence := openSession(ctx, env, repoArg, r, stdout, stderr)
+	s, sentence := openSession(ctx, env, repoArg, r, co, ce)
 	if s == nil {
-		fmt.Fprintln(stderr, sentence)
+		if ctx.Err() != nil {
+			fmt.Fprintln(ce, "Stopped before the start finished. Nothing was started.")
+		} else {
+			fmt.Fprintln(ce, sentence)
+		}
 		return 1
 	}
 	defer s.Close()
 	say := func(format string, a ...any) { fmt.Fprintf(s.out, format+"\n", a...) }
 	refuse := func(format string, a ...any) int { fmt.Fprintf(s.err, format+"\n", a...); return 1 }
+	stoppedEarly := func() int {
+		say("Stopped before the start finished. Nothing was started.")
+		return 1
+	}
 
 	reading := s.runChecks(ctx)
+	if ctx.Err() != nil {
+		return stoppedEarly()
+	}
 	if failed := reading.failed(); len(failed) > 0 {
 		for _, o := range failed {
 			fmt.Fprintln(s.err, o.Sentence)
 		}
 		return 1
 	}
+	if err := s.bind(); err != nil {
+		return refuse("Check 1 failed: the data directory cannot be written, so it cannot be tied to %s.", s.name)
+	}
 	if reading.Public {
-		say("Warning: %s is public, or the host did not say. Only a person on spec.trustedLogins with write access can start work, approve or answer. A flood of comments from anyone can still hold a ticket. Everything the factory posts there is public, so use an API key for the harness.", s.name)
+		say("Warning: %s is %s. Only a person on spec.trustedLogins with write access can start work, approve or answer. A flood of comments from anyone can still hold a ticket. Everything the factory posts there is public, so use an API key for the harness.", s.name, visibilityWords(reading.Visibility))
 	}
 	cfg := reading.Config.C
 
+	gate := &startGate{s: s, startVis: reading.Visibility}
 	dcfg := engine.DriverConfig{
 		Repository: s.name, Store: s.st, Host: s.world.Host, Repo: s.mirror, Fetcher: s.world.Fetcher,
 		Harnesses: s.harness, Programs: s.programs, MachineID: s.machine.Settings.MachineID,
@@ -101,68 +127,62 @@ func runRepo(args []string, stdout, stderr io.Writer, env realEnv) int {
 		Author: repo.Author{Name: factoryAuthor, Email: factoryEmail},
 		Filter: s.filter, Log: func(l string) { fmt.Fprintln(s.err, "log: "+oneLine(l)) },
 		StubScript: env.StubScript, ReadVersion: env.ReadVersion, Environ: env.Environ,
-		Runner: env.Runner,
+		Runner: env.Runner, StartGate: gate.check,
 	}
 	if dcfg.Runner == nil {
 		dcfg.Runner = runner.NewLocal()
+	}
+	if env.OnDriverConfig != nil {
+		env.OnDriverConfig(dcfg)
+	}
+	if ctx.Err() != nil {
+		return stoppedEarly()
 	}
 	drv, err := engine.NewDriver(dcfg)
 	if err != nil {
 		return refuse("oxf run: the driver could not be made. The parts of this machine are not ready.")
 	}
-
-	// The stop signals. The first one stops new work and lets the stage of the
-	// run in flight end. The second one ends the context, so the run is cut off.
-	sigs := env.Signals
-	if sigs == nil {
-		c := make(chan os.Signal, 2)
-		signal.Notify(c, os.Interrupt, syscall.SIGTERM)
-		defer signal.Stop(c)
-		sigs = c
-	}
-	stopped := make(chan struct{})
-	forced := make(chan struct{})
-	done := make(chan struct{})
-	defer close(done)
-	go func() {
-		n := 0
-		for {
-			select {
-			case <-sigs:
-				n++
-				if n == 1 {
-					drv.Stop()
-					close(stopped)
-					say("Stopping. Nothing new starts. The run in flight ends its stage first. Send the signal again to stop at once.")
-				} else {
-					close(forced)
-					cancel()
-					return
-				}
-			case <-done:
-				return
-			}
-		}
-	}()
+	ctl.setDriver(drv)
 
 	rep, err := drv.Recover(ctx)
 	if err != nil {
+		if ctx.Err() != nil {
+			say("Stopped at once during the start-up recovery. The next start goes on from the record.")
+			return 1
+		}
 		return refuse("oxf run: the start-up recovery did not finish, so nothing was started.")
 	}
 	printRecover(say, rep, s.machine.Settings.DataDir)
 
-	interval := env.Interval
-	if interval == 0 {
+	interval, fixed := env.Interval, env.Interval != 0
+	if !fixed {
 		interval = pollInterval(cfg.Factory())
+	}
+	after := env.After
+	if after == nil {
+		after = time.After
 	}
 	say("Running on %s. One cycle every %s.%s", s.name, interval, map[bool]string{true: " It stops when no run is in flight.", false: " Press Ctrl-C once to stop."}[once])
 
-	pr := &printer{say: say, s: s, held: map[int]string{}}
-	cycleFailed := false
+	pr := &printer{say: say, s: s, held: map[int]string{}, gate: gate}
 	for {
+		asked := gate.calls
 		rep, err := drv.Cycle(ctx)
+		if err == nil && rep.Config != nil && rep.GateRefused == "" && gate.calls == asked {
+			// No start was planned, so the engine did not ask. The checks are
+			// still read, so that drift is said and a --once is not called
+			// clean over it. This read guards nothing: the gate in the
+			// driver does.
+			if ok, code := gate.check(ctx, rep.Config); !ok && code != "stopped" {
+				rep.GateRefused = code
+			}
+		}
 		switch {
 		case errors.Is(err, engine.ErrStopped):
+			if once {
+				say("Stopped before the work was done.")
+				return 1
+			}
 			say("Stopped.")
 			return 0
 		case ctx.Err() != nil:
@@ -171,13 +191,15 @@ func runRepo(args []string, stdout, stderr io.Writer, env realEnv) int {
 			return 1
 		case errors.Is(err, engine.ErrBusy):
 			say("A cycle is already running.")
-			cycleFailed = true
+			pr.readFailed = true
 		case err != nil:
 			say("The cycle did not finish. It is tried again at the next cycle.")
-			cycleFailed = true
+			pr.readFailed = true
 		default:
-			cycleFailed = false
 			pr.cycle(ctx, rep)
+			if !fixed && rep.Config != nil {
+				interval = pollInterval(rep.Config.Factory())
+			}
 		}
 		if once {
 			busy, err := inFlight(ctx, s.st)
@@ -186,23 +208,65 @@ func runRepo(args []string, stdout, stderr io.Writer, env realEnv) int {
 				return 1
 			}
 			if !busy {
-				if cycleFailed {
-					return 1
-				}
-				say("No run is in flight. Done.")
-				return 0
+				return pr.finish()
 			}
 		}
 		select {
-		case <-time.After(interval):
-		case <-stopped:
-		case <-forced:
+		case <-after(interval):
+		case <-ctl.stopped:
+		case <-ctl.forced:
 		}
 	}
 }
 
-// pollInterval is the wait between cycles from factory.yaml. It is never less
-// than minInterval.
+func visibilityWords(v githost.Visibility) string {
+	switch v {
+	case githost.VisibilityPublic:
+		return "public"
+	case githost.VisibilityInternal:
+		return "internal"
+	}
+	return "not known to be private"
+}
+
+// startGate is the check that every start passes. It runs the checks of the
+// start again on the configuration of the cycle, and on the host as it is now.
+// A change of visibility since the start of the command stops new work until
+// the next start, also when the visibility changes back.
+type startGate struct {
+	s        *session
+	startVis githost.Visibility
+	latched  bool
+	calls    int
+	sentence string // what to say about the last refusal
+}
+
+func (g *startGate) check(ctx context.Context, cfg *config.Config) (bool, string) {
+	g.calls++
+	r := g.s.checksFor(ctx, cfg, "")
+	if ctx.Err() != nil {
+		g.sentence = ""
+		return false, "stopped"
+	}
+	if r.Visibility != g.startVis {
+		g.latched = true
+	}
+	if f := r.failed(); len(f) > 0 {
+		g.sentence = "Nothing new starts. " + f[0].Sentence
+		return false, fmt.Sprintf("check_%d", f[0].N)
+	}
+	if g.latched {
+		g.sentence = fmt.Sprintf("The visibility of %s changed since oxf started. No new work starts until oxf is started again.", g.s.name)
+		return false, "visibility_changed"
+	}
+	return true, ""
+}
+
+const maxInterval = 10 * time.Minute
+
+// pollInterval is the wait between cycles from factory.yaml: the default when
+// the text is missing, not a duration or not positive, and otherwise between
+// minInterval and maxInterval.
 func pollInterval(f *api.Factory) time.Duration {
 	d := defaultInterval
 	if f != nil {
@@ -210,7 +274,7 @@ func pollInterval(f *api.Factory) time.Duration {
 			d = p
 		}
 	}
-	return max(d, minInterval)
+	return min(max(d, minInterval), maxInterval)
 }
 
 // inFlight says whether a run of this machine is working, verifying or
@@ -246,13 +310,44 @@ func printRecover(say func(string, ...any), r engine.RecoverReport, data string)
 	}
 }
 
-// printer prints one short line for each thing that changed.
+// printer prints one short line for each thing that changed. It also keeps
+// what a --once needs to say whether it was clean.
 type printer struct {
 	say    func(string, ...any)
 	s      *session
+	gate   *startGate
 	held   map[int]string
 	global string
 	fails  map[string]bool
+	// lastGate and noCfg stop a line from being printed in every cycle.
+	lastGate string
+	noCfg    bool
+
+	readFailed bool
+	runFailed  bool
+	gateFailed bool
+}
+
+// finish prints the last line of a --once that has nothing in flight and
+// returns its exit code. 0 means every cycle read cleanly, no run ended failed
+// or was cut off, and no start check failed.
+func (p *printer) finish() int {
+	var why []string
+	if p.readFailed {
+		why = append(why, "a read of the host or the store failed")
+	}
+	if p.runFailed {
+		why = append(why, "a run ended failed or was cut off")
+	}
+	if p.gateFailed {
+		why = append(why, "a start check failed")
+	}
+	if len(why) > 0 {
+		p.say("Finished, but not clean: %s. The exit code is 1.", strings.Join(why, "; "))
+		return 1
+	}
+	p.say("No run is in flight. Done.")
+	return 0
 }
 
 func (p *printer) cycle(ctx context.Context, rep engine.CycleReport) {
@@ -262,9 +357,33 @@ func (p *printer) cycle(ctx context.Context, rep engine.CycleReport) {
 			p.say("Nothing starts now: %s.", rep.Global)
 		}
 	}
+	if rep.Global == api.HeldReadFailed {
+		p.readFailed = true
+	}
+	if rep.Config == nil {
+		p.readFailed = true
+		if !p.noCfg {
+			p.noCfg = true
+			p.say("Check 3 failed in this cycle: the configuration of the default branch could not be read or loaded. Nothing new starts.")
+		}
+	} else {
+		p.noCfg = false
+	}
+	if rep.GateRefused != "" {
+		p.gateFailed = true
+		if p.gate != nil && p.gate.sentence != "" && p.gate.sentence != p.lastGate {
+			p.lastGate = p.gate.sentence
+			p.say("%s", p.gate.sentence)
+		}
+	} else {
+		p.lastGate = ""
+	}
 	seen := map[int]bool{}
 	for _, h := range rep.Held {
 		seen[h.Ticket] = true
+		if h.Reason == api.HeldReadFailed {
+			p.readFailed = true
+		}
 		if p.held[h.Ticket] != h.Reason {
 			p.held[h.Ticket] = h.Reason
 			p.say("Ticket #%d is held: %s.", h.Ticket, h.Reason)
@@ -280,6 +399,9 @@ func (p *printer) cycle(ctx context.Context, rep engine.CycleReport) {
 		case engine.OutcomeVerifying:
 			p.say("Run %s did its work on ticket #%d (%s).", st.Run, st.Ticket, st.Ending)
 		default:
+			if st.Outcome != engine.OutcomeHeld && st.Outcome != engine.OutcomeKeyBusy {
+				p.runFailed = true
+			}
 			p.say("Run %s on ticket #%d did not go on: %s.", st.Run, st.Ticket, st.Outcome)
 		}
 	}
@@ -291,7 +413,12 @@ func (p *printer) cycle(ctx context.Context, rep engine.CycleReport) {
 		if finished[e.Run] {
 			continue
 		}
-		p.say("Run %s ended: %s %s.", e.Run, e.Phase, e.Reason)
+		if e.Phase == api.PhaseFailed {
+			p.runFailed = true
+			p.say("%s", failureLine(e.Run, p.ticketOf(ctx, e.Run), e.Reason))
+		} else {
+			p.say("Run %s ended: %s %s.", e.Run, e.Phase, e.Reason)
+		}
 	}
 	for _, f := range rep.Finished {
 		p.finished(ctx, f)
@@ -303,6 +430,7 @@ func (p *printer) cycle(ctx context.Context, rep engine.CycleReport) {
 		p.say("Ticket #%d waits %d more cycles after repeated cancels.", w.Ticket, w.CyclesLeft)
 	}
 	if len(rep.Failures) > 0 {
+		p.readFailed = true
 		fs := append([]string(nil), rep.Failures...)
 		sort.Strings(fs)
 		key := strings.Join(fs, ",")
@@ -315,23 +443,58 @@ func (p *printer) cycle(ctx context.Context, rep engine.CycleReport) {
 	}
 }
 
+// ticketOf reads the ticket of a run with a context of its own, so that it
+// works after the second signal. It gives 0 when the store does not answer.
+func (p *printer) ticketOf(ctx context.Context, run string) int {
+	c, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	r, err := p.s.st.GetRun(c, run)
+	if err != nil || r == nil {
+		return 0
+	}
+	return r.Ticket
+}
+
+// failureLine says what happened to a run that ended failed. The comment is
+// claimed only for the ends that post one: a run that ends with claim_lost,
+// goal_not_approved, cut_off or no_process posts nothing but the release of
+// its claim.
+func failureLine(run string, ticket int, reason string) string {
+	where := ""
+	if ticket > 0 {
+		where = fmt.Sprintf(" on ticket #%d", ticket)
+	}
+	switch reason {
+	case api.EndClaimLost:
+		return fmt.Sprintf("Run %s%s ended: its claim was lost to another run or machine. Nothing was posted except the release of the claim.", run, where)
+	case api.EndGoalNotApproved:
+		return fmt.Sprintf("Run %s%s ended: the goal is no longer approved, or the visibility of the repository changed since the run started. Nothing was posted except the release of the claim.", run, where)
+	case api.EndCutOff:
+		return fmt.Sprintf("Run %s%s was cut off before it finished. Nothing was posted except the release of the claim. The ticket may start again.", run, where)
+	case api.EndNoProcess:
+		return fmt.Sprintf("Run %s%s ended: the agent process could not be started. Nothing was posted except the release of the claim.", run, where)
+	}
+	return fmt.Sprintf("Run %s failed%s: %s. A fixed comment was posted.", run, where, reason)
+}
+
 func (p *printer) finished(ctx context.Context, f engine.FinishedRun) {
-	run, err := p.s.st.GetRun(ctx, f.Run)
-	ticket := 0
-	if err == nil && run != nil {
-		ticket = run.Ticket
+	ticket := p.ticketOf(ctx, f.Run)
+	where := ""
+	if ticket > 0 {
+		where = fmt.Sprintf(" for ticket #%d", ticket)
 	}
 	switch {
 	case f.Outcome == "succeeded":
 		if n := p.prNumber(ctx, f.Run); n != "" {
-			p.say("Run %s finished: draft pull request #%s opened for ticket #%d. A person reviews it, approves it and merges it.", f.Run, n, ticket)
+			p.say("Run %s finished: draft pull request #%s opened%s. A person reviews it, approves it and merges it.", f.Run, n, where)
 		} else {
-			p.say("Run %s finished for ticket #%d.", f.Run, ticket)
+			p.say("Run %s finished%s.", f.Run, where)
 		}
 	case f.Outcome == "needs_human":
-		p.say("Run %s asked a question on ticket #%d. The ticket has factory:needs-human.", f.Run, ticket)
+		p.say("Run %s asked a question%s. The ticket has factory:needs-human.", f.Run, where)
 	case strings.HasPrefix(f.Outcome, "failed:"):
-		p.say("Run %s failed on ticket #%d: %s. A fixed comment was posted.", f.Run, ticket, strings.TrimPrefix(f.Outcome, "failed:"))
+		p.runFailed = true
+		p.say("%s", failureLine(f.Run, ticket, strings.TrimPrefix(f.Outcome, "failed:")))
 	case strings.HasPrefix(f.Outcome, "waiting:"):
 		p.say("Run %s waits to go on (%s).", f.Run, strings.TrimPrefix(f.Outcome, "waiting:"))
 	default:
@@ -340,7 +503,9 @@ func (p *printer) finished(ctx context.Context, f engine.FinishedRun) {
 }
 
 func (p *printer) prNumber(ctx context.Context, run string) string {
-	steps, err := p.s.st.ListSteps(ctx, run)
+	c, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	steps, err := p.s.st.ListSteps(c, run)
 	if err != nil {
 		return ""
 	}

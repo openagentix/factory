@@ -145,7 +145,8 @@ func TestOnceGoesOnWhileARunWaitsToPublish(t *testing.T) {
 	// The pull request step fails once, on the host's side.
 	w.host.FailNext("OpenPullRequest", false)
 	r := w.runCmd("--repo", "demo/demo", "--once")
-	if r.code != 0 {
+	// The host failed once, so the exit is not clean. The run still ends.
+	if r.code != 1 || !strings.Contains(lastLine(r.out), "not clean") {
 		t.Fatalf("%d\n%s", r.code, r.all())
 	}
 	if len(w.prs(t)) != 1 {

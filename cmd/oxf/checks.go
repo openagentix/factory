@@ -51,6 +51,13 @@ type configHolder struct{ C *config.Config }
 // done by openSession. Every check is evaluated, so that "init" can say which
 // pass now.
 func (s *session) runChecks(ctx context.Context) startReading {
+	cfg, reason := s.loadDefaultConfig(ctx)
+	return s.checksFor(ctx, cfg, reason)
+}
+
+// checksFor is runChecks on a configuration that is already loaded, as the
+// cycle loaded it. A nil cfg is a failed check 3 with the reason given.
+func (s *session) checksFor(ctx context.Context, cfg *config.Config, reason string) startReading {
 	var r startReading
 	pass := func(n int) { r.Outcomes = append(r.Outcomes, checkOutcome{N: n, OK: true}) }
 	fail := func(n int, format string, a ...any) {
@@ -67,7 +74,6 @@ func (s *session) runChecks(ctx context.Context) startReading {
 	}
 
 	// 3. The configuration of the default branch.
-	cfg, reason := s.loadDefaultConfig(ctx)
 	switch {
 	case cfg == nil:
 		fail(3, "the configuration cannot be loaded from the default branch of %s (reason: %s). It needs .factory/factory.yaml with spec.repository set to %s, and one task that can run on this machine. Fix the files on the default branch, then start again.", s.name, reason, s.name)
@@ -88,7 +94,7 @@ func (s *session) runChecks(ctx context.Context) startReading {
 	switch {
 	case r.Config == nil:
 		fail(4, "the trusted list cannot be read because the configuration did not load (check 3).")
-	case selfErr != nil || self.ID < 1:
+	case selfErr != nil || self.ID < 1 || !validLogin(self.Login):
 		fail(4, "the account of the propose token cannot be read from the host.")
 	default:
 		if msg := s.trustProblem(ctx, r.Config.C.Factory(), self); msg != "" {
@@ -108,12 +114,12 @@ func (s *session) runChecks(ctx context.Context) startReading {
 	// 6. Visibility. Unknown counts as public.
 	vis, verr := s.world.Host.Visibility(ctx)
 	r.Visibility = vis
-	r.Public = verr != nil || vis == 0 || vis.IsPublic()
+	r.Public = verr != nil || vis != githost.VisibilityPrivate
 	switch {
 	case r.Config == nil:
 		fail(6, "the visibility rule cannot be applied because the configuration did not load (check 3).")
 	case r.Public && lockTickets(r.Config.C.Factory()):
-		fail(6, "%s is public, or the host did not say, and spec.lockTickets is true. The factory cannot lock tickets yet. Set lockTickets: false in .factory/factory.yaml, or use a private repository.", s.name)
+		fail(6, "%s is not private (it is public or internal, or the host did not say), and spec.lockTickets is true. The factory cannot lock tickets yet. Set lockTickets: false in .factory/factory.yaml, or use a private repository.", s.name)
 	default:
 		pass(6)
 	}
@@ -162,6 +168,20 @@ func (s *session) trustProblem(ctx context.Context, f *api.Factory, self githost
 		return "the factory account is not on the trusted list."
 	}
 	return ""
+}
+
+// taskCeilings gives the autonomy ceiling of each runnable task that has one.
+func taskCeilings(c *config.Config) map[string]api.Level {
+	out := map[string]api.Level{}
+	if c == nil {
+		return out
+	}
+	for _, t := range c.Tasks() {
+		if t.Spec.Autonomy.Ceiling != nil && t.Spec.Autonomy.Ceiling.Valid() {
+			out[t.Metadata.Name] = *t.Spec.Autonomy.Ceiling
+		}
+	}
+	return out
 }
 
 // levelTasks are the tasks that can run and have a ceiling, with the level

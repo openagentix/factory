@@ -27,7 +27,7 @@ const factoryFile = `apiVersion: factory.openagentix.org/v1alpha1
 kind: Factory
 metadata: { name: main }
 spec:
-  repository: demo/demo
+  repository: REPOSITORY
   defaultWorker: { harness: WORKER }
   trustedLogins:
     - { login: alice, id: 1001 }
@@ -81,11 +81,24 @@ type fakeFetcher struct {
 	mu      sync.Mutex
 	fetched fakeFetched
 	err     error
+	onFetch func()
+	// block, when set, makes Fetch wait for the context or the channel.
+	block chan struct{}
 }
 
-func (f *fakeFetcher) Fetch(context.Context) (engine.Fetched, error) {
+func (f *fakeFetcher) Fetch(ctx context.Context) (engine.Fetched, error) {
+	if b := f.block; b != nil {
+		select {
+		case <-b:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if f.onFetch != nil {
+		f.onFetch()
+	}
 	if f.err != nil {
 		return nil, f.err
 	}
@@ -116,6 +129,15 @@ type cw struct {
 	srcDir   string
 	scripts  string
 	stubBody string
+	root     string
+	moving   *movingHost
+	files    map[string]string
+	src      *repo.Repo
+	parent   string
+	fetches  int
+	switchAt int
+	switchTo *fakeFetched
+	sig      chan os.Signal
 }
 
 type cwOpts struct {
@@ -124,11 +146,19 @@ type cwOpts struct {
 	noFactory  bool   // the default branch has no .factory
 	stub       bool   // use the stub harness through the test-only injection
 	taskSuffix string
+	repository string // spec.repository; default demo/demo
 }
 
 func newCW(t *testing.T, o cwOpts) *cw {
 	t.Helper()
 	root := t.TempDir()
+	// Everything the process writes to the system temporary directory lands
+	// under the root, so a test can search it.
+	tmp := filepath.Join(root, "tmp")
+	if err := os.MkdirAll(tmp, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("TMPDIR", tmp)
 	home := filepath.Join(root, "home")
 	if err := os.MkdirAll(home, 0o700); err != nil {
 		t.Fatal(err)
@@ -174,11 +204,18 @@ func newCW(t *testing.T, o cwOpts) *cw {
 			t.Fatal(err)
 		}
 	}
-	write("README.md", "hello\n")
+	repoLine := o.repository
+	if repoLine == "" {
+		repoLine = "demo/demo"
+	}
+	files := map[string]string{"README.md": "hello\n"}
 	if !o.noFactory {
-		write(".factory/factory.yaml", strings.NewReplacer("WORKER", worker, "EXTRA", o.factoryEx).Replace(factoryFile))
-		write(".factory/tasks/implement.yaml", strings.ReplaceAll(taskFile, "WORKER", worker)+o.taskSuffix)
-		write(".factory/prompts/implement.md", "Build it.\n")
+		files[".factory/factory.yaml"] = strings.NewReplacer("WORKER", worker, "EXTRA", o.factoryEx, "REPOSITORY", repoLine).Replace(factoryFile)
+		files[".factory/tasks/implement.yaml"] = strings.ReplaceAll(taskFile, "WORKER", worker) + o.taskSuffix
+		files[".factory/prompts/implement.md"] = "Build it.\n"
+	}
+	for k, v := range files {
+		write(k, v)
 	}
 	author := repo.Author{Name: "Factory Test", Email: "factory@example.invalid"}
 	opts := repo.ImportOptions{Now: func() time.Time { return time.Date(2026, 11, 29, 8, 0, 0, 0, time.UTC) }}
@@ -202,17 +239,21 @@ func newCW(t *testing.T, o cwOpts) *cw {
 		DismissStale: true, ForcePushesBlocked: true, DeletionBlocked: true, SelfBypass: githost.SelfBypassNever,
 	})
 
-	w := &cw{t: t, host: h, data: data, srcDir: srcDir, scripts: filepath.Join(root, "scripts"),
+	mh := &movingHost{Fake: h}
+	w := &cw{t: t, host: h, moving: mh, root: root, files: files, src: src, parent: commit, data: data, srcDir: srcDir, scripts: filepath.Join(root, "scripts"),
 		fetcher: &fakeFetcher{fetched: fakeFetched{name: "main", commit: commit, dir: srcDir}},
 		tok:     &fakeTokens{value: cmdToken}}
+	w.fetcher.onFetch = w.onFetch
 	w.env = realEnv{
 		Tokens: func(on func(string)) (tokens.Source, error) { w.tok.on = on; return w.tok, nil },
 		NewWorld: func(context.Context, githost.Repo, githost.ProposeToken) (world, error) {
-			return world{Host: w.host, Fetcher: w.fetcher}, nil
+			return world{Host: w.moving, Fetcher: w.fetcher}, nil
 		},
 		Interval: time.Millisecond,
-		Signals:  make(chan os.Signal),
+		Signals:  nil,
 	}
+	w.sig = make(chan os.Signal, 2)
+	w.env.Signals = w.sig
 	if o.stub {
 		set, err := harness.Adapters(nil, true, oxfBinary)
 		if err != nil {
@@ -283,3 +324,67 @@ func (w *cw) ticket() (goal, ticket int) {
 func jsonOf(v any) string { b, _ := json.Marshal(v); return string(b) }
 
 var _ = runtime.GOOS
+
+// movingHost is a fake host whose default branch head can be moved.
+type movingHost struct {
+	*githost.Fake
+	mu    sync.Mutex
+	moved string
+}
+
+func (h *movingHost) DefaultBranch(ctx context.Context) (githost.DefaultBranchInfo, error) {
+	info, err := h.Fake.DefaultBranch(ctx)
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if err == nil && h.moved != "" {
+		info.Commit = h.moved
+	}
+	return info, err
+}
+
+// commitFiles makes a new commit on the source repository with these files
+// changed (a nil value removes one). It does not move the default branch.
+func (w *cw) commitFiles(change map[string]string) string {
+	w.t.Helper()
+	for k, v := range change {
+		w.files[k] = v
+	}
+	work := filepath.Join(w.root, "work2-"+time.Now().Format("150405.000000000"))
+	for k, v := range w.files {
+		p := filepath.Join(work, k)
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			w.t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(v), 0o644); err != nil {
+			w.t.Fatal(err)
+		}
+	}
+	author := repo.Author{Name: "Factory Test", Email: "factory@example.invalid"}
+	opts := repo.ImportOptions{Now: func() time.Time { return time.Date(2026, 11, 30, 8, 0, 0, 0, time.UTC) }}
+	c, _, err := w.src.Import(context.Background(), work, w.parent, "change", author, opts)
+	if err != nil {
+		w.t.Fatal(err)
+	}
+	w.parent = c
+	return c
+}
+
+// advanceAfter moves the default branch to commit once the fetcher has been
+// asked n times. The start checks fetch once, so n=1 moves it for the first
+// cycle.
+func (w *cw) advanceAfter(n int, commit string) {
+	w.fetcher.mu.Lock()
+	defer w.fetcher.mu.Unlock()
+	w.fetches = 0
+	w.switchAt, w.switchTo = n, &fakeFetched{name: "main", commit: commit, dir: w.srcDir}
+}
+
+func (w *cw) onFetch() {
+	w.fetches++
+	if w.switchTo != nil && w.fetches > w.switchAt {
+		w.fetcher.fetched = *w.switchTo
+		w.moving.mu.Lock()
+		w.moving.moved = w.switchTo.commit
+		w.moving.mu.Unlock()
+	}
+}

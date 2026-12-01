@@ -194,7 +194,16 @@ func (d *Driver) cycle(ctx context.Context) (CycleReport, error) {
 // no read of the driver lies between the answer and the start. A start on a
 // commit other than the one of the configuration is refused, so the gate
 // always speaks for the commit the run is built on.
-func (d *Driver) gateAllows(ctx context.Context, c *cycleState, start *orchestrator.StartWork) bool {
+func (d *Driver) gateAllows(ctx context.Context, c *cycleState, start *orchestrator.StartWork) (allowed bool) {
+	// A gate that panics holds the start, as a refusal does. The start does not
+	// go on, and the next cycle asks again.
+	defer func() {
+		if r := recover(); r != nil {
+			c.rep.GateRefused = "gate_panic"
+			d.logf("the start gate panicked: %v", r)
+			allowed = false
+		}
+	}()
 	if d.cfg.StartGate == nil {
 		return true
 	}

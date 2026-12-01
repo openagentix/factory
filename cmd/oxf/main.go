@@ -12,7 +12,7 @@ var Version = "0.0.0-dev"
 
 func run(args []string, stdout, stderr io.Writer) int {
 	if len(args) == 0 {
-		fmt.Fprintln(stderr, "usage: oxf <command>\ncommands: version, run")
+		fmt.Fprintln(stderr, "usage: oxf <command>\ncommands: version, init, run")
 		return 2
 	}
 	switch args[0] {
@@ -21,6 +21,11 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return 0
 	case "run":
 		return runCommand(args[1:], stdout, stderr)
+	case "init":
+		return initRepo(args[1:], stdout, stderr, realEnv{})
+	case "--version":
+		fmt.Fprintf(stdout, "oxf %s\n", Version)
+		return 0
 	case "stub-harness":
 		// Hidden: not in the usage text. See stub_harness.go.
 		return runStubHarness(args[1:], stdout, stderr)

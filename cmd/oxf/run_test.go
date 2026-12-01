@@ -131,16 +131,16 @@ func rootEmpty(t *testing.T, name, root string) {
 	}
 }
 
-func TestRunWithoutDemoIsNotBuilt(t *testing.T) {
+func TestRunWithoutDemoNeedsARepository(t *testing.T) {
 	var out, errOut bytes.Buffer
 	if code := run([]string{"run"}, &out, &errOut); code != 2 {
 		t.Fatalf("code %d", code)
 	}
-	if !strings.Contains(errOut.String(), "not built yet") || strings.Count(strings.TrimSpace(errOut.String()), "\n") != 0 {
+	if !strings.Contains(errOut.String(), "--repo") || strings.Count(strings.TrimSpace(errOut.String()), "\n") != 0 {
 		t.Errorf("stderr %q", errOut.String())
 	}
 	if strings.HasPrefix(errOut.String(), "DEMO") {
-		t.Error("the not built line has a DEMO prefix")
+		t.Error("the usage line has a DEMO prefix")
 	}
 }
 

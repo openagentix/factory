@@ -29,6 +29,13 @@ type FinishedRun struct {
 // phase and the release of the claim. It is safe to call again for a run that
 // stopped part way, because every step reads its state from the store.
 func (d *Driver) finishRun(ctx context.Context, c *cycleState, id string) {
+	before := len(c.rep.Failures)
+	d.finishRunOnce(ctx, c, id)
+	d.noteOwnSide(ctx, c, id, before)
+	d.noteFinish(ctx, c, id)
+}
+
+func (d *Driver) finishRunOnce(ctx context.Context, c *cycleState, id string) {
 	run, err := d.cfg.Store.GetRun(ctx, id)
 	if err != nil {
 		c.failure("finish_read", id)
@@ -36,7 +43,6 @@ func (d *Driver) finishRun(ctx context.Context, c *cycleState, id string) {
 	}
 	if run.Phase == api.PhaseVerifying {
 		if !d.verifyRun(ctx, c, run) {
-			d.noteFinish(ctx, c, id)
 			return
 		}
 		if run, err = d.cfg.Store.GetRun(ctx, id); err != nil {
@@ -47,7 +53,53 @@ func (d *Driver) finishRun(ctx context.Context, c *cycleState, id string) {
 	if run.Phase == api.PhasePublishing {
 		d.publishRun(ctx, c, run)
 	}
-	d.noteFinish(ctx, c, id)
+}
+
+// ownSideLimit is how many cycles in a row one run may stop at the same
+// failure on the factory's own side before it is ended as a cut-off.
+const ownSideLimit = 10
+
+// noteOwnSide counts the cycles in a row in which a run stopped at the same
+// failure code. A failure of the factory's own side, a store or a repository
+// read, a host that does not answer, uses no attempt and posts nothing: the
+// run waits. At the limit it ends as a cut-off, which uses no attempt either,
+// and its claim is released.
+func (d *Driver) noteOwnSide(ctx context.Context, c *cycleState, id string, before int) {
+	run, err := d.cfg.Store.GetRun(context.WithoutCancel(ctx), id)
+	code := ""
+	if err == nil && !run.Phase.IsTerminal() && ctx.Err() == nil && !d.stopped.Load() && before <= len(c.rep.Failures) {
+		for _, f := range c.rep.Failures[before:] {
+			if strings.HasSuffix(f, ":"+id) {
+				code = strings.TrimSuffix(f, ":"+id)
+				break
+			}
+		}
+	}
+	d.mu.Lock()
+	if d.ownFails == nil {
+		d.ownFails = map[string]ownFail{}
+	}
+	if code == "" {
+		delete(d.ownFails, id)
+		d.mu.Unlock()
+		return
+	}
+	e := d.ownFails[id]
+	if e.code == code {
+		e.n++
+	} else {
+		e = ownFail{code: code, n: 1}
+	}
+	d.ownFails[id] = e
+	d.mu.Unlock()
+	if e.n < ownSideLimit {
+		return
+	}
+	d.mu.Lock()
+	delete(d.ownFails, id)
+	d.mu.Unlock()
+	c.failure("own_side_limit", id)
+	d.endWithoutPublishing(ctx, c, run, api.EndCutOff)
 }
 
 func (d *Driver) noteFinish(ctx context.Context, c *cycleState, id string) {
@@ -82,6 +134,9 @@ type publication struct {
 	pr int
 	// pushed says whether the push step is done.
 	pushed bool
+	// endNow is a fixed reason that ends the run now, with no more steps. It is
+	// set when a text must not be sent.
+	endNow string
 }
 
 // result is the end state of a publication: the phase and the end reason.
@@ -166,6 +221,9 @@ func (d *Driver) publishRun(ctx context.Context, c *cycleState, run *api.Run) {
 			return
 		}
 		if !d.doStep(ctx, c, p, st) {
+			if p.endNow != "" {
+				d.endPublish(ctx, c, run, p, api.PhaseFailed, p.endNow)
+			}
 			return
 		}
 	}
@@ -252,32 +310,61 @@ func (d *Driver) preflight(ctx context.Context, c *cycleState, run *api.Run) (ga
 	case st != githost.ClaimHeld:
 		return gateEnd, api.EndClaimLost
 	}
+	// A ticket that was closed gets nothing more.
+	f, err := d.cfg.Host.IssueFacts(ctx, run.Ticket)
+	if err != nil || !f.Complete || f.Number != run.Ticket {
+		c.failure("publish_ticket_read", run.ID)
+		return gateStop, ""
+	}
+	if f.State != "open" {
+		return gateEnd, api.EndGoalNotApproved
+	}
 	if !ConfirmGoal(ctx, d.cfg.Host, d.cfg.Store, c.labels, c.trust, run.Goal) {
 		if ctx.Err() != nil {
 			return gateStop, ""
 		}
 		return gateEnd, api.EndGoalNotApproved
 	}
-	return d.visibilityGate(ctx, c, run.ID)
+	// The visibility is compared with the one the run started under. A row
+	// with none is unknown, and nothing is published for it.
+	want := ""
+	if run.Start != nil {
+		want = run.Start.Visibility
+	}
+	if want == "" {
+		return gateEnd, api.EndGoalNotApproved
+	}
+	return d.visibilityGate(ctx, c, run.ID, want)
 }
 
-// visibilityGate checks that the repository is as it was at start. A change
-// ends the run with goal_not_approved, which record 0003 names for it.
-func (d *Driver) visibilityGate(ctx context.Context, c *cycleState, run string) (gate, string) {
+// visString is the word a run record keeps for a visibility.
+func visString(v githost.Visibility) string {
+	switch v {
+	case githost.VisibilityPublic:
+		return "public"
+	case githost.VisibilityPrivate:
+		return "private"
+	case githost.VisibilityInternal:
+		return "internal"
+	}
+	return ""
+}
+
+// visibilityGate checks that the repository is as it was when the run, or the
+// process for a ticket action, began. A change ends the run with
+// goal_not_approved, which record 0003 names for it.
+func (d *Driver) visibilityGate(ctx context.Context, c *cycleState, run, want string) (gate, string) {
 	vis, err := d.cfg.Host.Visibility(ctx)
-	if err != nil || vis == 0 {
+	if err != nil || visString(vis) == "" {
 		c.failure("publish_visibility_read", run)
 		return gateStop, ""
 	}
-	d.mu.Lock()
-	start := d.startVis
-	d.mu.Unlock()
-	if start == 0 {
+	if want == "" {
 		// Unknown at start: nothing can be compared, so nothing is published.
 		c.failure("publish_visibility_unknown", run)
 		return gateStop, ""
 	}
-	if vis != start {
+	if visString(vis) != want {
 		return gateEnd, api.EndGoalNotApproved
 	}
 	if vis != githost.VisibilityPrivate {
@@ -356,11 +443,9 @@ func (d *Driver) stepPush(ctx context.Context, c *cycleState, p *publication) (s
 	// The branch in the factory's repository must still be the verified commit.
 	cur, err := d.cfg.Repo.Resolve(ctx, "refs/heads/"+branch)
 	if err != nil {
-		if ctx.Err() != nil {
-			return "", "", false
-		}
+		// The ref is the factory's own. A read that fails is its own side.
 		c.failure("publish_ref", run.ID)
-		return "", "bad_result", true
+		return "", "", false
 	}
 	if cur != commit {
 		c.failure("publish_ref_moved", run.ID)
@@ -378,20 +463,42 @@ func (d *Driver) stepPush(ctx context.Context, c *cycleState, p *publication) (s
 // number of the pull request.
 func (d *Driver) stepPullRequest(ctx context.Context, c *cycleState, p *publication) (string, string, bool) {
 	run := p.run
-	body, ok := d.pullRequestBody(ctx, c, run)
-	if !ok {
+	branch := runBranch(run.ID)
+	// A pull request of this branch in any state: one that was closed or
+	// merged is never opened again, and its run ends. An open one that is the
+	// factory's own draft is taken by OpenPullRequest, as before.
+	for _, state := range []githost.PRState{githost.PROpen, githost.PRClosed, githost.PRMerged} {
+		prs, err := d.cfg.Host.ListAgentPullRequests(ctx, state)
+		if err != nil {
+			c.failure("publish_pr_list", run.ID)
+			return "", "", false
+		}
+		for _, pr := range prs {
+			if pr.Head == branch && state != githost.PROpen {
+				c.failure("publish_pr_closed_before", run.ID)
+				return "", "pull_request_closed", true
+			}
+		}
+	}
+	body, err := d.pullRequestBody(ctx, c, run)
+	if errors.Is(err, errSecretInText) {
+		c.failure("publish_secret", run.ID)
+		return "", "bad_result", true
+	}
+	if err != nil {
 		return "", "", false
+	}
+	title, ok := d.finalText("Run " + run.ID + " for ticket #" + strconv.Itoa(run.Ticket))
+	if !ok {
+		c.failure("publish_secret", run.ID)
+		return "", "bad_result", true
 	}
 	info, err := d.cfg.Host.DefaultBranch(ctx)
 	if err != nil || info.Name == "" {
 		c.failure("publish_default_branch", run.ID)
 		return "", "", false
 	}
-	branch := runBranch(run.ID)
-	pr, err := d.cfg.Host.OpenPullRequest(ctx, githost.PRSpec{
-		Head: branch, Base: info.Name, Markdown: true,
-		Title: "Run " + run.ID + " for ticket #" + strconv.Itoa(run.Ticket), Body: body,
-	})
+	pr, err := d.cfg.Host.OpenPullRequest(ctx, githost.PRSpec{Head: branch, Base: info.Name, Markdown: true, Title: title, Body: body})
 	var taken *githost.PullRequestTakenError
 	if errors.As(err, &taken) {
 		// Another account's pull request, or one that is not a draft. The
@@ -418,16 +525,16 @@ const maxBodyBytes = 60000
 // pullRequestBody renders the evidence. Every text goes through the redaction
 // filter. The page is built from facts the factory computed: the worker's own
 // words are in code spans only.
-func (d *Driver) pullRequestBody(ctx context.Context, c *cycleState, run *api.Run) (string, bool) {
+func (d *Driver) pullRequestBody(ctx context.Context, c *cycleState, run *api.Run) (string, error) {
 	ev := run.Provenance
 	if ev == nil || run.Result == nil {
 		c.failure("publish_body", run.ID)
-		return "", false
+		return "", errors.New("engine: no evidence to show")
 	}
 	cs, err := verify.ChangedFiles(ctx, d.cfg.Repo.Dir(), run.Input.Base, run.Outputs.Commit)
 	if err != nil {
 		c.failure("publish_body", run.ID)
-		return "", false
+		return "", err
 	}
 	body := verify.Render(verify.RenderInput{Evidence: ev, Summary: run.Result.Summary, Uncovered: verify.UncoveredFiles(cs, ev.Claims)})
 	var b strings.Builder
@@ -437,7 +544,7 @@ func (d *Driver) pullRequestBody(ctx context.Context, c *cycleState, run *api.Ru
 		b.WriteString("- Line " + strconv.Itoa(a.ID) + ": " + a.State.Name() + "\n")
 	}
 	b.WriteString("\nThis pull request is a draft. No review and no gate has judged the change.\n")
-	out := d.cfg.Filter.Redact(b.String())
+	out := b.String()
 	if len(out) > maxBodyBytes {
 		cut := strings.LastIndex(out[:maxBodyBytes], "\n")
 		if cut < 0 {
@@ -445,7 +552,12 @@ func (d *Driver) pullRequestBody(ctx context.Context, c *cycleState, run *api.Ru
 		}
 		out = out[:cut] + "\n\n(The rest of this page was cut because it was too long.)\n"
 	}
-	return out, true
+	// The last redaction, after the rendering has cleaned the texts.
+	final, ok := d.finalText(out)
+	if !ok {
+		return "", errSecretInText
+	}
+	return final, nil
 }
 
 type prState int
@@ -487,7 +599,17 @@ func (d *Driver) stepComment(ctx context.Context, c *cycleState, p *publication,
 		return "", false
 	}
 	id, err := d.postOnce(ctx, run.Ticket, run.ID, slot, text, run.StartedOnHost)
-	if err != nil {
+	switch {
+	case errors.Is(err, errSecretInText):
+		// The text still holds a secret after the last redaction. Nothing is
+		// posted, and the run ends with a fixed reason.
+		c.failure("publish_secret", run.ID)
+		p.endNow = "bad_result"
+		return "", false
+	case errors.Is(err, errEditedComment):
+		c.failure("publish_comment_edited", run.ID)
+		return "", false
+	case err != nil:
 		c.failure("publish_comment", run.ID)
 		return "", false
 	}
@@ -524,6 +646,11 @@ func (d *Driver) commentText(run *api.Run, p *publication, slot string) (string,
 	return orchestrator.FailureComment(in)
 }
 
+var (
+	errSecretInText  = errors.New("engine: the text still holds a secret")
+	errEditedComment = errors.New("engine: the comment of the factory was edited")
+)
+
 // splitBuilt takes the text of a comment builder of internal/orchestrator,
 // which ends with its own run marker line, and returns the text without that
 // line and the marker id for the host. The host adds the one marker. The line
@@ -554,6 +681,12 @@ func (d *Driver) postOnce(ctx context.Context, ticket int, run, slot, text strin
 	if err != nil {
 		return 0, err
 	}
+	// The last redaction, after the builder cleaned the text, at the last point
+	// before the host call.
+	body, ok := d.finalText(body)
+	if !ok {
+		return 0, errSecretInText
+	}
 	var from time.Time
 	if since != nil {
 		from = *since
@@ -564,6 +697,12 @@ func (d *Driver) postOnce(ctx context.Context, ticket int, run, slot, text strin
 	}
 	for _, cm := range comments {
 		if cm.Kind == githost.KindFactory && cm.RunID == markerID && cm.Claim == nil && cm.Release == nil && cm.ID > 0 {
+			if cm.Edited {
+				// The factory's token can edit its own comment, so an edited
+				// one is not taken as the one that was posted. No second one
+				// is posted either: the cycle fails and the run waits.
+				return 0, errEditedComment
+			}
 			return cm.ID, nil
 		}
 	}

@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"sort"
 	"strconv"
@@ -90,6 +91,10 @@ type TicketReport struct {
 	// DroppedUntrustedAuthor counts ready tickets left out because their
 	// author is not on the trusted list. They can never start.
 	DroppedUntrustedAuthor int
+	// ReadyEvents is, for each ticket read whole whose ready label is in
+	// effect, the id of the label event of the latest add by a trusted person.
+	// A ticket with no entry has none that is known.
+	ReadyEvents map[int]string
 }
 
 // TicketReporter is a TicketReader that also says what it did.
@@ -141,6 +146,8 @@ type TicketsReader struct {
 
 	mu   sync.Mutex
 	last TicketReport
+	// events is the ready event of each ticket read in the cycle under way.
+	events map[int]string
 }
 
 // NewTicketReader makes the reader.
@@ -163,6 +170,7 @@ func (r *TicketsReader) Report() TicketReport {
 	rep.Unread = slices.Clone(rep.Unread)
 	rep.Failed = slices.Clone(rep.Failed)
 	rep.HeldWithoutLabel = slices.Clone(rep.HeldWithoutLabel)
+	rep.ReadyEvents = maps.Clone(rep.ReadyEvents)
 	return rep
 }
 
@@ -186,6 +194,9 @@ func (r *TicketsReader) ReadTickets(ctx context.Context, env TicketEnv) orchestr
 		return fail(CodeCanceled)
 	}
 	var rep TicketReport
+	r.mu.Lock()
+	r.events = map[int]string{}
+	r.mu.Unlock()
 	issues, err := r.host.ListOpenIssues(ctx, githost.LabelReady)
 	var cut *githost.TruncatedError
 	switch {
@@ -276,6 +287,7 @@ func (r *TicketsReader) ReadTickets(ctx context.Context, env TicketEnv) orchestr
 		return fail(CodeCanceled)
 	}
 	r.mu.Lock()
+	rep.ReadyEvents = maps.Clone(r.events)
 	r.last = rep
 	r.mu.Unlock()
 	return orchestrator.Ok(out)
@@ -327,6 +339,14 @@ func (r *TicketsReader) readTicket(ctx context.Context, env TicketEnv, n int) (o
 
 	perms := permissionsFor(ctx, f, t, readyID, nhID)
 	ready, readyEv := Effective(f, readyID, t, perms, true)
+	if ready == LabelOn && readyEv.ID != "" {
+		r.mu.Lock()
+		if r.events == nil {
+			r.events = map[int]string{}
+		}
+		r.events[n] = readyEv.ID
+		r.mu.Unlock()
+	}
 	human, _ := EffectiveNeedsHuman(f, nhID, t, perms)
 	r.labelVerdicts(&tk, f, readyID, ready)
 	tk.TicketTrusted = r.ticketTrusted(ctx, t, f, ready, readyEv)

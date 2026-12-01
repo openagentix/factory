@@ -92,9 +92,14 @@ func questionLines(qs []string) []string {
 func (d *Driver) verifyRun(ctx context.Context, c *cycleState, run *api.Run) bool {
 	var ev *api.Evidence
 	if run.Work != nil && run.Work.Ending == api.WorkChanged {
-		built, ctxEnded := d.buildEvidence(ctx, c, run)
-		if ctxEnded {
+		built, st := d.buildEvidence(ctx, c, run)
+		switch st {
+		case evCtx:
 			c.failure("verify_cancelled", run.ID)
+			return false
+		case evOwn:
+			// The failure is on the factory's side. The run stays in verifying
+			// for the next cycle, and uses no attempt.
 			return false
 		}
 		ev = built
@@ -120,18 +125,10 @@ func (d *Driver) verifyRun(ctx context.Context, c *cycleState, run *api.Run) boo
 	fresh.Provenance = ev
 	fresh.Phase = api.PhasePublishing
 	if err := d.cfg.Store.UpdateRun(ctx, fresh); err != nil {
-		// An evidence bundle the store refuses is a result that cannot be used.
-		fresh.Provenance = nil
-		fresh.Phase = api.PhasePublishing
-		if err := d.cfg.Store.UpdateRun(ctx, fresh); err != nil {
-			c.failure("verify_record", run.ID)
-			return false
-		}
-		plan, err = d.planFor(ctx, fresh, verdictOf(fresh))
-		if err != nil {
-			c.failure("verify_plan", run.ID)
-			return false
-		}
+		// A refused or failed update is on the factory's side: the evidence was
+		// checked before it was stored.
+		c.failure("verify_record", run.ID)
+		return false
 	}
 	d.crash("verify.stored")
 	if len(plan) > 0 {
@@ -173,50 +170,110 @@ func (countsError) Error() string { return "engine: the attempts could not be co
 
 var errCounts error = countsError{}
 
+// evStatus is how building the evidence ended.
+type evStatus int
+
+const (
+	// evOK: the evidence is built.
+	evOK evStatus = iota
+	// evAgent: the agent's change cannot be verified. The verdict reads a bad
+	// result off the missing evidence.
+	evAgent
+	// evOwn: a failure on the factory's side, such as a store or repository
+	// read. The run stays where it is.
+	evOwn
+	// evCtx: the context ended.
+	evCtx
+)
+
+// Limits of the secret scan of a change.
+const (
+	maxScanFileBytes  = 4 << 20
+	maxScanTotalBytes = 64 << 20
+)
+
+// scanChange reads every changed file from the stored commit, and the changed
+// paths, and says whether a value the redaction filter knows is in any of
+// them, also after every non-printable character and space is taken out. A
+// file over the size cap, or one that cannot be read, fails closed: nothing is
+// skipped silently.
+func (d *Driver) scanChange(ctx context.Context, cs *verify.ChangeSet, commit string) evStatus {
+	var total int64
+	for _, ch := range cs.Changes {
+		if secretIn(d.cfg.Filter, ch.Path) || secretIn(d.cfg.Filter, ch.OldPath) {
+			return evAgent
+		}
+		if ch.Status == verify.StatusDeleted {
+			continue
+		}
+		b, err := d.cfg.Repo.ReadFile(ctx, commit, ch.Path, maxScanFileBytes)
+		if err != nil {
+			if ctx.Err() != nil {
+				return evCtx
+			}
+			return evAgent
+		}
+		if total += int64(len(b)); total > maxScanTotalBytes {
+			return evAgent
+		}
+		if secretIn(d.cfg.Filter, string(b)) {
+			return evAgent
+		}
+	}
+	return evOK
+}
+
 // buildEvidence works out the change and the checks and builds the evidence
-// bundle from the stored commit. It returns nil with false when the change
-// cannot be verified: the verdict then reads off the missing evidence as a
-// bad result. It returns true when the context ended.
-func (d *Driver) buildEvidence(ctx context.Context, c *cycleState, run *api.Run) (*api.Evidence, bool) {
-	bad := func(code string) (*api.Evidence, bool) {
+// bundle from the stored commit.
+func (d *Driver) buildEvidence(ctx context.Context, c *cycleState, run *api.Run) (*api.Evidence, evStatus) {
+	bad := func(code string, st evStatus) (*api.Evidence, evStatus) {
 		if ctx.Err() != nil {
-			return nil, true
+			return nil, evCtx
 		}
 		c.failure(code, run.ID)
-		return nil, false
+		return nil, st
 	}
 	commit, base := run.Outputs.Commit, run.Input.Base
-	if !api.ValidCommitID(commit) || !api.ValidCommitID(base) || run.Result == nil || run.Usage == nil || run.Work == nil {
-		return bad("verify_facts")
+	if run.Result == nil {
+		return bad("verify_no_result", evAgent)
+	}
+	if !api.ValidCommitID(commit) || !api.ValidCommitID(base) || run.Usage == nil || run.Work == nil {
+		return bad("verify_facts", evOwn)
 	}
 	if got, err := d.cfg.Repo.Resolve(ctx, commit); err != nil || got != commit {
-		return bad("verify_commit")
+		return bad("verify_commit", evOwn)
 	}
 	// The factory file and the task come from the configuration at the base
 	// commit of the run, never from the commit the agent made.
 	cfg, err := config.Load(ctx, d.cfg.Repo, config.Request{Commit: base, Repository: d.cfg.Repository, Harnesses: d.cfg.Harnesses})
 	if err != nil {
-		return bad("verify_config")
+		return bad("verify_config", evOwn)
 	}
 	factory, task := cfg.Factory(), (*api.Task)(nil)
 	if t, ok := cfg.Task(api.TaskImplement); ok {
 		task = t
 	}
 	if factory == nil || task == nil {
-		return bad("verify_config")
+		return bad("verify_config", evOwn)
 	}
 	goal, err := d.cfg.Store.GetGoal(ctx, run.Goal)
 	if err != nil || len(goal.Lines) == 0 {
-		return bad("verify_goal")
+		return bad("verify_goal", evOwn)
 	}
 	dir := d.cfg.Repo.Dir()
 	cs, err := verify.ChangedFiles(ctx, dir, base, commit)
 	if err != nil {
-		return bad("verify_diff")
+		return bad("verify_diff", evOwn)
+	}
+	switch d.scanChange(ctx, cs, commit) {
+	case evCtx:
+		return nil, evCtx
+	case evAgent:
+		return bad("verify_secret", evAgent)
 	}
 	protected, err := verify.CheckProtected(factory, task, cs)
 	if err != nil {
-		return bad("verify_protected")
+		return bad("verify_protected", evOwn)
 	}
 	var outcomes []verify.CheckOutcome
 	if protected.OK {
@@ -224,7 +281,7 @@ func (d *Driver) buildEvidence(ctx context.Context, c *cycleState, run *api.Run)
 		// environment as the agent: no token, no credential helper.
 		outcomes, err = verify.RunChecks(ctx, dir, commit, task.Spec.Checks, verify.CheckOptions{Environ: minimalEnv(d.cfg.Environ)})
 		if err != nil {
-			return bad("verify_checks")
+			return bad("verify_checks", evOwn)
 		}
 	}
 	built, err := verify.BuildEvidence(verify.EvidenceInput{
@@ -239,7 +296,7 @@ func (d *Driver) buildEvidence(ctx context.Context, c *cycleState, run *api.Run)
 		Usage:  *run.Usage, Limits: run.Limits,
 	})
 	if err != nil {
-		return bad("verify_evidence")
+		return bad("verify_evidence", evAgent)
 	}
 	ev := built.Evidence
 	// The gate has not judged the change, and no check exists for the lines.
@@ -250,9 +307,9 @@ func (d *Driver) buildEvidence(ctx context.Context, c *cycleState, run *api.Run)
 	}
 	ev = d.redactedEvidence(ev)
 	if ev == nil || ev.Validate() != nil {
-		return bad("verify_evidence")
+		return bad("verify_evidence", evAgent)
 	}
-	return ev, false
+	return ev, evOK
 }
 
 // redactedEvidence is a deep copy of the bundle with every text passed through

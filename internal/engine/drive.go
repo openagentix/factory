@@ -102,10 +102,10 @@ type DriverConfig struct {
 	// ProcIdentity reads the identity fact of a process. Nil means
 	// runner.ProcessIdentity. Tests replace it.
 	ProcIdentity func(pid int) (string, error)
-	// WorkOnly stops every run after its work stage: the run stays in
-	// verifying, and ResumeRun, MarkNeedsHuman and PutBackNeedsHuman are only
-	// reported. It exists for the tests of the work stage. The command never
-	// sets it.
+	// WorkOnly is for tests of the work stage only. It stops every run after
+	// its work stage: the run stays in verifying, and ResumeRun,
+	// MarkNeedsHuman and PutBackNeedsHuman are only reported. The command must
+	// never set it: a driver with it set verifies and publishes nothing.
 	WorkOnly bool
 	// Crash is called after each persist step with the name of the step. A
 	// test panics in it to simulate a crash. It is nil in production.
@@ -130,6 +130,9 @@ type Driver struct {
 	// cancels counts, for each ticket, the starts cancelled before work in a
 	// row for the same reason and the same facts.
 	cancels map[int]*cancelRecord
+	// ownFails counts, for each run, the cycles in a row that stopped at the
+	// same failure on the factory's own side.
+	ownFails map[string]ownFail
 	// startVis is the visibility of the repository at start. A run reads it
 	// again before each publish step.
 	startVis githost.Visibility
@@ -138,6 +141,11 @@ type Driver struct {
 	// blocked holds the records of agents that may still run and whose
 	// identity could not be proved. New starts wait while any is left.
 	blocked map[string]procRecord
+}
+
+type ownFail struct {
+	code string
+	n    int
 }
 
 type cancelRecord struct {
@@ -193,8 +201,9 @@ type CycleReport struct {
 	// Ended lists the runs the cycle ended apart from the started one, with
 	// the phase or end reason.
 	Ended []EndedRun
-	// Awaiting lists the tickets whose latest run succeeded. A person acts on
-	// their draft pull request. They are left out of the cycle.
+	// Awaiting lists the tickets whose latest run succeeded and that have had
+	// no new trusted add of the ready label since. They are left out of the
+	// cycle. See takeAwaitingPerson.
 	Awaiting []int
 	// Finished says where each run that went through verify and publish in
 	// this cycle stands.

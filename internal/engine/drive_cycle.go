@@ -81,7 +81,7 @@ func (d *Driver) cycle(ctx context.Context) (CycleReport, error) {
 	d.readStartVisibility(ctx)
 	waiting := d.takeWaiting(&g.Snapshot)
 	if !d.cfg.WorkOnly {
-		rep.Awaiting = takeAwaitingPerson(&g.Snapshot)
+		rep.Awaiting = d.takeAwaitingPerson(ctx, &g)
 	}
 	res := orchestrator.Plan(g.Snapshot)
 	rep.Waiting = waiting
@@ -365,9 +365,17 @@ func (d *Driver) readStartVisibility(ctx context.Context) {
 // snapshot. Such a ticket has a draft pull request that waits for a person.
 // The decisions of the orchestrator have no rule for it, so it would be built
 // again, a second pull request would follow, and its one start per cycle would
-// keep every other ticket waiting. The ticket stays out until a person closes
-// it or takes the ready label off.
-func takeAwaitingPerson(s *orchestrator.Snapshot) []int {
+// keep every other ticket waiting.
+//
+// A ticket stays out while the add of the ready label that is in effect now,
+// by a trusted person, is the same label event the succeeded run started
+// under (Run.Start.ReadyEvent). A new trusted add, with another event id (a
+// person took the label off and put it on again), makes the ticket eligible
+// again. Attempts keep counting, so maxAttempts still bounds it. An add by
+// anyone else is not in effect, and changes nothing. When either event id is
+// unknown, the ticket stays out.
+func (d *Driver) takeAwaitingPerson(ctx context.Context, g *Gathered) []int {
+	s := &g.Snapshot
 	if !s.Tickets.Good() || !s.Runs.Good() {
 		return nil
 	}
@@ -383,11 +391,18 @@ func takeAwaitingPerson(s *orchestrator.Snapshot) []int {
 	var out []int
 	kept := make([]orchestrator.Ticket, 0, len(s.Tickets.V))
 	for _, t := range s.Tickets.V {
-		if r, ok := last[t.Number]; ok && r.Phase == api.PhaseSucceeded {
-			out = append(out, t.Number)
+		r, ok := last[t.Number]
+		if !ok || r.Phase != api.PhaseSucceeded {
+			kept = append(kept, t)
 			continue
 		}
-		kept = append(kept, t)
+		if run, err := d.cfg.Store.GetRun(ctx, r.ID); err == nil && run.Start != nil && run.Start.ReadyEvent != "" {
+			if now, known := g.TicketReport.ReadyEvents[t.Number]; known && now != "" && now != run.Start.ReadyEvent {
+				kept = append(kept, t)
+				continue
+			}
+		}
+		out = append(out, t.Number)
 	}
 	s.Tickets.V = kept
 	return out

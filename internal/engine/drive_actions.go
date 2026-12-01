@@ -25,7 +25,12 @@ func (d *Driver) ticketGate(ctx context.Context, c *cycleState, ticket int, need
 		c.failure("action_ticket_read", ticket)
 		return false
 	}
-	if g, _ := d.visibilityGate(ctx, c, "ticket-"+strconv.Itoa(ticket)); g != gateOK {
+	// A ticket action has no run, so it compares with the visibility the
+	// process read at start.
+	d.mu.Lock()
+	start := visString(d.startVis)
+	d.mu.Unlock()
+	if g, _ := d.visibilityGate(ctx, c, "ticket-"+strconv.Itoa(ticket), start); g != gateOK {
 		return false
 	}
 	if needGoal {

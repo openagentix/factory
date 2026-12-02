@@ -8,6 +8,7 @@ import (
 
 	"github.com/openagentix/factory/internal/api"
 	"github.com/openagentix/factory/internal/githost"
+	"github.com/openagentix/factory/internal/repo"
 	"github.com/openagentix/factory/internal/store/sqlite"
 )
 
@@ -127,6 +128,9 @@ func TestRunDoesNotSeeALevelItNeverWrote(t *testing.T) {
 	}
 	st.Close()
 	if err := writeBinding(w.data, "demo/demo"); err != nil {
+		t.Fatal(err)
+	}
+	if err := repo.Init(filepath.Join(w.data, "factory.git")); err != nil {
 		t.Fatal(err)
 	}
 	r := w.runCmd("--repo", "demo/demo", "--once")

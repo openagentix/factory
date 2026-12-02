@@ -16,6 +16,7 @@ import (
 	"github.com/openagentix/factory/internal/githost"
 	"github.com/openagentix/factory/internal/harness"
 	"github.com/openagentix/factory/internal/repo"
+	"github.com/openagentix/factory/internal/store/sqlite"
 	"github.com/openagentix/factory/internal/tokens"
 )
 
@@ -311,6 +312,14 @@ func (w *cw) ready() {
 	// nothing. A test that wants to see a later check binds by hand.
 	if _, err := os.Lstat(filepath.Join(w.data, repositoryFile)); err != nil {
 		if err := writeBinding(w.data, "demo/demo"); err != nil {
+			w.t.Fatal(err)
+		}
+		st, err := sqlite.Open(context.Background(), filepath.Join(w.data, "oxf.db"))
+		if err != nil {
+			w.t.Fatal(err)
+		}
+		st.Close()
+		if err := repo.Init(filepath.Join(w.data, "factory.git")); err != nil {
 			w.t.Fatal(err)
 		}
 	}

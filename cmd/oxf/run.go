@@ -45,7 +45,7 @@ type commandEnv struct {
 	Dwell, BeatDelay time.Duration
 }
 
-// runCommand is "oxf run". Only --demo is built.
+// runCommand is "oxf run": --demo, or --repo owner/name.
 func runCommand(args []string, stdout, stderr io.Writer) int {
 	return runCommandWith(args, stdout, stderr, commandEnv{})
 }
@@ -56,6 +56,9 @@ func runCommandWith(args []string, stdout, stderr io.Writer, env commandEnv) int
 		if a == "--demo" {
 			demoMode = true
 		}
+	}
+	if !demoMode {
+		return runRepo(args, stdout, stderr, realEnv{})
 	}
 	for _, a := range args {
 		switch a {
@@ -70,10 +73,6 @@ func runCommandWith(args []string, stdout, stderr io.Writer, env commandEnv) int
 			fmt.Fprintf(w, "oxf run: unknown argument %q. Usage: oxf run --demo [--once]\n", a)
 			return 2
 		}
-	}
-	if !demoMode {
-		fmt.Fprintln(stderr, "oxf run: not built yet. Only 'oxf run --demo' works now.")
-		return 2
 	}
 	prog := env.Program
 	if prog == "" {

@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/openagentix/factory/internal/api"
+	"github.com/openagentix/factory/internal/config"
 	"github.com/openagentix/factory/internal/githost"
 	"github.com/openagentix/factory/internal/harness"
 	"github.com/openagentix/factory/internal/orchestrator"
@@ -108,6 +109,15 @@ type DriverConfig struct {
 	// MarkNeedsHuman and PutBackNeedsHuman are only reported. The command must
 	// never set it: a driver with it set verifies and publishes nothing.
 	WorkOnly bool
+	// StartGate, when set, is called once for each planned start, after the
+	// gather and immediately before the start, with the configuration of the
+	// commit the start is built on. It says whether the start may go on. A
+	// refusal holds every start of the cycle: nothing is written for it, and
+	// the code is reported in CycleReport.GateRefused. The start itself
+	// re-checks that the default branch head is still that commit, so a run
+	// starts on the commit the gate passed or not at all. A gate that fails
+	// to answer must refuse. Nil means no gate.
+	StartGate func(ctx context.Context, cfg *config.Config) (ok bool, code string)
 	// Crash is called after each persist step with the name of the step. A
 	// test panics in it to simulate a crash. It is nil in production.
 	Crash func(step string)
@@ -219,6 +229,11 @@ type CycleReport struct {
 	// NotCarriedOut lists actions this build only reports: resume_run,
 	// mark_needs_human and put_back_needs_human, each with its target.
 	NotCarriedOut []string
+	// GateRefused is the code the start gate gave when it held the start of
+	// this cycle, or "".
+	GateRefused string
+	// Config is the configuration of this cycle, or nil when it did not load.
+	Config *config.Config
 	// Failures lists steps that failed, as fixed codes with a run or ticket.
 	Failures []string
 }

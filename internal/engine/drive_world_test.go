@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/openagentix/factory/internal/api"
+	"github.com/openagentix/factory/internal/config"
 	"github.com/openagentix/factory/internal/githost"
 	"github.com/openagentix/factory/internal/harness"
 	"github.com/openagentix/factory/internal/redact"
@@ -50,7 +51,8 @@ type driveWorld struct {
 	// stage leave it false.
 	finish bool
 	// store replaces the store the driver gets.
-	store store.Store
+	store     store.Store
+	startGate func(context.Context, *config.Config) (bool, string)
 }
 
 type logSink struct {
@@ -143,7 +145,7 @@ func (w *driveWorld) driver(crashStep string) *Driver {
 		MachineID: "alice-laptop", Runner: w.fake, DataDir: w.data, Demo: w.demo, StubScript: w.stubScript,
 		Author: repo.Author{Name: "Factory Bot", Email: "factory@example.invalid"},
 		Filter: w.filter, Log: w.logs.add, Tickets: w.e.src.Tickets, RunIDs: w.e.src.RunIDs,
-		Environ: w.environ, TempRoot: w.temp, ReadVersion: w.version, WorkOnly: !w.finish,
+		Environ: w.environ, TempRoot: w.temp, ReadVersion: w.version, WorkOnly: !w.finish, StartGate: w.startGate,
 	}
 	if crashStep != "" {
 		cfg.Crash = func(step string) {
